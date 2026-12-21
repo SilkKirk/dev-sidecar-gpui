@@ -78,6 +78,14 @@
 
 核心不依赖 GPUI，可独立进行单元测试；桌面层只负责状态编排与渲染。
 
+## 下载已发布版本
+
+已发布版本：[**DevSidecar GPUI v0.1.0 · Windows x64**](https://github.com/SilkKirk/dev-sidecar-gpui/releases/tag/v0.1.0)。
+
+直接下载：[`dev-sidecar-gpui-windows-x64.exe`](https://github.com/SilkKirk/dev-sidecar-gpui/releases/download/v0.1.0/dev-sidecar-gpui-windows-x64.exe)（16,830,464 字节，无需安装 Rust 或 Node.js）。
+
+> 仓库当前为私有仓库，下载 Release 附件或 Actions 产物需要在浏览器中登录有权限的 GitHub 账号。可执行文件未做代码签名，Windows SmartScreen 可能提示未知发布者；请核对下文 SHA-256。
+
 ## 获取构建产物
 
 本仓库的构建只发生在 GitHub Actions，本地目录不要求存在 `cargo`、`rustc` 或 `rustup`。
@@ -196,11 +204,11 @@ CI 日志是测试结果的权威来源。
 
 ### 构建验证记录
 
-- **2026-12-21**，GitHub Actions run [`50755188810`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50755188810) 在 `windows-latest` 上全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（16 项全部通过，含 HTTPS MITM 端到端测试）、release 构建、产物上传。
-- 产物 `dev-sidecar-gpui-windows-x64` 的 GitHub 归档 SHA-256：`eed0a46cafbcf09266de9377f231574e7be4419c385eaf70c25098bc24e34e13`。
-- 解压后的 `dev-sidecar-gpui.exe`：16,830,464 字节，PE 头 `4D 5A`，SHA-256：`dc2735ec2c89c49a958863849a9ad8cc93956aba0401c314c3a10dc7ca1f7092`。
-- 锁文件 `Cargo.lock`（175,917 字节）SHA-256：`be3676e9a0a94278017c76508147636e3e633ee021cfa73ffa65965bbf67ced5`。
-- 可执行文件未做代码签名；本地下载后的运行与功能测试由用户自行完成。
+- **2026-12-21**，最终源码提交 `96984bb2fc948dbe294783e3bee5399499832c5b` 的 GitHub Actions run [`50758535968`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50758535968) 在 `windows-latest` 上全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（16 项全部通过，0 失败；含 HTTPS MITM 端到端测试）、release 构建、产物上传。
+- Release `v0.1.0` 附件为本次成功构建上传的 Actions 产物，重命名为 `dev-sidecar-gpui-windows-x64.exe`：16,830,464 字节，PE 头 `4D 5A`，SHA-256：`afc0b5c6b33eabe60482fd793d36650fe5ea98cc56f82d659928894bfebe48b1`。GitHub Release API 报告的附件状态为 `uploaded`，其 `sha256` 摘要与上传前从 CI 产物解压后计算的值一致。
+- Actions 归档 `dev-sidecar-gpui-windows-x64`：6,662,325 字节，SHA-256：`16a176247749db61cfcc55910a0799496e94cb6c1a312fa268fa840ea3330cb8`。
+- 根目录 `Cargo.lock` 来自同一成功构建的 `cargo-lock` 产物，175,917 字节，SHA-256：`be3676e9a0a94278017c76508147636e3e633ee021cfa73ffa65965bbf67ced5`。
+- 可执行文件未做代码签名，且未在本机启动；本地下载后的运行与功能测试由用户自行完成。
 
 ## 许可证与致谢
 
