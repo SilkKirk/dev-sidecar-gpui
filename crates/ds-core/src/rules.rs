@@ -524,9 +524,11 @@ mod tests {
             "Content-Encoding",
         ] {
             let action = rewrite_action(header_edits(&[(name, Some("x"))]), BTreeMap::new());
-            let error = RuleSet::compile(&[sample_rule("bad", "origin.test", ".*", action)])
-                .unwrap_err()
-                .to_string();
+            let error = format!(
+                "{:#}",
+                RuleSet::compile(&[sample_rule("bad", "origin.test", ".*", action)])
+                    .unwrap_err()
+            );
             assert!(error.contains("受保护头"), "{name}: {error}");
         }
         for name in [
@@ -538,9 +540,11 @@ mod tests {
             "Content-Encoding",
         ] {
             let action = rewrite_action(BTreeMap::new(), header_edits(&[(name, None)]));
-            let error = RuleSet::compile(&[sample_rule("bad", "origin.test", ".*", action)])
-                .unwrap_err()
-                .to_string();
+            let error = format!(
+                "{:#}",
+                RuleSet::compile(&[sample_rule("bad", "origin.test", ".*", action)])
+                    .unwrap_err()
+            );
             assert!(error.contains("受保护头"), "{name}: {error}");
         }
     }
@@ -565,9 +569,11 @@ mod tests {
             ),
         ] {
             let action = rewrite_action(edits, BTreeMap::new());
-            let error = RuleSet::compile(&[sample_rule("bad", "origin.test", ".*", action)])
-                .unwrap_err()
-                .to_string();
+            let error = format!(
+                "{:#}",
+                RuleSet::compile(&[sample_rule("bad", "origin.test", ".*", action)])
+                    .unwrap_err()
+            );
             assert!(error.contains(expected), "{error}");
         }
     }
