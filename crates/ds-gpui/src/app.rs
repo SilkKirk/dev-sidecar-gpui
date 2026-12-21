@@ -216,10 +216,10 @@ impl DevSidecarApp {
 
     fn stop_proxy(&mut self, cx: &mut Context<Self>) {
         let mut cleanup_error = None;
-        if self.system_proxy_owned.swap(false, Ordering::SeqCst) {
-            if let Err(error) = system_proxy::disable() {
-                cleanup_error = Some(format!("{error:#}"));
-            }
+        if self.system_proxy_owned.swap(false, Ordering::SeqCst)
+            && let Err(error) = system_proxy::disable()
+        {
+            cleanup_error = Some(format!("{error:#}"));
         }
         if let Some(proxy) = self.running.take() {
             proxy.stop();
