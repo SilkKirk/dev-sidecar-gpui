@@ -87,7 +87,7 @@
 3. 在 Artifacts 中下载 `dev-sidecar-gpui-windows-x64`，解压得到 `dev-sidecar-gpui.exe`。
 4. 运行可执行文件。首次启动会在 `%USERPROFILE%\.dev-sidecar\` 生成 `config.json5` 与 `ca/`。
 
-也可以点击 Actions 页面的 **Run workflow** 手动触发构建。`cargo-lock` 产物是本次解析出的依赖锁文件，用于回写到源码仓库。
+也可以点击 Actions 页面的 **Run workflow** 手动触发构建。仓库根目录的 `Cargo.lock` 来自成功构建上传的 `cargo-lock` 产物，已回写到源码仓库，后续 CI 使用它进行可复现的依赖解析。
 
 ### 第一次使用
 
@@ -193,6 +193,14 @@ GPUI 依赖通过 crates.io 的 `gpui = "0.3.0"` 与 `gpui_platform = "0.3.0"` �
 - 系统代理在非 Windows 平台返回可操作错误。
 
 CI 日志是测试结果的权威来源。
+
+### 构建验证记录
+
+- **2026-12-21**，GitHub Actions run [`50755188810`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50755188810) 在 `windows-latest` 上全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（16 项全部通过，含 HTTPS MITM 端到端测试）、release 构建、产物上传。
+- 产物 `dev-sidecar-gpui-windows-x64` 的 GitHub 归档 SHA-256：`eed0a46cafbcf09266de9377f231574e7be4419c385eaf70c25098bc24e34e13`。
+- 解压后的 `dev-sidecar-gpui.exe`：16,830,464 字节，PE 头 `4D 5A`，SHA-256：`dc2735ec2c89c49a958863849a9ad8cc93956aba0401c314c3a10dc7ca1f7092`。
+- 锁文件 `Cargo.lock`（175,917 字节）SHA-256：`be3676e9a0a94278017c76508147636e3e633ee021cfa73ffa65965bbf67ced5`。
+- 可执行文件未做代码签名；本地下载后的运行与功能测试由用户自行完成。
 
 ## 许可证与致谢
 
