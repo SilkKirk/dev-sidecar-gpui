@@ -91,12 +91,12 @@
 分层检查顺序：
 
 1. **系统 DNS**：通过操作系统解析器获取 `github.com:443` 的 A/AAAA 地址并去重，IPv4 排在 IPv6 前。
-2. **DoH**：使用 HTTPS 访问 `https://dns.google/resolve?name=github.com&type=A`（接受 `application/dns-json`）；失败时回退 `https://cloudflare-dns.com/dns-query?name=github.com&type=A`。只接受状态码为 0 的 JSON 中的 A/AAAA 记录；若内置解析器都失败，仍保留系统 DNS 结果继续后续步骤。
+2. **DoH**：使用 HTTPS 请求 JSON API（`Accept: application/dns-json`），按顺序尝试并采用首个成功结果：阿里云 `https://dns.alidns.com/resolve?name=github.com&type=A` → DNSPod `https://doh.pub/dns-query?name=github.com&type=A` → 360 `https://doh.360.cn/resolve?name=github.com&type=A` → Google `https://dns.google/resolve?name=github.com&type=A` → Cloudflare `https://cloudflare-dns.com/dns-query?name=github.com&type=A`。地区解析器优先是为了适配部分网络对国际 DoH 的阻断（v0.3.0 实机曾出现 Google 超时、Cloudflare 被重置），同时保留国际回退。只接受状态码为 0 的 JSON 中的 A/AAAA 记录；若内置解析器都失败，仍保留系统 DNS 结果继续后续步骤。
 3. **TCP 连接与候选 IP 延迟**：合并 DoH 地址与系统 DNS 地址，去重、IPv4 优先、最多 4 个，依次对 `:443` 建立 TCP 连接并记录建连耗时；汇总显示最快可达地址，失败地址显示错误。这里的毫秒数是测得的 TCP 建连耗时，不是下载带宽。
 4. **TLS 握手**：对 TCP 最快可达地址用 SNI `github.com` 进行 TLS 握手，使用内置 `webpki-roots` 可信根校验服务器证书；没有跳过校验的选项。
 5. **GitHub HTTP 响应**：在同一 TLS 连接发送 `HEAD /`（HTTP/1.1），读取响应头；2xx/3xx 视为 HTTP 层可达。不会下载页面正文。TLS 未建立时 HTTP 阶段标记为跳过。
 
-报告仅保存在本次应用运行的内存中，不写入 `logs/traffic.jsonl` 或其他日志；重新启动应用后不会保留。诊断结果不会自动修改系统 DNS、系统代理、监听端口、规则表或上游路由。DoH 请求会直接发送给上述第三方解析器，它们能看到本机对固定域名 `github.com` 的解析请求；详见[安全说明](SECURITY.md)。
+报告仅保存在本次应用运行的内存中，不写入 `logs/traffic.jsonl` 或其他日志；重新启动应用后不会保留。诊断结果不会自动修改系统 DNS、系统代理、监听端口、规则表或上游路由。DoH 请求会直接发送给上述第三方解析器；实际成功或尝试过的服务能看到本机对固定域名 `github.com` 的解析请求，详见[安全说明](SECURITY.md)。
 
 ## 规则
 

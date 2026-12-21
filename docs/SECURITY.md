@@ -71,7 +71,7 @@ Windows 上应用通过 HKCU `Internet Settings` 写入 `ProxyEnable`、`ProxySe
 
 “网络诊断”页是显式、只读的用户操作，不是后台连通性监控：
 
-- 只有点击“开始 GitHub 诊断”才会发起请求。目标固定为 `github.com:443`，DoH 端点固定为 `dns.google` 与 `cloudflare-dns.com`；界面不提供任意主机、IP 或端口输入，因此不能被用作通用端口扫描器。
+- 只有点击“开始 GitHub 诊断”才会发起请求。目标固定为 `github.com:443`，DoH 端点固定为地区优先、国际回退的列表：`dns.alidns.com`、`doh.pub`、`doh.360.cn`、`dns.google`、`cloudflare-dns.com`；界面不提供任意主机、IP 或端口输入，因此不能被用作通用端口扫描器。按顺序尝试，首个成功即停止，因此通常只有前面失败/成功的部分服务会收到请求；它们都可能看到本机公网 IP 与对固定 `github.com` 的解析时间。
 - 探测使用独立连接，不经过本应用的 HTTP 代理，不携带本地规则、系统代理配置、Cookie、认证头、请求体或流量日志内容。DoH 查询只包含固定的 `github.com` 主机名；DoH 服务商仍能看到发起查询的本机公网 IP 与解析时间。
 - DoH 和 GitHub 的 TLS 均使用内置 `webpki-roots` 可信根校验证书，没有关闭校验的选项。任何 TLS 失败会显示为失败，不会退回明文 HTTP。
 - 系统 DNS 使用操作系统解析器；DoH 结果与系统结果仅在内存中合并用于本次诊断。应用不会写 hosts、修改 DNS、系统代理、注册表、防火墙或规则，也不会根据结果自动切换上游。

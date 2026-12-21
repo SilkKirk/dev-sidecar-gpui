@@ -176,7 +176,7 @@
 
 ### GitHub 连通性诊断
 
-打开**网络诊断**页并点击“开始 GitHub 诊断”，应用会在后台线程依次检查固定目标 `github.com:443`：系统 DNS 解析、DoH A 记录（`dns.google`，失败时回退 `cloudflare-dns.com`）、候选 IP 的 TCP 连接延迟（去重并优先 IPv4，最多 4 个）、最快可达地址的 TLS 握手（校验证书）以及 `HEAD /` 的 HTTP 响应。结果只保存在本次运行内存中，不写入 `traffic.jsonl`、不携带本地规则/Cookie/查询串，也不会自动修改 DNS、系统代理、规则或上游路由。完整边界见[配置参考](docs/CONFIGURATION.md#网络诊断只读)。
+打开**网络诊断**页并点击“开始 GitHub 诊断”，应用会在后台线程依次检查固定目标 `github.com:443`：系统 DNS 解析、DoH A 记录（地区优先：阿里云 `dns.alidns.com` → DNSPod `doh.pub` → 360 `doh.360.cn`，随后国际回退 `dns.google` → `cloudflare-dns.com`，任一成功即停止）、候选 IP 的 TCP 连接延迟（去重并优先 IPv4，最多 4 个）、最快可达地址的 TLS 握手（校验证书）以及 `HEAD /` 的 HTTP 响应。结果只保存在本次运行内存中，不写入 `traffic.jsonl`、不携带本地规则/Cookie/查询串，也不会自动修改 DNS、系统代理、规则或上游路由。完整边界见[配置参考](docs/CONFIGURATION.md#网络诊断只读)。
 
 ## 本地源码与 GitHub 构建
 
@@ -211,7 +211,7 @@ GPUI 依赖通过 crates.io 的 `gpui = "0.3.0"` 与 `gpui_platform = "0.3.0"` �
 - 只有命中启用规则的主机才会进入 MITM；未命中主机保持 TLS 隧道。`pass` 规则不触发解密。
 - 根证书是本地自签的，安装到系统信任存储意味着本机上的这个私钥可以解密对应流量；请保护数据目录，不再使用时从系统证书管理器删除 `DevSidecar Rust Local Root CA`。
 - `toolchain/` 中的应用前配置快照可能含有原有代理地址的凭据，应与 `ca/root-ca.key` 一样视为本机私密数据，不要分享数据目录。
-- “网络诊断”只在手动点击后直接访问固定目标 `github.com:443` 和固定 DoH 服务，TLS 证书使用内置可信根校验；不修改 DNS/代理设置、不扫描任意主机、不写日志或持久化结果。DoH 服务会看到本机对固定域名 `github.com` 的解析请求，请自行判断是否点击。
+- “网络诊断”只在手动点击后直接访问固定目标 `github.com:443` 和固定 DoH 服务（`dns.alidns.com`、`doh.pub`、`doh.360.cn`、`dns.google`、`cloudflare-dns.com`），TLS 证书使用内置可信根校验；不修改 DNS/代理设置、不扫描任意主机、不写日志或持久化结果。实际使用的 DoH 服务会看到本机对固定域名 `github.com` 的解析请求，请自行判断是否点击。
 - 日志不包含查询串、请求头和请求体，但会记录主机与路径；在共享日志前仍应自行检查。
 - 第三方镜像会看到被重定向的 URL 和流量内容。不要在公共镜像上传输凭据或私密数据。
 
@@ -228,7 +228,7 @@ GPUI 依赖通过 crates.io 的 `gpui = "0.3.0"` 与 `gpui_platform = "0.3.0"` �
 - 通过真实本地监听端口验证 HTTP 重定向、Mock、上游主机改写和流量记录；
 - 系统代理在非 Windows 平台返回可操作错误。
 - 开发工具配置：npm/pip 保留其他键与换行并精确恢复、缺失 pip 文件创建后删除、重复应用更新端口、外部修改冲突不覆盖、非法代理地址拒绝、损坏快照报告、Git 临时配置往返；所有测试使用临时路径，不读写真实用户工具配置。
-- 网络诊断：DoH JSON 正常/错误/空答案解析、候选 IP 去重与 IPv4 优先、TCP 成功探测和最快候选汇总、HTTP `Content-Length` 与 chunked 读取及截断检测、HEAD 仅读响应头、报告可达性判定；测试使用内存流和本地回环监听，不访问外部网络。
+- 网络诊断：DoH JSON 正常/错误/空答案解析、解析器地区优先/国际回退顺序、候选 IP 去重与 IPv4 优先、TCP 成功探测和最快候选汇总、HTTP `Content-Length` 与 chunked 读取及截断检测、HEAD 仅读响应头、报告可达性判定；测试使用内存流和本地回环监听，不访问外部网络。
 - chunked 请求体：碎片化分块与扩展/trailers 解码、超限/非法长度/缺 CRLF/提前 EOF 拒绝、TE+Content-Length 冲突与未知编码拒绝、`Expect: 100-continue` 中间响应；通过真实本地 HTTP 上游验证正文解码、`Content-Length: 9` 重写、移除 `Transfer-Encoding`/`Expect` 与转发统计。
 - `rewrite_host` 头改写：旧配置默认空编辑与显示详情、请求/响应头设置与删除、受保护帧/逐跳头拒绝、非法头名/头值注入/大小写重复拒绝；真实本地上游验证客户端请求头在到达上游前被覆盖/新增/删除，响应头对客户端生效且正文与 `Content-Length` 保持完整。
 
