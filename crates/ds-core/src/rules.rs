@@ -883,8 +883,15 @@ mod tests {
             },
         );
         let set = RuleSet::compile(&[rule]).unwrap();
-        let detail = set.match_request("mock.test", "/api").unwrap().action.detail();
-        assert!(detail.contains("200 · application/json · 11 字节"), "{detail}");
+        let detail = set
+            .match_request("mock.test", "/api")
+            .unwrap()
+            .action
+            .detail();
+        assert!(
+            detail.contains("200 · application/json · 11 字节"),
+            "{detail}"
+        );
         assert!(detail.contains("自定义响应头 2 项"), "{detail}");
     }
 
@@ -905,7 +912,8 @@ mod tests {
             };
             format!(
                 "{:#}",
-                RuleSet::compile(&[sample_rule("bad-mock", "mock.test", ".*", action)]).unwrap_err()
+                RuleSet::compile(&[sample_rule("bad-mock", "mock.test", ".*", action)])
+                    .unwrap_err()
             )
         };
         for protected in [
@@ -929,7 +937,10 @@ mod tests {
         let content_type = compile_error(make_headers(&[("content-type", "text/html")]));
         assert!(content_type.contains("mock.content_type"), "{content_type}");
         for (headers, expected) in [
-            (make_headers(&[("X-Test\r\nInjected", "x")]), "不是有效的 HTTP token"),
+            (
+                make_headers(&[("X-Test\r\nInjected", "x")]),
+                "不是有效的 HTTP token",
+            ),
             (
                 make_headers(&[("X-Test", "ok\r\nX-Inject: yes")]),
                 "可见 ASCII",

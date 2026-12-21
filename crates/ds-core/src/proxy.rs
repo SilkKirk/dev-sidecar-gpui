@@ -1998,11 +1998,11 @@ mod tests {
                 "mock",
                 "collector.test",
                 "^/github/collect(\\?.*)?$",
-            Action::Mock {
-                status: 204,
-                content_type: "text/plain".into(),
-                body: String::new(),
-                headers: BTreeMap::new(),
+                Action::Mock {
+                    status: 204,
+                    content_type: "text/plain".into(),
+                    body: String::new(),
+                    headers: BTreeMap::new(),
                 },
             ),
             rule(
@@ -2851,11 +2851,11 @@ mod tests {
                 "local-mock",
                 "mock.test",
                 "^/one$",
-            Action::Mock {
-                status: 200,
-                content_type: "text/plain".into(),
-                body: "one".into(),
-                headers: BTreeMap::new(),
+                Action::Mock {
+                    status: 200,
+                    content_type: "text/plain".into(),
+                    body: "one".into(),
+                    headers: BTreeMap::new(),
                 },
             ),
             rule(
@@ -2977,7 +2977,10 @@ mod tests {
             response.contains("\r\nContent-Type: application/json\r\n"),
             "{response}"
         );
-        assert!(response.contains("\r\nContent-Length: 11\r\n"), "{response}");
+        assert!(
+            response.contains("\r\nContent-Length: 11\r\n"),
+            "{response}"
+        );
         assert!(response.contains("\r\nConnection: close\r\n"), "{response}");
         assert!(
             response.contains("\r\nAccess-Control-Allow-Origin: *\r\n"),
