@@ -54,6 +54,7 @@ struct RequestTarget {
     path: String,
 }
 
+#[derive(Debug)]
 struct BufferedRequestBody {
     bytes: Vec<u8>,
     had_body_framing: bool,
