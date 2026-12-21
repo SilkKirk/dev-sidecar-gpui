@@ -322,6 +322,11 @@ const PROTECTED_REQUEST_HEADERS: &[&str] = &[
     "expect",
     "http2-settings",
     "content-encoding",
+    "sec-websocket-accept",
+    "sec-websocket-extensions",
+    "sec-websocket-key",
+    "sec-websocket-protocol",
+    "sec-websocket-version",
 ];
 
 const PROTECTED_RESPONSE_HEADERS: &[&str] = &[
@@ -337,6 +342,11 @@ const PROTECTED_RESPONSE_HEADERS: &[&str] = &[
     "upgrade",
     "http2-settings",
     "content-encoding",
+    "sec-websocket-accept",
+    "sec-websocket-extensions",
+    "sec-websocket-key",
+    "sec-websocket-protocol",
+    "sec-websocket-version",
 ];
 
 fn validate_header_edits(
@@ -353,7 +363,7 @@ fn validate_header_edits(
         if seen.contains(&lower) {
             anyhow::bail!("{label} 中的头名 `{name}` 存在大小写重复");
         }
-        if protected.contains(&lower.as_str()) {
+        if protected.contains(&lower.as_str()) || lower.starts_with("sec-websocket-") {
             anyhow::bail!("{label} 不允许修改受保护头 `{name}`");
         }
         if let Some(value) = value
@@ -525,6 +535,7 @@ mod tests {
             "Expect",
             "Upgrade",
             "Content-Encoding",
+            "Sec-WebSocket-Key",
         ] {
             let action = rewrite_action(header_edits(&[(name, Some("x"))]), BTreeMap::new());
             let error = format!(
@@ -540,6 +551,7 @@ mod tests {
             "Keep-Alive",
             "Trailer",
             "Content-Encoding",
+            "Sec-WebSocket-Accept",
         ] {
             let action = rewrite_action(BTreeMap::new(), header_edits(&[(name, None)]));
             let error = format!(
