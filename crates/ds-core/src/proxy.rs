@@ -969,7 +969,8 @@ where
     {
         let raw_head = &first[..head_end];
         let fixed_body_len = fixed_response_body_length(raw_head);
-        let chunked_body = fixed_body_len.is_none() && chunked_response_keep_alive_allowed(raw_head);
+        let chunked_body =
+            fixed_body_len.is_none() && chunked_response_keep_alive_allowed(raw_head);
         if fixed_body_len.is_some() || chunked_body {
             let head = match rewrite_keep_alive_response_head(raw_head, &response_header_edits) {
                 Ok(head) => head,
@@ -1232,9 +1233,11 @@ fn chunked_response_keep_alive_allowed(raw_head: &[u8]) -> bool {
     if !(200..=599).contains(&status) || matches!(status, 204 | 205 | 304) {
         return false;
     }
-    if response.headers.iter().any(|header| {
-        !header.name.is_empty() && header.name.eq_ignore_ascii_case("content-length")
-    }) {
+    if response
+        .headers
+        .iter()
+        .any(|header| !header.name.is_empty() && header.name.eq_ignore_ascii_case("content-length"))
+    {
         return false;
     }
     let mut encodings = response.headers.iter().filter(|header| {
@@ -1302,10 +1305,7 @@ where
                     consumed += 1;
                     if byte == b'\n' {
                         if line.last() != Some(&b'\r') {
-                            return Err((
-                                written,
-                                "上游 chunked 分块长度行缺少 CRLF".to_string(),
-                            ));
+                            return Err((written, "上游 chunked 分块长度行缺少 CRLF".to_string()));
                         }
                         let _ = line.pop();
                         let size_part = line
@@ -1366,20 +1366,14 @@ where
                 }
                 ChunkedRelayState::DataCr => {
                     if pending[consumed] != b'\r' {
-                        return Err((
-                            written,
-                            "上游 chunked 数据块末尾缺少 CRLF".to_string(),
-                        ));
+                        return Err((written, "上游 chunked 数据块末尾缺少 CRLF".to_string()));
                     }
                     consumed += 1;
                     state = ChunkedRelayState::DataLf;
                 }
                 ChunkedRelayState::DataLf => {
                     if pending[consumed] != b'\n' {
-                        return Err((
-                            written,
-                            "上游 chunked 数据块末尾缺少 CRLF".to_string(),
-                        ));
+                        return Err((written, "上游 chunked 数据块末尾缺少 CRLF".to_string()));
                     }
                     consumed += 1;
                     state = ChunkedRelayState::SizeLine;
@@ -1389,10 +1383,7 @@ where
                     consumed += 1;
                     if byte == b'\n' {
                         if line.last() != Some(&b'\r') {
-                            return Err((
-                                written,
-                                "上游 chunked trailer 行缺少 CRLF".to_string(),
-                            ));
+                            return Err((written, "上游 chunked trailer 行缺少 CRLF".to_string()));
                         }
                         let _ = line.pop();
                         if line.is_empty() {
@@ -1425,10 +1416,7 @@ where
         }
         if consumed > 0 {
             if let Err(error) = client.write_all(&pending[..consumed]).await {
-                return Err((
-                    written,
-                    format!("向客户端写入 chunked 响应体失败: {error}"),
-                ));
+                return Err((written, format!("向客户端写入 chunked 响应体失败: {error}")));
             }
             written = written.saturating_add(consumed as u64);
         }
@@ -1439,10 +1427,7 @@ where
         let mut chunk = [0u8; 16 * 1024];
         let read = match upstream.read(&mut chunk).await {
             Ok(0) => {
-                return Err((
-                    written,
-                    "上游 chunked 响应体在结束块前关闭".to_string(),
-                ));
+                return Err((written, "上游 chunked 响应体在结束块前关闭".to_string()));
             }
             Ok(read) => read,
             Err(error) => {
@@ -3733,7 +3718,8 @@ mod tests {
     fn chunked_response_relay_streams_fragmented_chunks_extensions_and_trailers() {
         body_test_runtime().block_on(async {
             let raw = b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: yes\r\n\r\n";
-            let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
+            let head =
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
             for step in [1usize, 2, 3, 5, raw.len()] {
                 let (mut upstream_writer, mut upstream_reader) = tokio::io::duplex(8);
                 let wire = raw.to_vec();
@@ -3744,10 +3730,14 @@ mod tests {
                     upstream_writer.flush().await.unwrap();
                 });
                 let (mut client_writer, mut client_reader) = tokio::io::duplex(4096);
-                let written =
-                    write_chunked_response_body(&mut client_writer, &mut upstream_reader, head, b"")
-                        .await
-                        .unwrap();
+                let written = write_chunked_response_body(
+                    &mut client_writer,
+                    &mut upstream_reader,
+                    head,
+                    b"",
+                )
+                .await
+                .unwrap();
                 writer.await.unwrap();
                 drop(client_writer);
                 let mut received = Vec::new();
@@ -3764,8 +3754,7 @@ mod tests {
     fn chunked_response_relay_rejects_malformed_truncated_and_oversized_frames() {
         body_test_runtime().block_on(async {
             let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
-            let oversized_line =
-                format!("{}0\r\n", "a".repeat(MAX_RESPONSE_CHUNK_LINE_BYTES + 1));
+            let oversized_line = format!("{}0\r\n", "a".repeat(MAX_RESPONSE_CHUNK_LINE_BYTES + 1));
             let oversized_trailer_line = format!(
                 "0\r\nX: {}\r\n\r\n",
                 "a".repeat(MAX_RESPONSE_CHUNK_LINE_BYTES + 1)
@@ -3782,10 +3771,7 @@ mod tests {
                     b"10000000000000000\r\n".to_vec(),
                     "无效的上游 chunked 分块长度",
                 ),
-                (
-                    b"5\r\nhelloX\r\n0\r\n\r\n".to_vec(),
-                    "数据块末尾缺少 CRLF",
-                ),
+                (b"5\r\nhelloX\r\n0\r\n\r\n".to_vec(), "数据块末尾缺少 CRLF"),
                 (b"5\r\nhello".to_vec(), "结束块前关闭"),
                 (b"3\r\nabc\r\n".to_vec(), "结束块前关闭"),
                 (b"0\r\nX-Test: yes\r\n".to_vec(), "结束块前关闭"),
@@ -3799,10 +3785,14 @@ mod tests {
                 upstream_writer.write_all(&wire).await.unwrap();
                 drop(upstream_writer);
                 let (mut client_writer, mut client_reader) = tokio::io::duplex(128 * 1024);
-                let (written, message) =
-                    write_chunked_response_body(&mut client_writer, &mut upstream_reader, head, b"")
-                        .await
-                        .unwrap_err();
+                let (written, message) = write_chunked_response_body(
+                    &mut client_writer,
+                    &mut upstream_reader,
+                    head,
+                    b"",
+                )
+                .await
+                .unwrap_err();
                 assert!(message.contains(expected), "{message} / {expected}");
                 assert!(written >= head.len() as u64);
                 drop(client_writer);
@@ -3979,10 +3969,7 @@ mod tests {
         let mut second = Vec::new();
         client.read_to_end(&mut second).unwrap();
         let second = String::from_utf8(second).unwrap();
-        assert!(
-            second.starts_with("HTTP/1.1 200 OK\r\n"),
-            "{second}"
-        );
+        assert!(second.starts_with("HTTP/1.1 200 OK\r\n"), "{second}");
         assert!(
             second.contains("\r\nConnection: keep-alive\r\n"),
             "{second}"
