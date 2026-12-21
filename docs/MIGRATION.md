@@ -17,7 +17,7 @@
 | `packages/gui`（Electron 主进程 + Vue 渲染进程） | `crates/ds-gpui` | 一个原生进程：GPUI 渲染 + 直接调用 Rust 核心 |
 | `packages/core`（配置、插件、系统集成） | `crates/ds-core` 的 `config`、`rules`、`stats`、`system_proxy` | 去掉 Node 运行时与 Electron IPC |
 | `packages/mitmproxy`（假 TLS 服务、请求处理、上游传输） | `crates/ds-core/src/proxy.rs`、`ca.rs` | Tokio + rustls + rcgen 的独立实现 |
-| Node `http-proxy` / `request` | `httparse` + Tokio TCP/TLS | 仅 HTTP/1.1，每连接一个请求 |
+| Node `http-proxy` / `request` | `httparse` + Tokio TCP/TLS | 仅 HTTP/1.1，每连接一个请求；chunked 请求体有界解码后以 `Content-Length` 转发 |
 | `node-forge` / 自签证书中心 | `rcgen`（ring） | ECDSA P-256 根证书，按主机签发叶证书 |
 | `sysproxy.exe` / `winreg` | `winreg` + WinINet `InternetSetOptionW` | 当前用户代理；不含 UAC 或服务模式 |
 | `log4js` 与流量监控 | `stats.rs` | 内存环形缓冲 + JSONL |
@@ -53,7 +53,7 @@
 | macOS / Linux 自动系统代理 | ❌ 未迁移 | 核心仍可跨平台编译，系统集成为 Windows |
 | 托盘、开机自启、自动更新、安装包签名 | ❌ 未迁移 | 当前产物为单个未签名 `.exe` |
 | HTTP/2、HTTP/3、WebSocket 升级穿透 MITM | ❌ 未实现 | CONNECT 隧道本身可承载任意上层协议 |
-| 分块请求体（`Transfer-Encoding: chunked`） | ❌ 未实现 | 返回 400/说明；常见 JSON/表单带 `Content-Length` 可用 |
+| 分块请求体（`Transfer-Encoding: chunked`） | ✅ 已实现（有界缓冲） | 支持分块扩展与 trailers；解码后的正文受 `max_request_body_bytes` 限制，向上游改发准确 `Content-Length`；其他传输编码与 TE+CL 冲突明确拒绝 |
 | 上游连接池与 keep-alive | ❌ 未实现 | 转发请求强制 `Connection: close`，以吞吐换实现简洁 |
 
 ## 有意为之的设计差异
@@ -62,7 +62,7 @@
 2. **不自动拉取远程配置**：上游的远程配置可更新镜像和脚本；本重写默认完全离线地使用内置配置，避免远程内容在用户不知情时改变流量去向。
 3. **不执行远程脚本**：上游的油猴脚本/响应脚本注入能实现更丰富的 GitHub 页面增强；本项目不在代理中执行 JS，因此这部分功能不在当前范围。
 4. **默认镜像只是示例**：上游的镜像地址随远程配置变化；本项目内置 `ghfast.top` 等公共地址作为可编辑的起点，不能保证长期可用。
-5. **HTTP/1.1 简化传输**：为了在无 Node 生态依赖的情况下获得可审计的核心，当前代理每个客户端连接处理一个请求，并在上游请求中强制 `Connection: close`；不使用 HTTP/2 或连接池。大文件响应按块流式转发，不整体缓存在内存。
+5. **HTTP/1.1 简化传输**：为了在无 Node 生态依赖的情况下获得可审计的核心，当前代理每个客户端连接处理一个请求，并在上游请求中强制 `Connection: close`；不使用 HTTP/2 或连接池。大文件响应按块流式转发，不整体缓存在内存；请求体（包括 chunked 解码后）则按上限整块缓冲，以保证请求头上限、正文上限和上游 `Content-Length` 一致。
 6. **工具链集成必须显式且可恢复**：应用不会在启动代理时自动改动 Git、npm 或 pip 配置，也不会关闭 `http.sslVerify` / `strict-ssl` 或修改工具信任库。用户点击“应用”后才写入用户级代理键并保存原文快照；正常停止代理、退出应用或点击“恢复”时会尝试还原。若文件在应用后被外部修改，恢复会拒绝覆盖并提示检查。
 7. **网络诊断只读且有固定边界**：只有用户点击按钮才向固定目标 `github.com:443` 与内置 DoH 服务发起请求；不接受任意主机/端口输入，不经过本地代理，不携带本地配置或流量内容，不写 `traffic.jsonl`，也不自动修改 DNS、系统代理或规则。所有 TLS 连接使用可信根校验证书，不提供“忽略证书错误”的诊断开关。
 
@@ -71,7 +71,7 @@
 1. **补齐上游工具链集成（第一增量已完成）**：Git、npm、pip 的用户级代理配置已支持显式应用、状态检查与快照恢复；npm 镜像环境变量、包源切换以及 xget / free-eye 仍待后续。
 2. **DNS 与连通性诊断（只读第一增量已完成）**：已实现手动触发的系统 DNS、DoH A 记录、候选 IP TCP 延迟测速、TLS 握手与 GitHub HTTP 响应分层检查；自动 DNS 优选、上游路由切换与持续探测仍待后续。
 3. **多平台系统代理**：macOS `networksetup`/SCNetworkConfiguration，Linux GNOME/KDE 与 `http_proxy` 环境变量；抽象为平台 trait。
-4. **传输层增强**：HTTP/1.1 keep-alive 与分块请求体、连接池、WebSocket 升级穿透；在规则动作中支持请求/响应头改写。
+4. **传输层增强（第一增量已完成）**：`Transfer-Encoding: chunked` 请求体与 `Expect: 100-continue` 已实现；HTTP/1.1 keep-alive、连接池、请求/响应流式复用、WebSocket 升级穿透和通用头改写仍待后续。
 5. **桌面产品化**：托盘、开机自启、退出确认与系统代理恢复保护、应用图标、代码签名安装包、自动更新（签名校验）。
 6. **规则生态**：导入上游 JSON5 规则的安全转换器（拒绝脚本/SNI 等高风险动作），以及配置校验报告。
 

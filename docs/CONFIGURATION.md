@@ -47,6 +47,16 @@
 | `max_request_body_bytes` | `33554432` | 单请求体上限（32 MiB）。 |
 | `max_header_bytes` | `65536` | 请求头上限（64 KiB）。 |
 
+### 请求体与 `Expect: 100-continue`
+
+`max_request_body_bytes` 限制的是解码后的请求正文字节数：带 `Content-Length` 的请求按声明长度检查；`Transfer-Encoding: chunked` 请求在解码过程中累计实际正文，超过上限立即以 400 拒绝且不会连接上游。请求体（包括 chunked 解码结果）会整块缓冲在内存中后再转发，当前不是流式上传，也不支持 keep-alive 复用。
+
+- 带 `Content-Length` 的转发请求保留原正文，并以同一长度重新生成上游 `Content-Length`；重复且冲突的 `Content-Length` 会被拒绝。
+- `Transfer-Encoding: chunked` 必须是唯一传输编码（`identity` 可忽略）。支持分块扩展（`;ext=...`，忽略内容）和 trailer 段；trailer 会被读取但不转发。分块长度行或 trailer 单行上限 8 KiB，trailer 总计上限 64 KiB，畸形长度、缺少分块末尾 CRLF、提前 EOF 都返回 400。
+- 请求同时带 `Transfer-Encoding: chunked` 与 `Content-Length`、携带多个未知/嵌套传输编码（如 `gzip, chunked`）时明确拒绝。上游发送解码后的正文，移除 `Transfer-Encoding`、`Trailer` 与 `Expect`，并改发准确的 `Content-Length`。
+- 对将被转发的非空请求（含 chunked），若客户端发送 `Expect: 100-continue`，代理先回复 `HTTP/1.1 100 Continue`，再读取并转发。重定向、阻断、Mock 等本地动作直接返回最终响应，不读取请求体。上游已改为立即发送缓冲正文，因此不会把 `Expect` 头转发给上游。
+- 仅请求方向支持 chunked；上游响应原本就按块从上游流式复制到客户端，不整体缓存。请求与响应均未实现 gzip/deflate 自动解压；HTTPS 内的同样请求体规则仅进入按需 MITM 的流量，未命中规则的 CONNECT 隧道保持原样透传。
+
 ### `system_proxy`
 
 | 字段 | 默认值 | 说明 |
