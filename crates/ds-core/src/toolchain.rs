@@ -1,4 +1,4 @@
-//! Explicit, reversible proxy configuration for local developer tools.
+//! Explicit, reversible proxy and package-source configuration for local developer tools.
 //!
 //! Only user-level configuration is managed: `~/.gitconfig` (through `git config
 //! --file`), `~/.npmrc`, and the per-user pip INI file. Every apply stores a snapshot
@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-const STATE_VERSION: u32 = 1;
-const NPM_KEYS: [&str; 2] = ["proxy", "https-proxy"];
+const STATE_VERSION: u32 = 2;
+const LEGACY_STATE_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
@@ -58,6 +58,7 @@ pub struct ToolchainStatus {
     pub config_path: PathBuf,
     pub state: ToolchainState,
     pub applied_proxy: Option<String>,
+    pub applied_source: Option<String>,
     pub config_exists: bool,
 }
 
@@ -106,10 +107,34 @@ struct ToolState {
     version: u32,
     tool: String,
     config_path: String,
-    proxy_url: String,
+    #[serde(default)]
+    proxy_url: Option<String>,
+    #[serde(default)]
+    package_source: Option<String>,
     /// Exact text before the first apply; `None` means the file did not exist.
     original: Option<String>,
     applied_sha256: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyToolStateV1 {
+    version: u32,
+    tool: String,
+    config_path: String,
+    proxy_url: String,
+    original: Option<String>,
+    applied_sha256: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct StateVersionProbe {
+    version: u32,
+}
+
+enum SettingValue {
+    Proxy(String),
+    PackageSource(String),
 }
 
 /// Manages the user-level proxy settings of Git, npm and pip.
@@ -160,20 +185,28 @@ impl ToolchainManager {
     pub fn inspect(&self, tool: Tool) -> ToolchainStatus {
         let config_path = self.config_path(tool).to_path_buf();
         let config_exists = config_path.exists();
-        let (state, applied_proxy) = match self.load_state(tool) {
-            Err(error) => (ToolchainState::Invalid(format!("{error:#}")), None),
-            Ok(None) => (ToolchainState::NotApplied, None),
+        let (state, applied_proxy, applied_source) = match self.load_state(tool) {
+            Err(error) => (ToolchainState::Invalid(format!("{error:#}")), None, None),
+            Ok(None) => (ToolchainState::NotApplied, None, None),
             Ok(Some(saved)) => match read_config(&config_path) {
-                Err(error) => (ToolchainState::Invalid(format!("{error:#}")), None),
+                Err(error) => (ToolchainState::Invalid(format!("{error:#}")), None, None),
                 Ok(current) => {
                     let current_hash = current.as_deref().map(|text| sha256_hex(text.as_bytes()));
                     if current_hash.as_deref() == Some(saved.applied_sha256.as_str()) {
-                        (ToolchainState::Applied, Some(saved.proxy_url))
+                        (
+                            ToolchainState::Applied,
+                            saved.proxy_url,
+                            saved.package_source,
+                        )
                     } else if snapshots_equal(&current, &saved.original) {
                         // The user already put the file back (or apply was a no-op).
-                        (ToolchainState::NotApplied, None)
+                        (ToolchainState::NotApplied, None, None)
                     } else {
-                        (ToolchainState::Modified, Some(saved.proxy_url))
+                        (
+                            ToolchainState::Modified,
+                            saved.proxy_url,
+                            saved.package_source,
+                        )
                     }
                 }
             },
@@ -183,6 +216,7 @@ impl ToolchainManager {
             config_path,
             state,
             applied_proxy,
+            applied_source,
             config_exists,
         }
     }
@@ -194,13 +228,29 @@ impl ToolchainManager {
     /// the file still matches either the previous applied content or the original.
     pub fn apply(&self, tool: Tool, proxy_url: &str) -> Result<()> {
         let proxy_url = normalize_proxy_url(proxy_url)?;
+        self.apply_setting(tool, SettingValue::Proxy(proxy_url))
+    }
+
+    /// Switch npm's user `registry` or pip's `[global] index-url` to an HTTPS source.
+    ///
+    /// This shares the original snapshot with proxy settings: applying one never removes
+    /// the other, and `restore` returns the whole file to its pre-application content.
+    pub fn set_package_source(&self, tool: Tool, source_url: &str) -> Result<()> {
+        if tool == Tool::Git {
+            bail!("Git 集成仅管理本地代理，不支持切换包源");
+        }
+        let source_url = normalize_package_source_url(source_url)?;
+        self.apply_setting(tool, SettingValue::PackageSource(source_url))
+    }
+
+    fn apply_setting(&self, tool: Tool, setting: SettingValue) -> Result<()> {
         let _guard = lock_operations();
         let path = self.config_path(tool).to_path_buf();
         let before = read_config(&path)?;
         let existing = self.load_state(tool)?;
 
-        let original = match existing {
-            None => before.clone(),
+        let (original, mut proxy_url, mut package_source) = match existing {
+            None => (before.clone(), None, None),
             Some(saved) => {
                 let current_matches_applied = before
                     .as_deref()
@@ -208,20 +258,29 @@ impl ToolchainManager {
                     .as_deref()
                     == Some(saved.applied_sha256.as_str());
                 if current_matches_applied {
-                    saved.original
+                    (saved.original, saved.proxy_url, saved.package_source)
                 } else if snapshots_equal(&before, &saved.original) {
-                    before.clone()
+                    (before.clone(), None, None)
                 } else {
                     bail!(
-                        "{} 的配置在应用后已被修改，未覆盖。请先检查该文件；确认后可手动移除其中的代理项并删除快照 {} 再重试",
+                        "{} 的配置在应用后已被修改，未覆盖。请先检查该文件；确认后可手动移除其中的受管代理/包源项并删除快照 {} 再重试",
                         path.display(),
                         self.state_path(tool).display()
                     );
                 }
             }
         };
-
-        if let Err(error) = self.write_proxy(tool, &path, before.as_deref(), &proxy_url) {
+        let write_result = match &setting {
+            SettingValue::Proxy(url) => {
+                proxy_url = Some(url.clone());
+                self.write_proxy(tool, &path, before.as_deref(), url)
+            }
+            SettingValue::PackageSource(url) => {
+                package_source = Some(url.clone());
+                self.write_package_source(tool, &path, before.as_deref(), url)
+            }
+        };
+        if let Err(error) = write_result {
             return Err(rollback_error(&path, before.as_deref(), error));
         }
 
@@ -239,6 +298,7 @@ impl ToolchainManager {
             tool: tool.key().to_string(),
             config_path: path.to_string_lossy().into_owned(),
             proxy_url,
+            package_source,
             original: original.clone(),
             applied_sha256: sha256_hex(after.as_bytes()),
         };
@@ -302,6 +362,27 @@ impl ToolchainManager {
         }
     }
 
+    fn write_package_source(
+        &self,
+        tool: Tool,
+        path: &Path,
+        before: Option<&str>,
+        source_url: &str,
+    ) -> Result<()> {
+        match tool {
+            Tool::Git => bail!("Git 集成不管理包源"),
+            Tool::Npm => {
+                let updated = set_npmrc_values(before.unwrap_or(""), &[("registry", source_url)]);
+                write_text_config(path, &updated)
+            }
+            Tool::Pip => {
+                let updated =
+                    set_pip_global_value(before.unwrap_or(""), "index-url", source_url);
+                write_text_config(path, &updated)
+            }
+        }
+    }
+
     fn load_state(&self, tool: Tool) -> Result<Option<ToolState>> {
         let path = self.state_path(tool);
         let text = match fs::read_to_string(&path) {
@@ -312,15 +393,29 @@ impl ToolchainManager {
                     .with_context(|| format!("无法读取工具配置快照 {}", path.display()));
             }
         };
-        let saved: ToolState = serde_json::from_str(&text)
+        let probe: StateVersionProbe = serde_json::from_str(&text)
             .with_context(|| format!("工具配置快照不是有效的 JSON: {}", path.display()))?;
-        if saved.version != STATE_VERSION {
-            bail!(
-                "工具配置快照版本不受支持: {}（期望 {}）",
-                saved.version,
-                STATE_VERSION
-            );
-        }
+        let saved = match probe.version {
+            LEGACY_STATE_VERSION => {
+                let legacy: LegacyToolStateV1 = serde_json::from_str(&text).with_context(|| {
+                    format!("旧版工具配置快照不是有效的 v1 JSON: {}", path.display())
+                })?;
+                ToolState {
+                    version: STATE_VERSION,
+                    tool: legacy.tool,
+                    config_path: legacy.config_path,
+                    proxy_url: Some(legacy.proxy_url),
+                    package_source: None,
+                    original: legacy.original,
+                    applied_sha256: legacy.applied_sha256,
+                }
+            }
+            STATE_VERSION => serde_json::from_str(&text)
+                .with_context(|| format!("工具配置快照不是有效的 JSON: {}", path.display()))?,
+            version => bail!(
+                "工具配置快照版本不受支持: {version}（支持 {LEGACY_STATE_VERSION} 与 {STATE_VERSION}）"
+            ),
+        };
         if saved.tool != tool.key() {
             bail!("工具配置快照类型不匹配: {}", path.display());
         }
@@ -394,6 +489,33 @@ fn normalize_proxy_url(proxy_url: &str) -> Result<String> {
         bail!("本地代理地址不能包含路径");
     }
     Ok(trimmed.trim_end_matches('/').to_string())
+}
+
+fn normalize_package_source_url(source_url: &str) -> Result<String> {
+    let trimmed = source_url.trim();
+    if trimmed.is_empty() {
+        bail!("包源地址不能为空");
+    }
+    if trimmed
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
+        bail!("包源地址不能包含空白或控制字符");
+    }
+    let parsed = Url::parse(trimmed).context("包源地址不是有效的 URL")?;
+    if parsed.scheme() != "https" {
+        bail!("包源切换仅接受 https:// 地址");
+    }
+    if parsed.host_str().is_none() {
+        bail!("包源地址必须包含主机名");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("包源地址不接受内嵌用户名或密码");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        bail!("包源地址不能包含查询串或片段");
+    }
+    Ok(trimmed.to_string())
 }
 
 fn read_config(path: &Path) -> Result<Option<String>> {
@@ -517,12 +639,19 @@ fn split_line_ending(line: &str) -> (&str, &str) {
 }
 
 fn set_npmrc_proxy(original: &str, proxy_url: &str) -> String {
+    set_npmrc_values(
+        original,
+        &[("proxy", proxy_url), ("https-proxy", proxy_url)],
+    )
+}
+
+fn set_npmrc_values(original: &str, entries: &[(&str, &str)]) -> String {
     let eol = if original.contains("\r\n") {
         "\r\n"
     } else {
         "\n"
     };
-    let mut seen = [false; NPM_KEYS.len()];
+    let mut seen = vec![false; entries.len()];
     let mut output = String::with_capacity(original.len() + 128);
 
     for line in original.split_inclusive('\n') {
@@ -533,16 +662,18 @@ fn set_npmrc_proxy(original: &str, proxy_url: &str) -> String {
         } else {
             content.split_once('=').and_then(|(key, _)| {
                 let key = key.trim().to_ascii_lowercase();
-                NPM_KEYS.iter().position(|candidate| *candidate == key)
+                entries
+                    .iter()
+                    .position(|(candidate, _)| candidate.eq_ignore_ascii_case(&key))
             })
         };
         if let Some(index) = managed {
             // Keep one canonical entry and drop later duplicates so the last value
             // cannot silently undo the proxy we write.
             if !seen[index] {
-                output.push_str(NPM_KEYS[index]);
+                output.push_str(entries[index].0);
                 output.push('=');
-                output.push_str(proxy_url);
+                output.push_str(entries[index].1);
                 output.push_str(ending);
                 seen[index] = true;
             }
@@ -551,14 +682,14 @@ fn set_npmrc_proxy(original: &str, proxy_url: &str) -> String {
         }
     }
 
-    for (index, key) in NPM_KEYS.iter().enumerate() {
+    for (index, (key, value)) in entries.iter().enumerate() {
         if !seen[index] {
             if !output.is_empty() && !output.ends_with('\n') {
                 output.push_str(eol);
             }
             output.push_str(key);
             output.push('=');
-            output.push_str(proxy_url);
+            output.push_str(value);
             output.push_str(eol);
         }
     }
@@ -572,6 +703,10 @@ fn pip_key(content: &str) -> Option<&str> {
 }
 
 fn set_pip_proxy(original: &str, proxy_url: &str) -> String {
+    set_pip_global_value(original, "proxy", proxy_url)
+}
+
+fn set_pip_global_value(original: &str, managed_key: &str, value: &str) -> String {
     let eol = if original.contains("\r\n") {
         "\r\n"
     } else {
@@ -593,8 +728,9 @@ fn set_pip_proxy(original: &str, proxy_url: &str) -> String {
                 if ending.is_empty() {
                     output.push_str(eol);
                 }
-                output.push_str("proxy = ");
-                output.push_str(proxy_url);
+                output.push_str(managed_key);
+                output.push_str(" = ");
+                output.push_str(value);
                 output.push_str(eol);
                 inserted = true;
             }
@@ -604,11 +740,12 @@ fn set_pip_proxy(original: &str, proxy_url: &str) -> String {
         let is_comment = trimmed.starts_with('#') || trimmed.starts_with(';');
         if section == "global"
             && !is_comment
-            && pip_key(content).is_some_and(|key| key.eq_ignore_ascii_case("proxy"))
+            && pip_key(content).is_some_and(|key| key.eq_ignore_ascii_case(managed_key))
         {
             if !inserted {
-                output.push_str("proxy = ");
-                output.push_str(proxy_url);
+                output.push_str(managed_key);
+                output.push_str(" = ");
+                output.push_str(value);
                 if ending.is_empty() {
                     output.push_str(eol);
                 } else {
@@ -630,8 +767,9 @@ fn set_pip_proxy(original: &str, proxy_url: &str) -> String {
         }
         output.push_str("[global]");
         output.push_str(eol);
-        output.push_str("proxy = ");
-        output.push_str(proxy_url);
+        output.push_str(managed_key);
+        output.push_str(" = ");
+        output.push_str(value);
         output.push_str(eol);
     }
     output
@@ -863,6 +1001,175 @@ mod tests {
         manager.restore(Tool::Git).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         assert!(!manager.state_path(Tool::Git).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn npm_registry_and_proxy_share_one_reversible_snapshot() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::Npm).to_path_buf();
+        let original = "registry=https://old.example/\nproxy=http://old.proxy:8080\nfund=false\n";
+        write_file(&path, original);
+
+        manager.apply(Tool::Npm, "http://127.0.0.1:45701").unwrap();
+        let after_proxy = fs::read_to_string(&path).unwrap();
+        assert!(after_proxy.contains("registry=https://old.example/\n"));
+        assert!(after_proxy.contains("proxy=http://127.0.0.1:45701\n"));
+        assert!(after_proxy.contains("https-proxy=http://127.0.0.1:45701\n"));
+
+        manager
+            .set_package_source(Tool::Npm, "https://registry.npmmirror.com/")
+            .unwrap();
+        let combined = fs::read_to_string(&path).unwrap();
+        assert!(combined.contains("registry=https://registry.npmmirror.com/\n"));
+        assert!(combined.contains("proxy=http://127.0.0.1:45701\n"));
+        assert!(!combined.contains("old.proxy"));
+        let status = manager.inspect(Tool::Npm);
+        assert_eq!(status.state, ToolchainState::Applied);
+        assert_eq!(
+            status.applied_proxy.as_deref(),
+            Some("http://127.0.0.1:45701")
+        );
+        assert_eq!(
+            status.applied_source.as_deref(),
+            Some("https://registry.npmmirror.com/")
+        );
+
+        manager
+            .set_package_source(Tool::Npm, "https://registry.npmjs.org/")
+            .unwrap();
+        let switched = fs::read_to_string(&path).unwrap();
+        assert!(switched.contains("registry=https://registry.npmjs.org/\n"));
+        assert_eq!(switched.matches("registry=").count(), 1);
+        assert!(switched.contains("proxy=http://127.0.0.1:45701\n"));
+
+        manager.restore(Tool::Npm).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(manager.inspect(Tool::Npm).state, ToolchainState::NotApplied);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pip_source_then_proxy_compose_and_restore_first_snapshot() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::Pip).to_path_buf();
+        let original = "[global]\r\nindex-url = https://old.example/simple/\r\ntrusted-host = old.example\r\nproxy = http://old.proxy:8080\r\n\r\n[install]\r\nproxy = http://install.proxy:9\r\n";
+        write_file(&path, original);
+
+        manager
+            .set_package_source(Tool::Pip, "https://pypi.tuna.tsinghua.edu.cn/simple/")
+            .unwrap();
+        let after_source = fs::read_to_string(&path).unwrap();
+        assert!(after_source.contains("index-url = https://pypi.tuna.tsinghua.edu.cn/simple/\r\n"));
+        assert!(after_source.contains("proxy = http://old.proxy:8080\r\n"));
+        assert!(after_source.contains("trusted-host = old.example\r\n"));
+        assert!(after_source.contains("[install]\r\nproxy = http://install.proxy:9\r\n"));
+
+        manager.apply(Tool::Pip, "http://127.0.0.1:45702").unwrap();
+        let combined = fs::read_to_string(&path).unwrap();
+        assert!(combined.contains("index-url = https://pypi.tuna.tsinghua.edu.cn/simple/\r\n"));
+        assert!(combined.contains("proxy = http://127.0.0.1:45702\r\n"));
+        assert!(!combined.contains("old.proxy"));
+        let status = manager.inspect(Tool::Pip);
+        assert_eq!(status.state, ToolchainState::Applied);
+        assert_eq!(
+            status.applied_source.as_deref(),
+            Some("https://pypi.tuna.tsinghua.edu.cn/simple/")
+        );
+        assert_eq!(
+            status.applied_proxy.as_deref(),
+            Some("http://127.0.0.1:45702")
+        );
+
+        manager.restore(Tool::Pip).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(manager.inspect(Tool::Pip).state, ToolchainState::NotApplied);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn package_source_on_missing_file_and_invalid_urls_are_handled_safely() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let npm_path = manager.config_path(Tool::Npm).to_path_buf();
+        manager
+            .set_package_source(Tool::Npm, "https://registry.npmmirror.com/")
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&npm_path).unwrap(),
+            "registry=https://registry.npmmirror.com/\n"
+        );
+        manager.restore(Tool::Npm).unwrap();
+        assert!(!npm_path.exists());
+
+        let original = "registry=https://registry.npmjs.org/\n";
+        write_file(&npm_path, original);
+        for invalid in [
+            "",
+            "http://registry.npmmirror.com/",
+            "https://user:secret@registry.example/",
+            "https://registry.example/?token=1",
+            "https://registry.example/#fragment",
+            "https://registry.example/\nregistry=https://evil.example/",
+        ] {
+            assert!(
+                manager.set_package_source(Tool::Npm, invalid).is_err(),
+                "{invalid}"
+            );
+            assert_eq!(fs::read_to_string(&npm_path).unwrap(), original);
+            assert_eq!(manager.inspect(Tool::Npm).state, ToolchainState::NotApplied);
+        }
+        let error = manager
+            .set_package_source(Tool::Git, "https://registry.example/")
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("不支持切换包源"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn legacy_v1_proxy_snapshot_is_migrated_without_losing_restore_baseline() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::Npm).to_path_buf();
+        let original = "registry=https://registry.npmjs.org/\n";
+        write_file(&path, original);
+        let proxy = "http://127.0.0.1:45703";
+        let applied = set_npmrc_proxy(original, proxy);
+        fs::write(&path, &applied).unwrap();
+        let legacy = serde_json::json!({
+            "version": 1,
+            "tool": "npm",
+            "config_path": path.to_string_lossy(),
+            "proxy_url": proxy,
+            "original": original,
+            "applied_sha256": sha256_hex(applied.as_bytes()),
+        });
+        write_file(
+            &manager.state_path(Tool::Npm),
+            &serde_json::to_string_pretty(&legacy).unwrap(),
+        );
+
+        let status = manager.inspect(Tool::Npm);
+        assert_eq!(status.state, ToolchainState::Applied);
+        assert_eq!(status.applied_proxy.as_deref(), Some(proxy));
+        assert_eq!(status.applied_source, None);
+
+        manager
+            .set_package_source(Tool::Npm, "https://registry.npmmirror.com/")
+            .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(manager.state_path(Tool::Npm)).unwrap())
+                .unwrap();
+        assert_eq!(saved["version"], 2);
+        assert_eq!(saved["proxy_url"], proxy);
+        assert_eq!(saved["package_source"], "https://registry.npmmirror.com/");
+        assert_eq!(saved["original"], original);
+
+        manager.restore(Tool::Npm).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(!manager.state_path(Tool::Npm).exists());
         let _ = fs::remove_dir_all(root);
     }
 }

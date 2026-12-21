@@ -316,6 +316,28 @@ impl DevSidecarApp {
         cx.notify();
     }
 
+    fn apply_package_source(
+        &mut self,
+        tool: Tool,
+        source_url: &'static str,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let result = self.toolchain.set_package_source(tool, source_url);
+        self.refresh_toolchain_statuses();
+        self.notice = Some(match result {
+            Ok(()) => Notice::ok(format!(
+                "{} 包源已切换为 {label}（{source_url}）；配置原文快照保留，可点击恢复",
+                tool_display_name(tool)
+            )),
+            Err(error) => Notice::error(format!(
+                "切换{}包源失败：{error:#}",
+                tool_display_name(tool)
+            )),
+        });
+        cx.notify();
+    }
+
     fn restore_toolchain(&mut self, tool: Tool, cx: &mut Context<Self>) {
         let result = self.toolchain.restore(tool);
         self.refresh_toolchain_statuses();
@@ -1940,7 +1962,7 @@ impl DevSidecarApp {
             .count();
         let mut root = div().flex().flex_col().gap_4().w_full().child(page_header(
             "开发工具",
-            "把 Git、npm、pip 的用户级配置指向本地代理。只有点击“应用”才会写入，并在停止代理或退出应用时尝试恢复。".into(),
+            "把 Git、npm、pip 的用户级配置指向本地代理，并可为 npm / pip 显式切换包源。只有点击按钮才会写入，二者共用原文快照并可恢复。".into(),
         ));
         if let Some(notice) = self.render_notice() {
             root = root.child(notice);
@@ -2036,7 +2058,7 @@ impl DevSidecarApp {
                 .border_color(rgb(0x5b4625))
                 .text_xs()
                 .text_color(rgb(WARN))
-                .child("恢复依据保存在本机数据目录的 toolchain 子目录中，可能包含应用前的代理值（如原地址内嵌凭据）。请勿分享该目录。若应用后手工改过受管配置文件，自动恢复会拒绝覆盖并提示检查。本页不会修改工具信任库或关闭 TLS 校验；若请求命中 HTTPS 拦截规则，请先把本地根证书加入对应工具的信任库。")
+                .child("恢复依据保存在本机数据目录的 toolchain 子目录中，可能包含应用前的代理值（如原地址内嵌凭据）与包源配置。请勿分享该目录。若应用后手工改过受管配置文件，自动恢复会拒绝覆盖并提示检查。包源预设只接受 HTTPS，第三方镜像会看到你的包请求与来源 IP；本页不会修改环境变量、工具信任库或关闭 TLS 校验；若请求命中 HTTPS 拦截规则，请先把本地根证书加入对应工具的信任库。")
         );
         root.into_any_element()
     }
@@ -2055,12 +2077,12 @@ impl DevSidecarApp {
                 "http.proxy、https.proxy",
             ),
             Tool::Npm => (
-                "写入用户主目录的 ~/.npmrc；保留其他键与注释，不修改 registry、strict-ssl。",
-                "proxy、https-proxy",
+                "写入用户主目录的 ~/.npmrc；保留其他键与注释，不修改 strict-ssl。可选切换 registry 包源。",
+                "proxy、https-proxy、registry",
             ),
             Tool::Pip => (
-                "写入当前用户的 pip 配置文件（Windows 为 %APPDATA%\\pip\\pip.ini）；只管理 [global] 段。",
-                "global.proxy",
+                "写入当前用户的 pip 配置文件（Windows 为 %APPDATA%\\pip\\pip.ini）；只管理 [global] 段的 proxy 与 index-url。",
+                "global.proxy、global.index-url",
             ),
         };
         let (state_text, state_fg, state_bg, can_restore, can_apply) = match &status.state {
@@ -2154,6 +2176,52 @@ impl DevSidecarApp {
             )
             .child(code_chip(format!("配置  {}", status.config_path.display())));
 
+        let presets = package_source_presets(tool);
+        if can_apply && !presets.is_empty() {
+            let mut sources = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child("包源预设（显式切换，可恢复）："),
+                );
+            for (label, source_url, slug) in presets {
+                let label = *label;
+                let source_url = *source_url;
+                sources = sources.child(
+                    button(label, ButtonKind::Secondary)
+                        .id(SharedString::from(format!(
+                            "toolchain-source-{}-{}",
+                            tool.key(),
+                            slug
+                        )))
+                        .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.apply_package_source(tool, source_url, label, cx);
+                        })),
+                );
+            }
+            card = card.child(sources);
+        }
+
+        if let Some(applied_source) = &status.applied_source
+            && matches!(
+                &status.state,
+                ToolchainState::Applied | ToolchainState::Modified
+            )
+        {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(format!("本应用写入的包源：{applied_source}")),
+            );
+        }
+
         if let Some(applied_proxy) = &status.applied_proxy
             && matches!(
                 &status.state,
@@ -2181,7 +2249,7 @@ impl DevSidecarApp {
                     div()
                         .text_xs()
                         .text_color(rgb(WARN))
-                        .child("配置文件在应用后已被修改。为避免覆盖手工改动，本应用不会自动恢复；请检查该文件并手动移除其中的代理项。"),
+                        .child("配置文件在应用后已被修改。为避免覆盖手工改动，本应用不会自动恢复；请检查该文件并手动移除其中的代理或包源项。"),
                 );
             }
             ToolchainState::Invalid(error) => {
@@ -2689,6 +2757,32 @@ fn tool_display_name(tool: Tool) -> &'static str {
         Tool::Git => "Git",
         Tool::Npm => "npm",
         Tool::Pip => "pip",
+    }
+}
+
+const NPM_SOURCE_PRESETS: [(&str, &str, &str); 2] = [
+    ("npm 官方源", "https://registry.npmjs.org/", "npmjs"),
+    (
+        "npmmirror 镜像",
+        "https://registry.npmmirror.com/",
+        "npmmirror",
+    ),
+];
+
+const PIP_SOURCE_PRESETS: [(&str, &str, &str); 2] = [
+    ("PyPI 官方源", "https://pypi.org/simple/", "pypi"),
+    (
+        "清华 PyPI 镜像",
+        "https://pypi.tuna.tsinghua.edu.cn/simple/",
+        "tuna",
+    ),
+];
+
+fn package_source_presets(tool: Tool) -> &'static [(&'static str, &'static str, &'static str)] {
+    match tool {
+        Tool::Npm => &NPM_SOURCE_PRESETS,
+        Tool::Pip => &PIP_SOURCE_PRESETS,
+        Tool::Git => &[],
     }
 }
 
