@@ -2178,17 +2178,12 @@ impl DevSidecarApp {
 
         let presets = package_source_presets(tool);
         if can_apply && !presets.is_empty() {
-            let mut sources = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child("包源预设（显式切换，可恢复）："),
-                );
+            let mut sources = div().flex().flex_wrap().items_center().gap_2().child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("包源预设（显式切换，可恢复）："),
+            );
             for (label, source_url, slug) in presets {
                 let label = *label;
                 let source_url = *source_url;

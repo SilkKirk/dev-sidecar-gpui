@@ -376,8 +376,7 @@ impl ToolchainManager {
                 write_text_config(path, &updated)
             }
             Tool::Pip => {
-                let updated =
-                    set_pip_global_value(before.unwrap_or(""), "index-url", source_url);
+                let updated = set_pip_global_value(before.unwrap_or(""), "index-url", source_url);
                 write_text_config(path, &updated)
             }
         }
