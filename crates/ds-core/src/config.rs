@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::rules::{Rule, RuleSet};
 
 pub const APP_DIR_NAME: &str = ".dev-sidecar";
-pub const DEFAULT_CONFIG_SOURCE: &str = include_str!("../resources/default-config.json5");
+pub const DEFAULT_CONFIG_SOURCE: &str = include_str!("../resources/default-config.json");
 
 /// Root configuration persisted as JSON5 in the dev-sidecar home directory.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -24,7 +24,27 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        json5::from_str(DEFAULT_CONFIG_SOURCE).expect("the embedded default config must be valid")
+        serde_json::from_str(DEFAULT_CONFIG_SOURCE)
+            .expect("the embedded default config must be valid")
+    }
+}
+
+/// Parse strict JSON on the fast path (this is what the UI writes). For hand-written
+/// JSON5, use a dedicated large stack: the pest-based JSON5 parser is recursive and
+/// can exhaust the default Windows thread stack in debug builds.
+fn parse_config_text(text: &str) -> std::result::Result<Config, String> {
+    if let Ok(config) = serde_json::from_str::<Config>(text) {
+        return Ok(config);
+    }
+    let owned = text.to_owned();
+    let handle = std::thread::Builder::new()
+        .name("ds-config-json5".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || json5::from_str::<Config>(&owned).map_err(|error| error.to_string()))
+        .map_err(|error| format!("无法创建 JSON5 解析线程: {error}"))?;
+    match handle.join() {
+        Ok(result) => result,
+        Err(_) => Err("JSON5 解析线程异常终止（配置可能过于复杂）".into()),
     }
 }
 
@@ -187,7 +207,8 @@ impl ConfigStore {
         if path.exists() {
             let text = fs::read_to_string(&path)
                 .with_context(|| format!("无法读取配置文件 {}", path.display()))?;
-            let config: Config = json5::from_str(&text)
+            let config = parse_config_text(&text)
+                .map_err(anyhow::Error::msg)
                 .with_context(|| format!("配置文件不是有效的 JSON5: {}", path.display()))?;
             config
                 .validate()
@@ -230,6 +251,20 @@ mod tests {
         let mut config = Config::default();
         config.server.port = 0;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn json5_comments_unquoted_keys_and_trailing_commas_are_accepted() {
+        let text = r#"{
+            // JSON5-only syntax
+            version: 1,
+            server: { host: "127.0.0.1", port: 31200, },
+            rules: [],
+        }"#;
+        let config = parse_config_text(text).unwrap();
+        assert_eq!(config.server.port, 31200);
+        assert!(config.rules.is_empty());
+        assert_eq!(config.server.host, "127.0.0.1");
     }
 
     #[test]
