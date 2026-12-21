@@ -151,7 +151,7 @@ impl DevSidecarApp {
         let system_status = system_proxy::status();
         let toolchain = ToolchainManager::new(home.clone());
         let toolchain_statuses = toolchain.inspect_all();
-        let diagnostics_slot = Arc::new(Mutex::new(None));
+        let diagnostics_slot: Arc<Mutex<Option<DiagnosticReport>>> = Arc::new(Mutex::new(None));
 
         let stats_for_tick = stats.clone();
         let diagnostics_for_tick = diagnostics_slot.clone();
