@@ -8,7 +8,7 @@
 
 > 这是一个可编译、可运行、可持续演进的**原生重写基线（MVP）**，不是对上游所有插件和平台能力的逐行等价移植。完整的迁移对照与边界见[迁移说明](docs/MIGRATION.md)。
 >
-> 下面描述的是 `main` 分支的最新源码；已发布的 `v0.3.0` 已包含“开发工具”、网络诊断、chunked 请求体与 `rewrite_host` 头改写支持。
+> 下面描述的是 `main` 分支的最新源码；已发布的 `v0.3.1` 已包含“开发工具”、网络诊断（含地区 DoH 回退）、chunked 请求体与 `rewrite_host` 头改写支持。
 
 ## 为什么是 Rust + GPUI
 
@@ -90,13 +90,13 @@
 
 ## 下载已发布版本
 
-最新版本：[**DevSidecar GPUI v0.3.0 · Windows x64（网络诊断 / chunked / 头改写）**](https://github.com/SilkKirk/dev-sidecar-gpui/releases/tag/v0.3.0)。
+最新版本：[**DevSidecar GPUI v0.3.1 · Windows x64（地区 DoH 回退修复）**](https://github.com/SilkKirk/dev-sidecar-gpui/releases/tag/v0.3.1)。
 
-直接下载：[`dev-sidecar-gpui-windows-x64.exe`](https://github.com/SilkKirk/dev-sidecar-gpui/releases/download/v0.3.0/dev-sidecar-gpui-windows-x64.exe)（**17,394,688 字节**，无需安装 Rust 或 Node.js，也无需 GitHub 登录）。
+直接下载：[`dev-sidecar-gpui-windows-x64.exe`](https://github.com/SilkKirk/dev-sidecar-gpui/releases/download/v0.3.1/dev-sidecar-gpui-windows-x64.exe)（**17,394,688 字节**，无需安装 Rust 或 Node.js，也无需 GitHub 登录）。
 
-`v0.3.0` 在 `v0.2.0` 的开发工具代理配置之上，新增 **网络诊断** 页、有界 **chunked 请求体 / `Expect: 100-continue`** 和 `rewrite_host` 静态头改写，并保留无黑窗的 Windows GUI 子系统。`v0.2.0`、`v0.1.1` 与存在控制台窗口的 `v0.1.0` 仍保留用于追溯，Windows 用户请下载 `v0.3.0`。
+`v0.3.1` 在 `v0.3.0` 的基础上修复网络诊断 DoH 可达性：内置解析器按 **阿里云公共 DNS → DNSPod → 360 → Google → Cloudflare** 顺序回退，地区优先、国际保留。`v0.3.0` 的“开发工具”、网络诊断、有界 **chunked 请求体 / `Expect: 100-continue`**、`rewrite_host` 静态头改写与无黑窗 GUI 子系统全部保留。旧版本继续用于追溯，Windows 用户请下载 `v0.3.1`。
 
-`v0.3.0` SHA-256：`c9f2bfa8d13b43354f443e000cbe0fd7666b5fae3a4310a5f463d921b9b1a658`。
+`v0.3.1` SHA-256：`84730dbb832d62e738cf4b75efe8dc128939c0391194a3a1fad81950c433a8f0`。
 
 > 仓库为公开仓库，Release 附件可直接下载。可执行文件未做代码签名，Windows SmartScreen 可能提示未知发布者；请核对下文 SHA-256。
 
@@ -236,6 +236,7 @@ CI 日志是测试结果的权威来源。
 
 ### 构建验证记录
 
+- **2026-12-21 · v0.3.1**：构建源码提交 `1779ee328112ea1c89ce8fd9b8b09771e0b42763`（标签 `v0.3.1`）的 GitHub Actions run [`50799252499`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50799252499) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **43 passed / 0 failed**，新增 DoH 解析器顺序/固定查询测试 1 项；其他目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。父提交 `846e67d88cf5351cb29fac200b638696543c08a8` 将工作区版本升至 `0.3.1` 并同步地区 DoH 文档，其 run [`50798408052`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50798408052) 全绿；其 `cargo-lock` 产物仅更新 `ds-core`、`ds-gpui` 版本字段并回写为当前构建提交。修复源码提交 `ec8ac678b12cd3d9c8238cbd2ef7f6885dc2b12c` 的 run `50797573132` 也全绿（43 项测试）。Release `v0.3.1` 附件由本次成功运行的 `dev-sidecar-gpui-windows-x64` 产物（Actions 归档 6,860,635 字节，SHA-256 `7f2af010252c6c4655523dbd20fc9b3668feac041ae8be9a3f7e4ef070d3bded`）解压后原样上传并重命名为 `dev-sidecar-gpui-windows-x64.exe`：**17,394,688 字节**，`MZ=0x5A4D`、PE 签名有效、optional-header magic `0x20B`、`subsystem=2`，SHA-256 **`84730dbb832d62e738cf4b75efe8dc128939c0391194a3a1fad81950c433a8f0`**。GitHub Release API 报告附件状态 `uploaded`、大小与 `sha256` 摘要一致；同轮 `formatted-source`（归档 116,702 字节，SHA-256 `e805dd85fe2c134c8a5e9ba1ea1e261b7aa0a908f53179cb09a9ec92224b0d89`）规范化换行后与仓库源码一致，`cargo-lock` 产物规范化换行后与仓库 `Cargo.lock` 一致。修复依据为 v0.3.0 用户实机截图暴露的 Google/Cloudflare DoH 不可达；开发机已直接探测阿里云 `dns.alidns.com`、`doh.pub`、`doh.360.cn` 三个 HTTPS JSON 端点均返回 HTTP 200 与有效响应，TLS 证书分别由 GlobalSign、TrustAsia、WoTrus 签发；尚未在本机运行 v0.3.1 可执行文件，需下载者验证应用中 DoH 阶段转为通过。
 - **2026-12-21 · v0.3.0**：构建源码提交 `cfe28e3839a723738b601e57c34104d634f7381a`（标签 `v0.3.0`）的 GitHub Actions run [`50793695119`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50793695119) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **42 passed / 0 failed**；其他目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。父提交 `eb67715abd2b3464d647d9a1bb266d132f037fc4` 将工作区版本升至 `0.3.0`，其 run [`50793026944`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50793026944) 全绿；由此生成的 `cargo-lock` 产物仅将 `ds-core`、`ds-gpui` 的版本字段更新为 `0.3.0`，已回写为当前构建提交。Release `v0.3.0` 附件由本次成功运行的 `dev-sidecar-gpui-windows-x64` 产物（Actions 归档 6,860,696 字节，SHA-256 `da3ad2d26aaccca8b9caaee9bed12a679ad9b0add8c07c7c6d11790e6fc0af6d`）解压后原样上传并重命名为 `dev-sidecar-gpui-windows-x64.exe`：**17,394,688 字节**，`MZ=0x5A4D`、PE 签名有效、optional-header magic `0x20B`、`subsystem=2`，SHA-256 **`c9f2bfa8d13b43354f443e000cbe0fd7666b5fae3a4310a5f463d921b9b1a658`**。GitHub Release API 报告附件状态 `uploaded`、大小与 `sha256` 摘要一致；同轮 `formatted-source`（归档 116,415 字节，SHA-256 `238886f23175bc96e1a17d98ab56b64b88bb3bffa203698d9a5f5b22ed5013b8`）规范化换行后与仓库源码一致，`cargo-lock` 产物规范化换行后与仓库 `Cargo.lock` 一致。用户随后下载并实际运行了 `v0.3.0`：界面显示 `Rust core v0.3.0`，网络诊断得到“整体可达”；系统 DNS（16 ms）、TCP 候选（1/1，最快 89 ms）、TLS（119 ms）与 GitHub HTTP（64 ms）通过，但内置 DoH 的 Google 超时（3000 ms）且 Cloudflare 被重置（3107 ms 阶段失败）。这证明新增页面已可运行，同时暴露当前内置 DoH 端点在部分网络不可用，后续需补充可达的备用解析器。
 - **2026-12-21 · main rewrite_host 头改写迁移（未发布）**：源码提交 `6adc7ad0bc38c4e82b88af9994a025f8e95d417a` 的 GitHub Actions run [`50791224183`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50791224183) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` 42 passed / 0 failed，其中新增头改写校验/回环测试 4 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（归档 116,217 字节，SHA-256 `a43b54b3d4be19f949dd9fd583ffbd6e63e483f9000e0bfce7415cc9cc445efa`）已回写到提交 `7583c1458af9465ee5c9f5b727100da0fa4a5620`；同轮 `cargo-lock` 产物规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。该功能仍在 `main` 开发中，不在已发布的 `v0.2.0` 下载包内；未在本机运行可执行文件或通过真实外部站点验证头改写。
 - **2026-12-21 · main chunked 请求体迁移（未发布）**：源码提交 `992007244766f37e1dc0a0abb69e8f48afab11ee` 的 GitHub Actions run [`50787875209`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50787875209) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` 38 passed / 0 failed，其中新增 chunked/Expect 测试 5 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（归档 113,327 字节，SHA-256 `7742a74c78304d9658f69dca95cf70fc604755c28b544d051010742c90484cfa`）已回写到提交 `8cd9178200b3e1b8eb2fb4dae7eeb11249c8b9fc`；同轮 `cargo-lock` 产物规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。该功能仍在 `main` 开发中，不在已发布的 `v0.2.0` 下载包内；未在本机运行可执行文件或对真实外部站点进行 chunked 上传。
