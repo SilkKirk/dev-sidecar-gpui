@@ -10,7 +10,8 @@ use std::{
 
 use ds_core::{
     Action, CertificateAuthority, Config, ConfigStore, Outcome, Rule, RuleSet, RunningProxy, Stats,
-    StatsSnapshot, default_home, system_proxy,
+    StatsSnapshot, Tool, ToolchainManager, ToolchainState, ToolchainStatus, default_home,
+    system_proxy,
 };
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement, Render, SharedString, Styled,
@@ -26,6 +27,7 @@ enum Page {
     Traffic,
     Certificate,
     System,
+    Toolchain,
     About,
 }
 
@@ -37,7 +39,8 @@ impl Page {
             Self::Traffic => "03",
             Self::Certificate => "04",
             Self::System => "05",
-            Self::About => "06",
+            Self::Toolchain => "06",
+            Self::About => "07",
         }
     }
 
@@ -48,6 +51,7 @@ impl Page {
             Self::Traffic => "流量日志",
             Self::Certificate => "证书中心",
             Self::System => "系统与设置",
+            Self::Toolchain => "开发工具",
             Self::About => "关于与迁移",
         }
     }
@@ -59,6 +63,7 @@ impl Page {
             Self::Traffic => "最近请求、处理结果与延迟",
             Self::Certificate => "本地根证书、叶证书与信任说明",
             Self::System => "系统代理、监听端口与代理选项",
+            Self::Toolchain => "Git、npm、pip 的用户级本地代理配置",
             Self::About => "项目来源、实现范围与构建方式",
         }
     }
@@ -98,6 +103,8 @@ pub struct DevSidecarApp {
     ca_error: Option<String>,
     system_status: system_proxy::SystemProxyStatus,
     system_proxy_owned: Arc<AtomicBool>,
+    toolchain: ToolchainManager,
+    toolchain_statuses: Vec<ToolchainStatus>,
 }
 
 impl DevSidecarApp {
@@ -134,6 +141,8 @@ impl DevSidecarApp {
             Err(error) => (None, Some(format!("{error:#}"))),
         };
         let system_status = system_proxy::status();
+        let toolchain = ToolchainManager::new(home.clone());
+        let toolchain_statuses = toolchain.inspect_all();
 
         let stats_for_tick = stats.clone();
         cx.spawn(async move |this, cx| {
@@ -168,6 +177,8 @@ impl DevSidecarApp {
             ca_error,
             system_status,
             system_proxy_owned,
+            toolchain,
+            toolchain_statuses,
         }
     }
 
@@ -215,25 +226,109 @@ impl DevSidecarApp {
     }
 
     fn stop_proxy(&mut self, cx: &mut Context<Self>) {
-        let mut cleanup_error = None;
+        let mut cleanup_errors = Vec::new();
+        let (restored_tools, tool_errors) = self.restore_applied_toolchains();
+        cleanup_errors.extend(tool_errors);
         if self.system_proxy_owned.swap(false, Ordering::SeqCst)
             && let Err(error) = system_proxy::disable()
         {
-            cleanup_error = Some(format!("{error:#}"));
+            cleanup_errors.push(format!("恢复系统代理失败：{error:#}"));
         }
         if let Some(proxy) = self.running.take() {
             proxy.stop();
         }
         self.system_status = system_proxy::status();
         self.snapshot = self.stats.snapshot();
-        self.notice = Some(match cleanup_error {
-            Some(error) => Notice::error(format!("代理已停止，但恢复系统代理失败：{error}")),
-            None if self.config.system_proxy.auto_enable => {
-                Notice::ok("代理已停止，系统代理已恢复直连")
+        self.notice = Some(if cleanup_errors.is_empty() {
+            let mut restored = Vec::new();
+            if self.config.system_proxy.auto_enable {
+                restored.push("系统代理已恢复直连");
             }
-            None => Notice::ok("代理已停止"),
+            if restored_tools > 0 {
+                restored.push("已应用的工具配置已恢复");
+            }
+            if restored.is_empty() {
+                Notice::ok("代理已停止")
+            } else {
+                Notice::ok(format!("代理已停止，{}", restored.join("，")))
+            }
+        } else {
+            Notice::error(format!(
+                "代理已停止，但部分配置未能恢复：{}",
+                cleanup_errors.join("；")
+            ))
         });
         cx.notify();
+    }
+
+    fn refresh_toolchain_statuses(&mut self) {
+        self.toolchain_statuses = self.toolchain.inspect_all();
+    }
+
+    fn apply_toolchain(&mut self, tool: Tool, cx: &mut Context<Self>) {
+        if self.running.is_none() {
+            self.notice = Some(Notice::error(format!(
+                "请先启动本地代理，再应用{}代理配置",
+                tool_display_name(tool)
+            )));
+            cx.notify();
+            return;
+        }
+        let proxy_url = format!("http://{}", self.config.server.client_address());
+        let result = self.toolchain.apply(tool, &proxy_url);
+        self.refresh_toolchain_statuses();
+        self.notice = Some(match result {
+            Ok(()) => Notice::ok(format!(
+                "{}已使用本地代理 {proxy_url}，停止代理或退出应用时会自动恢复",
+                tool_display_name(tool)
+            )),
+            Err(error) => Notice::error(format!(
+                "应用{}代理配置失败：{error:#}",
+                tool_display_name(tool)
+            )),
+        });
+        cx.notify();
+    }
+
+    fn restore_toolchain(&mut self, tool: Tool, cx: &mut Context<Self>) {
+        let result = self.toolchain.restore(tool);
+        self.refresh_toolchain_statuses();
+        self.notice = Some(match result {
+            Ok(()) => Notice::ok(format!(
+                "{}已恢复为应用前的配置",
+                tool_display_name(tool)
+            )),
+            Err(error) => Notice::error(format!(
+                "恢复{}配置失败：{error:#}",
+                tool_display_name(tool)
+            )),
+        });
+        cx.notify();
+    }
+
+    /// Restore only configurations that still match what this app wrote. Any file
+    /// changed by the user afterwards is reported instead of overwritten.
+    fn restore_applied_toolchains(&mut self) -> (usize, Vec<String>) {
+        let mut restored = 0;
+        let mut errors = Vec::new();
+        for status in self.toolchain.inspect_all() {
+            let name = tool_display_name(status.tool);
+            match status.state {
+                ToolchainState::Applied => match self.toolchain.restore(status.tool) {
+                    Ok(()) => restored += 1,
+                    Err(error) => errors.push(format!("恢复{name}配置失败：{error:#}")),
+                },
+                ToolchainState::Modified => errors.push(format!(
+                    "{name} 配置在应用后已被修改，请到「开发工具」页检查"
+                )),
+                ToolchainState::Invalid(error) => {
+                    errors.push(format!("{name} 工具配置状态异常：{error}"));
+                }
+                ToolchainState::NotApplied => {}
+            }
+        }
+        self.refresh_toolchain_statuses();
+        (restored, errors)
     }
 
     fn enable_system_proxy(&mut self, cx: &mut Context<Self>) {
@@ -571,6 +666,7 @@ impl DevSidecarApp {
             (Page::Traffic, "流量日志"),
             (Page::Certificate, "证书中心"),
             (Page::System, "系统与设置"),
+            (Page::Toolchain, "开发工具"),
             (Page::About, "关于与迁移"),
         ] {
             sidebar = sidebar.child(self.nav_item(page, label, cx));
@@ -1779,6 +1875,280 @@ impl DevSidecarApp {
         root.into_any_element()
     }
 
+    fn render_toolchain(&self, cx: &mut Context<Self>) -> AnyElement {
+        let running = self.running.is_some();
+        let proxy_url = format!("http://{}", self.config.server.client_address());
+        let applied_count = self
+            .toolchain_statuses
+            .iter()
+            .filter(|status| matches!(&status.state, ToolchainState::Applied))
+            .count();
+        let mut root = div().flex().flex_col().gap_4().w_full().child(page_header(
+            "开发工具",
+            "把 Git、npm、pip 的用户级配置指向本地代理。只有点击“应用”才会写入，并在停止代理或退出应用时恢复。".into(),
+        ));
+        if let Some(notice) = self.render_notice() {
+            root = root.child(notice);
+        }
+
+        root = root.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_6()
+                .p_5()
+                .rounded_xl()
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("本地代理地址"),
+                                )
+                                .child(pill(
+                                    if running { "代理运行中" } else { "代理未启动" },
+                                    if running { ACCENT } else { WARN },
+                                    if running { ACCENT_SOFT } else { WARN_SOFT },
+                                ))
+                                .child(pill(
+                                    format!("{applied_count} 项已应用"),
+                                    if applied_count > 0 { BLUE } else { MUTED },
+                                    if applied_count > 0 { BLUE_SOFT } else { PANEL_ALT },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(code_chip(format!("http://{}", self.config.server.client_address())))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child("目标工具将经此 HTTP 代理访问网络"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child("只写入当前用户配置，不修改系统环境变量、项目文件或注册表；不会关闭 TLS 证书校验。"),
+                        ),
+                ),
+        );
+
+        if !running && applied_count > 0 {
+            root = root.child(
+                div()
+                    .w_full()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(rgb(DANGER_SOFT))
+                    .text_xs()
+                    .text_color(rgb(DANGER))
+                    .child("代理当前未运行，但仍有工具配置指向本地端口。请启动代理，或在下方恢复这些配置。"),
+            );
+        }
+
+        for status in &self.toolchain_statuses {
+            root = root.child(self.render_toolchain_card(status, running, &proxy_url, cx));
+        }
+
+        root = root.child(
+            div()
+                .w_full()
+                .p_4()
+                .rounded_xl()
+                .bg(rgb(WARN_SOFT))
+                .border_1()
+                .border_color(rgb(0x5b4625))
+                .text_xs()
+                .text_color(rgb(WARN))
+                .child("恢复依据保存在本机数据目录的 toolchain 子目录中，可能包含应用前的代理值（如原地址内嵌凭据）。请勿分享该目录。若应用后手工改过受管配置文件，自动恢复会拒绝覆盖并提示检查。本页不会修改工具信任库或关闭 TLS 校验；若请求命中 HTTPS 拦截规则，请先把本地根证书加入对应工具的信任库。")
+        );
+        root.into_any_element()
+    }
+
+    fn render_toolchain_card(
+        &self,
+        status: &ToolchainStatus,
+        running: bool,
+        proxy_url: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tool = status.tool;
+        let (description, keys) = match status.tool {
+            Tool::Git => (
+                "写入用户主目录的 ~/.gitconfig；通过 git config --file 修改，需要 git 命令在 PATH 中。",
+                "http.proxy、https.proxy",
+            ),
+            Tool::Npm => (
+                "写入用户主目录的 ~/.npmrc；保留其他键与注释，不修改 registry、strict-ssl。",
+                "proxy、https-proxy",
+            ),
+            Tool::Pip => (
+                "写入当前用户的 pip 配置文件（Windows 为 %APPDATA%\\pip\\pip.ini）；只管理 [global] 段。",
+                "global.proxy",
+            ),
+        };
+        let (state_text, state_fg, state_bg, can_restore, can_apply) = match &status.state {
+            ToolchainState::Applied => ("已应用", ACCENT, ACCENT_SOFT, true, true),
+            ToolchainState::Modified => ("配置已被外部修改", WARN, WARN_SOFT, false, false),
+            ToolchainState::Invalid(_) => ("状态异常", DANGER, DANGER_SOFT, false, false),
+            ToolchainState::NotApplied => (
+                if status.config_exists {
+                    "未应用"
+                } else {
+                    "未应用 · 配置文件尚不存在"
+                },
+                MUTED,
+                PANEL_ALT,
+                false,
+                true,
+            ),
+        };
+        let mut actions = div().flex().items_center().gap_2().flex_none();
+        if can_apply {
+            actions = actions.child(
+                button(
+                    if matches!(&status.state, ToolchainState::Applied) {
+                        "重新应用当前地址"
+                    } else {
+                        "应用本地代理"
+                    },
+                    ButtonKind::Primary,
+                )
+                .id(SharedString::from(format!(
+                    "toolchain-apply-{}",
+                    tool.key()
+                )))
+                .hover(|style| style.bg(rgb(ACCENT_HOVER)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.apply_toolchain(tool, cx);
+                })),
+            );
+        }
+        if can_restore {
+            actions = actions.child(
+                button("恢复应用前配置", ButtonKind::Secondary)
+                    .id(SharedString::from(format!(
+                        "toolchain-restore-{}",
+                        tool.key()
+                    )))
+                    .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.restore_toolchain(tool, cx);
+                    })),
+            );
+        }
+
+        let mut card = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .rounded_xl()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(tool_display_name(status.tool)),
+                            )
+                            .child(pill(state_text, state_fg, state_bg))
+                            .child(pill(
+                                format!("管理 {keys}"),
+                                TEXT_SOFT,
+                                PANEL_ALT,
+                            )),
+                    )
+                    .child(actions),
+            )
+            .child(div().text_sm().text_color(rgb(TEXT_SOFT)).child(description))
+            .child(code_chip(format!("配置  {}", status.config_path.display())));
+
+        if let Some(applied_proxy) = &status.applied_proxy
+            && matches!(
+                &status.state,
+                ToolchainState::Applied | ToolchainState::Modified
+            )
+        {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(format!("本应用写入的代理地址：{applied_proxy}")),
+            );
+        }
+        if !running && can_apply {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(WARN))
+                    .child("请先在右上角启动代理，再应用本地代理配置。"),
+            );
+        }
+        match &status.state {
+            ToolchainState::Modified => {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(WARN))
+                        .child("配置文件在应用后已被修改。为避免覆盖手工改动，本应用不会自动恢复；请检查该文件并手动移除其中的代理项。"),
+                );
+            }
+            ToolchainState::Invalid(error) => {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(DANGER))
+                        .child(format!("无法安全读取工具配置状态：{error}")),
+                );
+            }
+            _ => {}
+        }
+        if running && can_apply {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(format!("点击后写入的代理地址：{proxy_url}")),
+            );
+        }
+        card.into_any_element()
+    }
+
     fn render_about(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut root = div().flex().flex_col().gap_4().w_full().child(page_header(
             "关于与迁移",
@@ -1897,8 +2267,12 @@ impl DevSidecarApp {
                 "Windows 当前用户系统代理设置、恢复直连、退出清理。",
             ),
             (
+                "开发工具代理配置",
+                "Git、npm、pip 用户级代理的显式应用、快照恢复与外部修改冲突保护。",
+            ),
+            (
                 "原生桌面界面",
-                "总览、规则、流量、证书、系统设置、关于六个页面。",
+                "总览、规则、流量、证书、系统设置、开发工具、关于七个页面。",
             ),
         ];
         let pending = [
@@ -1908,8 +2282,8 @@ impl DevSidecarApp {
                 "不自动拉取远程规则，也不注入 Tampermonkey 脚本。",
             ),
             (
-                "插件自动化",
-                "npm / Git / pip / xget / P2P 等上游插件尚未实现。",
+                "更多工具链插件",
+                "npm 镜像环境变量自动化、xget、free-eye、P2P 等上游插件尚未实现。",
             ),
             (
                 "跨平台系统代理",
@@ -1965,6 +2339,7 @@ impl Render for DevSidecarApp {
             Page::Traffic => self.render_traffic(cx),
             Page::Certificate => self.render_certificate(cx),
             Page::System => self.render_system(cx),
+            Page::Toolchain => self.render_toolchain(cx),
             Page::About => self.render_about(cx),
         };
         let sidebar = self.render_sidebar(cx);
@@ -1999,12 +2374,21 @@ impl Render for DevSidecarApp {
 
 impl Drop for DevSidecarApp {
     fn drop(&mut self) {
+        let _ = self.restore_applied_toolchains();
         if self.running.is_some() {
             let _ = self.running.take().map(RunningProxy::stop);
         }
         if self.system_proxy_owned.swap(false, Ordering::SeqCst) {
             let _ = system_proxy::disable();
         }
+    }
+}
+
+fn tool_display_name(tool: Tool) -> &'static str {
+    match tool {
+        Tool::Git => "Git",
+        Tool::Npm => "npm",
+        Tool::Pip => "pip",
     }
 }
 
