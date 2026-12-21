@@ -198,9 +198,7 @@ impl ToolchainManager {
             Ok(Some(saved)) => match &current {
                 Err(error) => (ToolchainState::Invalid(format!("{error:#}")), None, None),
                 Ok(current) => {
-                    let current_hash = current
-                        .as_deref()
-                        .map(|text| sha256_hex(text.as_bytes()));
+                    let current_hash = current.as_deref().map(|text| sha256_hex(text.as_bytes()));
                     if current_hash.as_deref() == Some(saved.applied_sha256.as_str()) {
                         (
                             ToolchainState::Applied,
@@ -1451,7 +1449,8 @@ mod tests {
         let root = temp_root();
         let manager = manager_for(&root);
         let npm_path = manager.config_path(Tool::Npm).to_path_buf();
-        let npm_original = "registry = \"https://user:secret@registry.example/pkg?token=abc#frag\"\nfund=false\n";
+        let npm_original =
+            "registry = \"https://user:secret@registry.example/pkg?token=abc#frag\"\nfund=false\n";
         write_file(&npm_path, npm_original);
         let status = manager.inspect(Tool::Npm);
         assert_eq!(status.state, ToolchainState::NotApplied);
