@@ -42,7 +42,7 @@
 
 ### 尚未迁移
 
-上游的自动 DNS 优选与路由、远程配置同步、脚本注入、npm 镜像环境变量自动化、xget/free-eye 等扩展插件、P2P 共享、ECH、macOS/Linux 自动系统代理、托盘、自启动和自动更新尚未实现。普通 HTTP 转发仍是 HTTP/1.1，请求体整块缓冲而非流式转发，未实现响应解压或 HTTP/2/HTTP/3。上游连接复用目前仅限符合客户端复用条件、非 WebSocket 且完整读取无多余字节的 HTTP/1.1 持久定长或 chunked 响应（有界空闲池）；close-delimited 上游连接及不符合条件或非 GET 请求仍每请求新连接并关闭，未实现广谱上游连接池或跨协议复用。客户端侧顺序 keep-alive 支持本地成功 GET、上述单一定长 Content-Length 的转发 GET、恰有一个 Transfer-Encoding: chunked 且首读含完整头的转发 GET，以及首读含完整 HTTP/1.1 头、无 Content-Length 且无 Transfer-Encoding 的 close-delimited 转发 GET（重新分帧为 chunked）；响应头跨首读分块、HTTP/1.0 等不符合条件的转发响应仍关闭，且不支持流水线。升级后的 WebSocket 连接可双向持续通信，但握手仍限定 HTTP/1.1 `Upgrade`，不支持 HTTP/2 Extended CONNECT。`Transfer-Encoding` 仅支持 `chunked`，其他传输编码会被明确拒绝。头改写仅支持 `rewrite_host` 的静态键值，不含模板、脚本或动态变量。详见[迁移说明](docs/MIGRATION.md)。
+上游的自动 DNS 优选与路由、远程配置同步、脚本注入、npm 镜像环境变量自动化、xget/free-eye 等扩展插件、P2P 共享、ECH、macOS/Linux 自动系统代理、托盘、自启动和自动更新尚未实现。普通 HTTP 转发仍是 HTTP/1.1，请求体整块缓冲而非流式转发，未实现响应解压或 HTTP/2/HTTP/3。上游连接复用目前仅限符合客户端复用条件、非 WebSocket 且完整读取无多余字节的 HTTP/1.1 持久定长或 chunked 响应（有界空闲池）；close-delimited 上游连接及不符合条件或非 GET 请求仍每请求新连接并关闭，未实现广谱上游连接池或跨协议复用。客户端侧顺序 keep-alive 支持本地成功 GET、上述单一定长 Content-Length 的转发 GET、恰有一个 Transfer-Encoding: chunked 且首读含完整头的转发 GET，以及首读含完整 HTTP/1.1 头、无 Content-Length 且无 Transfer-Encoding 的 close-delimited 转发 GET（重新分帧为 chunked）；响应头跨首读分块、HTTP/1.0 等不符合条件的转发响应仍关闭，且不支持流水线。升级后的 WebSocket 连接可双向持续通信，但握手仍限定 HTTP/1.1 `Upgrade`，不支持 HTTP/2 Extended CONNECT。`Transfer-Encoding` 仅支持 `chunked`，其他传输编码会被明确拒绝。头改写仅支持 `rewrite_host` 的静态键值，不含模板、脚本或动态变量。详见[迁移说明](docs/MIGRATION.md)的[后续完整开发计划](docs/MIGRATION.md#后续完整开发计划)，其中列出所有未迁移项的优先级、验收标准、设计门与当前不实施项。
 
 ## 界面
 
