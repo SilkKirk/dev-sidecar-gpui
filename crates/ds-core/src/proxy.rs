@@ -1896,7 +1896,6 @@ mod tests {
         body_test_runtime().block_on(async {
             let (mut client, mut server) = tokio::io::duplex(4096);
             server.write_all(b"3\r\nabc\r\n0\r\n\r\n").await.unwrap();
-            server.shutdown().await.unwrap();
             let head = request_head(&[
                 ("Transfer-Encoding", "chunked"),
                 ("Expect", "100-continue"),
@@ -1911,7 +1910,6 @@ mod tests {
 
             let (mut client, mut server) = tokio::io::duplex(4096);
             server.write_all(b"fixed body").await.unwrap();
-            drop(server);
             let head = request_head(&[
                 ("Content-Length", "10"),
                 ("Expect", "100-continue"),
@@ -1921,6 +1919,9 @@ mod tests {
                 .unwrap();
             assert!(body.had_body_framing);
             assert_eq!(body.bytes, b"fixed body");
+            let mut interim = [0u8; 25];
+            server.read_exact(&mut interim).await.unwrap();
+            assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
         });
     }
 
