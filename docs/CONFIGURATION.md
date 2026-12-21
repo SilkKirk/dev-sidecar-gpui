@@ -82,25 +82,37 @@
 | `auto_enable` | `true` | 启动代理成功后自动设置当前用户系统代理。关闭时可在“系统与设置”页手动设置。 |
 | `bypass` | `["localhost", "127.*", "10.*", "172.16.*", "192.168.*", "<local>"]` | 写入 Windows `ProxyOverride` 的绕过项，用 `;` 连接。 |
 
-## 开发工具代理配置
+## 开发工具代理与包源配置
 
-“开发工具”页可以把本地代理写入 Git、npm、pip 的**用户级配置**。这是显式操作：启动代理本身不会修改任何工具配置，只有点击“应用本地代理”才会写入；应用后会保存原文快照，供“恢复应用前配置”、正常停止代理或退出应用时尝试还原。
+“开发工具”页管理 Git、npm、pip 的**用户级配置**，分为两组显式按钮：一是在代理运行中将工具指向本地代理；二是为 npm / pip 切换 HTTPS 包源预设。启动代理不会自动写配置，只有点击对应按钮才写入；操作会保存原文快照，供“恢复应用前配置”以及停止代理/退出应用时尝试还原。
 
-| 工具 | 用户级配置文件 | 管理的键 | 说明 |
-|---|---|---|---|
-| Git | Windows `%USERPROFILE%\.gitconfig`；其他平台 `~/.gitconfig` | `http.proxy`、`https.proxy` | 通过参数数组调用 `git config --file`，需要 `git` 命令在 PATH 中；保留其他 Git 配置，不修改 `http.sslVerify` |
-| npm | Windows `%USERPROFILE%\.npmrc`；其他平台 `~/.npmrc` | `proxy`、`https-proxy` | 直接编辑文本，保留其他键、注释与既有换行风格；不修改 `registry`、`strict-ssl`、`cafile` |
-| pip | Windows `%APPDATA%\pip\pip.ini`；其他平台 `$XDG_CONFIG_HOME/pip/pip.conf` 或 `~/.config/pip/pip.conf` | `[global]` 段的 `proxy` | 直接编辑文本，保留其他段与键；不修改 `index-url`、`trusted-host` 或包源 |
+| 工具 | 用户级配置文件 | 代理键 | 可选包源键 | 说明 |
+|---|---|---|---|---|
+| Git | Windows `%USERPROFILE%\.gitconfig`；其他平台 `~/.gitconfig` | `http.proxy`、`https.proxy` | 不支持 | 通过参数数组调用 `git config --file`，需要 `git` 命令在 PATH 中；保留其他 Git 配置，不修改 `http.sslVerify` |
+| npm | Windows `%USERPROFILE%\.npmrc`；其他平台 `~/.npmrc` | `proxy`、`https-proxy` | `registry`（预设按钮） | 直接编辑文本，保留其他键、注释与既有换行风格；不修改 `strict-ssl`、`cafile` 或其他 `@scope:registry` |
+| pip | Windows `%APPDATA%\pip\pip.ini`；其他平台 `$XDG_CONFIG_HOME/pip/pip.conf` 或 `~/.config/pip/pip.conf` | `[global]` 段的 `proxy` | `[global]` 段的 `index-url`（预设按钮） | 直接编辑文本，保留其他段与键；不修改 `trusted-host`、`extra-index-url` |
 
-写入的值为 `http://<server.client_address>`，默认是 `http://127.0.0.1:31181`；只接受不含凭据、路径、查询串和片段的 HTTP 地址。应用不会修改系统环境变量（如 `HTTP_PROXY`、`NODE_EXTRA_CA_CERTS`）、Windows 注册表、项目级配置或任何工具信任库，也不会新增公共镜像。上表是默认路径：当前不跟随 `GIT_CONFIG_GLOBAL`、`NPM_CONFIG_USERCONFIG`、`PIP_CONFIG_FILE` 等覆盖变量；pip 在非 Windows 上读取 `XDG_CONFIG_HOME`。
+代理写入的值为 `http://<server.client_address>`，默认是 `http://127.0.0.1:31181`；只接受不含凭据、路径、查询串和片段的 HTTP 地址。应用不会修改系统环境变量（如 `HTTP_PROXY`、`NPM_CONFIG_REGISTRY`、`NODE_EXTRA_CA_CERTS`）、Windows 注册表、项目级配置或任何工具信任库。上表是默认路径：当前不跟随 `GIT_CONFIG_GLOBAL`、`NPM_CONFIG_USERCONFIG`、`PIP_CONFIG_FILE` 等覆盖变量；pip 在非 Windows 上读取 `XDG_CONFIG_HOME`。
+
+包源预设固定为：
+
+| 工具 | 预设按钮 | 写入值 |
+|---|---|---|
+| npm | `npm 官方源` | `https://registry.npmjs.org/` |
+| npm | `npmmirror 镜像` | `https://registry.npmmirror.com/` |
+| pip | `PyPI 官方源` | `https://pypi.org/simple/` |
+| pip | `清华 PyPI 镜像` | `https://pypi.tuna.tsinghua.edu.cn/simple/` |
+
+包源只接受 HTTPS URL，拒绝内嵌凭据、查询串、片段、空白或控制字符。npm 只编辑默认 `registry` 键，已有 `@scope:registry` 更具体范围仍可能优先；pip 只编辑 `[global] index-url`，保留的 `extra-index-url`/`trusted-host` 仍会生效。预设不会清理这些其他自定义源，切换前应自行审计。包源切换不要求本地代理已启动；它和代理配置共用同一快照。
 
 行为与边界：
 
-- **首次应用**保存目标文件的完整原文（文件原本不存在则记为“不存在”），再写入代理键。**再次应用**可用于更新端口，但仅当文件仍等于上次写入的内容或已经回到原文；原始快照保持第一次应用前的状态。
-- **恢复**仅在当前文件仍等于本应用写入的完整内容时，写回原文；如果原文是“文件不存在”，则删除由本应用创建的文件。若文件在应用后被外部编辑，状态会显示“配置已被外部修改”，恢复和应用都会拒绝覆盖并提示检查。
-- 停止代理（正常点击停止）或退出应用时，只自动恢复状态仍为“已应用”的工具配置，并像系统代理一样报告失败。代理异常退出可能留下指向本地端口的工具配置；重新打开应用后可在“开发工具”页查看并恢复，或手工移除对应代理键。若文件已被外部修改，自动恢复不会覆盖，需要在界面提示后手动处理。
-- 快照位于本应用数据目录的 `toolchain/`（受 `DEVSIDECAR_HOME` 控制），不会写入项目目录。快照包含应用前配置的原文，可能含有原本就存在的带凭据的代理地址，应按本机私密数据处理。
-- 这些设置只解决“工具走哪个 HTTP 代理”。本应用不会关闭 `http.sslVerify`、npm 的 `strict-ssl` 或 pip 的证书校验，也不会自动安装本地根证书；如果某工具的请求命中 HTTPS 拦截规则，需要自行把 `ca/root-ca.crt` 加入该工具的信任库。未命中拦截规则的请求仍是不透明隧道，无需导入证书。
+- **首次操作**保存目标文件的完整原文（文件原本不存在则记为“不存在”），再写入代理键或包源键。之后可在任意顺序更新代理或切换 npm/pip 包源：写入当前设置时保留另一组及其他键，仅当文件仍等于上次写入的内容或已经回到原文才允许；原始快照始终保持第一次操作前的状态。重复的受管键会规整为一个，例如 npm `registry` 或 pip `[global]` 的 `index-url`/`proxy`。
+- **恢复**仅在当前文件仍等于本应用写入的完整内容时写回原文；如果原文是“文件不存在”，则删除由本应用创建的文件。若文件在应用后被外部编辑，状态会显示“配置已被外部修改”，恢复、重新应用代理和切换包源都会拒绝覆盖并提示检查。要恢复之前手工自定义的源，使用“恢复应用前配置”；单独点“官方源”只会写入官方 URL，不等同于恢复原文件。
+- 正常停止代理或退出应用时，只自动恢复状态仍为“已应用”的工具配置（包括已应用的包源），并像系统代理一样报告失败。异常退出可能留下指向本地端口的代理设置或已切换的包源；重新打开应用后可在“开发工具”页查看并恢复，或手工移除对应受管键。若文件已被外部修改，自动恢复不会覆盖，需要在界面提示后手动处理。
+- 快照位于本应用数据目录的 `toolchain/`（受 `DEVSIDECAR_HOME` 控制），不会写入项目目录。旧版 v1 仅含 `proxy_url` 的代理快照可被读取并自动按 v2 写回；v2 记录代理 URL 与/或包源 URL。快照包含应用前配置的原文，可能含有原本就存在的带凭据代理地址或自定义源，应按本机私密数据处理。
+- 代理设置只解决“工具走哪个 HTTP 代理”，包源设置只决定“从哪里下载包”。本应用不会关闭 `http.sslVerify`、npm 的 `strict-ssl` 或 pip 的证书校验，也不会自动安装本地根证书；如果工具的请求命中 HTTPS 拦截规则，需要自行把 `ca/root-ca.crt` 加入其信任库。未命中拦截规则的请求仍是不透明隧道，无需导入证书。
+- 包源是第三方服务选择，不等于完整性或可信来源背书：HTTPS 保护传输，但镜像可能记录请求/来源 IP、内容更新滞后或不可用；本应用不探测这些镜像或校验包内容，包签名/哈希校验仍由 npm / pip 完成。
 
 ## 网络诊断（只读）
 

@@ -8,7 +8,7 @@
 
 > 这是一个可编译、可运行、可持续演进的**原生重写基线（MVP）**，不是对上游所有插件和平台能力的逐行等价移植。完整的迁移对照与边界见[迁移说明](docs/MIGRATION.md)。
 >
-> 下面描述的是 `main` 分支的最新源码；已发布的 `v0.3.1` 已包含“开发工具”、网络诊断（含地区 DoH 回退）、chunked 请求体与 `rewrite_host` 头改写支持，但不包含 `main` 上后续新增的 WebSocket 升级穿透。
+> 下面描述的是 `main` 分支的最新源码；已发布的 `v0.3.1` 已包含“开发工具”代理配置、网络诊断（含地区 DoH 回退）、chunked 请求体与 `rewrite_host` 头改写支持，但不包含 `main` 上后续新增的 WebSocket 升级穿透与 npm / pip 包源预设切换。
 
 ## 为什么是 Rust + GPUI
 
@@ -33,14 +33,15 @@
 - **拦截动作**：`redirect`（302 镜像前缀）、`rewrite_host`（改写上游主机，可覆盖端口、SNI、是否校验上游证书）、`block`、`mock`、`pass`。
 - **系统代理**：Windows 当前用户 Internet Settings 的设置/恢复与 WinINet 刷新；启动时可选自动设置，停止与退出时尝试恢复。
 - **流量可观测性**：累计计数、最近 300 条请求、耗时/状态/字节数；`logs/traffic.jsonl` 持久化日志，不记录查询串、请求头和请求体。
-- **开发工具代理配置**：在“开发工具”页显式把 Git、npm、pip 的用户级配置指向本地代理；保存原文快照，可手动恢复，停止代理或退出应用时也会尝试还原。不关闭 TLS 校验，不写环境变量或包源。
+- **开发工具代理配置**：在“开发工具”页显式把 Git、npm、pip 的用户级配置指向本地代理；保存原文快照，可手动恢复，停止代理或退出应用时也会尝试还原。不关闭 TLS 校验，不写环境变量；包源切换是另一组显式按钮（见下条）。
+- **npm / pip 包源预设**：在“开发工具”页为 npm 选择官方 registry 或 npmmirror 镜像，为 pip 选择官方 PyPI 或清华镜像；只接受 HTTPS，显式点击切换，与代理设置共用同一原文快照并可整体恢复。不写环境变量或工具信任库。
 - **GitHub 分层网络诊断**：在“网络诊断”页按需检查系统 DNS、DoH A 记录、候选 IP 的 TCP 连接延迟、TLS 握手与 HTTP 响应；只读、固定目标、不自动改 DNS 或路由，也不写入流量日志。
 - **原生桌面界面**：总览、代理规则、流量日志、证书中心、系统与设置、开发工具、网络诊断、关于与迁移八个页面。
 - **CI 交付**：GitHub Actions 上完成 `cargo fmt`、`clippy -D warnings`、`cargo test --workspace`、release 构建，并上传 Windows 可执行文件与解析后的 `Cargo.lock`。
 
 ### 尚未迁移
 
-上游的自动 DNS 优选与路由、远程配置同步、脚本注入、npm 镜像环境变量与包源切换、xget/free-eye 等扩展插件、P2P 共享、ECH、macOS/Linux 自动系统代理、托盘、自启动和自动更新尚未实现。普通 HTTP 转发仍是 HTTP/1.1、每连接一个请求，请求体整块缓冲而非流式转发，未实现上游 keep-alive/连接池、响应解压或 HTTP/2/HTTP/3；升级后的 WebSocket 连接可双向持续通信，但握手仍限定 HTTP/1.1 `Upgrade`，不支持 HTTP/2 Extended CONNECT。`Transfer-Encoding` 仅支持 `chunked`，其他传输编码会被明确拒绝。头改写仅支持 `rewrite_host` 的静态键值，不含模板、脚本或动态变量。详见[迁移说明](docs/MIGRATION.md)。
+上游的自动 DNS 优选与路由、远程配置同步、脚本注入、npm 镜像环境变量自动化、xget/free-eye 等扩展插件、P2P 共享、ECH、macOS/Linux 自动系统代理、托盘、自启动和自动更新尚未实现。普通 HTTP 转发仍是 HTTP/1.1、每连接一个请求，请求体整块缓冲而非流式转发，未实现上游 keep-alive/连接池、响应解压或 HTTP/2/HTTP/3；升级后的 WebSocket 连接可双向持续通信，但握手仍限定 HTTP/1.1 `Upgrade`，不支持 HTTP/2 Extended CONNECT。`Transfer-Encoding` 仅支持 `chunked`，其他传输编码会被明确拒绝。头改写仅支持 `rewrite_host` 的静态键值，不含模板、脚本或动态变量。详见[迁移说明](docs/MIGRATION.md)。
 
 ## 界面
 
@@ -51,7 +52,7 @@
 - **流量日志**：按时间倒序展示方法、主机、路径、动作、状态码、耗时和流量，可清空列表或打开日志目录。
 - **证书中心**：根证书状态与指纹、证书/私钥路径、安装/重新生成/打开目录，以及“可能被解密的 HTTPS 主机模式”列表。
 - **系统与设置**：系统代理状态与设置/恢复按钮，监听端口步进器，HTTPS 解密、上游证书校验、自动系统代理开关，绕过列表。
-- **开发工具**：Git、npm、pip 的本地代理应用/恢复按钮，工具级状态、受管配置路径与外部修改冲突提示。
+- **开发工具**：Git、npm、pip 的本地代理应用/恢复按钮，npm / pip 包源预设切换按钮，工具级状态、受管配置路径与外部修改冲突提示。
 - **网络诊断**：GitHub 连通性一键分层探测，展示系统 DNS、DoH、TCP 候选 IP 延迟、TLS 与 HTTP 的状态、耗时和详情。
 - **关于与迁移**：项目来源、实现范围、未迁移项、许可证与仓库链接。
 
@@ -116,7 +117,7 @@
 
 1. 打开 **证书中心**，点击 **安装到当前用户**，在 Windows 弹出的证书向导中确认，然后重启浏览器。
 2. 回到 **总览** 点击 **启动代理**。默认 `system_proxy.auto_enable = true`，启动成功后会尝试把当前用户系统代理设为 `127.0.0.1:31181`。
-3. 如需让 Git、npm 或 pip 经本地代理访问网络，打开 **开发工具** 页，在代理运行中按需点击 **应用本地代理**；停止或退出时尝试恢复。详见[开发工具代理配置](#开发工具代理配置)。
+3. 如需让 Git、npm 或 pip 经本地代理访问网络，打开 **开发工具** 页，在代理运行中按需点击 **应用本地代理**；停止或退出时尝试恢复。需要切换 npm / pip 下载源时，在同一页显式点击包源预设。详见[开发工具代理与包源配置](#开发工具代理与包源配置)。
 4. 访问 GitHub Release 下载地址，命中规则的请求会在 **流量日志** 中显示为“重定向镜像”；其他 HTTPS 主机只显示为 `CONNECT 隧道`。
 5. 不用时点击 **停止代理**；应用也会在退出时尝试恢复系统代理和已应用的工具配置。若异常退出导致无法上网，请在 Windows 设置中关闭手动代理，或重新打开应用点击 **恢复直连** 并检查 **开发工具** 页。
 
@@ -173,7 +174,7 @@
 
 ### 开发工具代理配置
 
-启动代理后，在**开发工具**页可分别把 Git（`http.proxy`、`https.proxy`）、npm（`proxy`、`https-proxy`）或 pip（`[global] proxy`）的默认用户级配置指向 `http://127.0.0.1:<端口>`。应用前的配置原文保存在本应用数据目录的 `toolchain/` 下，适用于恢复；停止代理或退出应用时会尝试还原本应用写入且未被外部修改的配置。如果应用后手工改过受管文件，恢复会拒绝覆盖并提示检查。该功能不会关闭 `sslVerify` / `strict-ssl`，不会自动安装根证书，也不会写入系统环境变量或新增软件源。路径、冲突处理和限制见[配置参考](docs/CONFIGURATION.md#开发工具代理配置)。
+启动代理后，在**开发工具**页可分别把 Git（`http.proxy`、`https.proxy`）、npm（`proxy`、`https-proxy`）或 pip（`[global] proxy`）的默认用户级配置指向 `http://127.0.0.1:<端口>`。同一页还可为 npm 显式选择官方 registry 或 npmmirror 镜像，为 pip 选择官方 PyPI 或清华镜像；包源只接受 HTTPS，不需要本地代理已启动，也不写环境变量。代理和包源共用 `toolchain/` 中的第一份原文快照，可任意顺序更新并整体恢复；停止代理或退出应用时会尝试还原仍未被外部修改的配置。如果应用后手工改过受管文件，恢复会拒绝覆盖并提示检查。该功能不会关闭 `sslVerify` / `strict-ssl`，不会自动安装根证书；第三方镜像的可用性与隐私策略需自行评估。路径、冲突处理和限制见[配置参考](docs/CONFIGURATION.md#开发工具代理与包源配置)。
 
 ### GitHub 连通性诊断
 
@@ -232,12 +233,14 @@ GPUI 依赖通过 crates.io 的 `gpui = "0.3.0"` 与 `gpui_platform = "0.3.0"` �
 - 网络诊断：DoH JSON 正常/错误/空答案解析、解析器地区优先/国际回退顺序、候选 IP 去重与 IPv4 优先、TCP 成功探测和最快候选汇总、HTTP `Content-Length` 与 chunked 读取及截断检测、HEAD 仅读响应头、报告可达性判定；测试使用内存流和本地回环监听，不访问外部网络。
 - chunked 请求体：碎片化分块与扩展/trailers 解码、超限/非法长度/缺 CRLF/提前 EOF 拒绝、TE+Content-Length 冲突与未知编码拒绝、`Expect: 100-continue` 中间响应；通过真实本地 HTTP 上游验证正文解码、`Content-Length: 9` 重写、移除 `Transfer-Encoding`/`Expect` 与转发统计。
 - `rewrite_host` 头改写：旧配置默认空编辑与显示详情、请求/响应头设置与删除、受保护帧/逐跳头拒绝、非法头名/头值注入/大小写重复拒绝；真实本地上游验证客户端请求头在到达上游前被覆盖/新增/删除，响应头对客户端生效且正文与 `Content-Length` 保持完整。
+- npm / pip 包源：仓库未跟踪文件应用包源、与代理任意先后组合且恢复首次原文、重复切换仅保留一个目标键、旧 v1 代理快照兼容迁移、非法/HTTP/内嵌凭据/查询串/换行 URL 拒绝、Git 不支持包源；所有测试只写临时配置。
 - WebSocket 升级：仅识别无请求体帧的标准 GET 握手（Connection token、唯一 Upgrade: websocket）；真实本地 HTTP 上游完成 101 握手与双向帧回显，验证初始缓冲字节不丢失、后续双向数据、受控 `Connection: Upgrade`/`Upgrade: websocket`、Sec-WebSocket-* 保留、统计 status=101；非 101（403）按普通响应返回且不进入隧道。
 
 CI 日志是测试结果的权威来源。
 
 ### 构建验证记录
 
+- **2026-12-21 · main npm/pip 包源预设迁移（未发布）**：源码提交 `99f8775b1d4376391581867fb726304d23760ed0` 的 GitHub Actions run [`50806318812`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50806318812) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **50 passed / 0 failed**，本轮新增 4 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。首轮 run `50805785611` 仅因旧快照迁移结构体字段未读取被 Clippy `-D warnings` 拒绝，随后在迁移时显式校验 v1 版本修复。该成功运行生成的 `formatted-source`（归档 120,626 字节，SHA-256 `58faf12cf8c6841b7c331efc6817708ec62655c1d7d7981be2585feed749e252`）已回写到提交 `4b963812457e5309316a478c27a234895e72fc36`；同轮 `cargo-lock` 产物（归档 SHA-256 `8fb26b942097fbef47c815e30f08e0775dd94e8926f6e496fc1ba732c29ee05f`）规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。临时配置测试覆盖 npm/pip 包源与代理任意顺序共用快照、重复切换、缺失文件创建/恢复、v1 快照迁移及非法 URL 拒绝，均不访问真实用户配置或公网镜像；功能仍在 `main` 开发中，不在已发布的 `v0.3.1` 下载包内，未在本机运行新界面或实测真实 npm/pip 下载。
 - **2026-12-21 · main WebSocket 升级穿透迁移（未发布）**：源码提交 `832400063cabe4a8bd2fa1a8fd711390d4eaff43` 的 GitHub Actions run [`50803322944`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50803322944) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **46 passed / 0 failed**，其中新增 WebSocket 识别/101 回显/非 101 回退测试 3 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（归档 118,224 字节，SHA-256 `f0deec28dc8f2dc6906e16b45f2b973dd23204e94b9e48ac774eec2b4732df38`）已回写到提交 `35c96d7be299252dde69680a94d24671ce782a9c`；同轮 `cargo-lock` 产物（归档 SHA-256 `949c4ea2f23b8357349877992eee18e4531de8f3a65dcc9b59ed86b4e2817b18`）规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。真实本地回环 HTTP 上游验证了升级请求头重建、101 后初始缓冲与双向帧回显、单条 101/Forwarded 统计，以及上游 403 时按普通响应关闭；功能仍在 `main` 开发中，不在已发布的 `v0.3.1` 下载包内，未在本机运行 exe 或对真实 WebSocket 站点实测。
 - **2026-12-21 · v0.3.1**：构建源码提交 `1779ee328112ea1c89ce8fd9b8b09771e0b42763`（标签 `v0.3.1`）的 GitHub Actions run [`50799252499`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50799252499) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **43 passed / 0 failed**，新增 DoH 解析器顺序/固定查询测试 1 项；其他目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。父提交 `846e67d88cf5351cb29fac200b638696543c08a8` 将工作区版本升至 `0.3.1` 并同步地区 DoH 文档，其 run [`50798408052`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50798408052) 全绿；其 `cargo-lock` 产物仅更新 `ds-core`、`ds-gpui` 版本字段并回写为当前构建提交。修复源码提交 `ec8ac678b12cd3d9c8238cbd2ef7f6885dc2b12c` 的 run `50797573132` 也全绿（43 项测试）。Release `v0.3.1` 附件由本次成功运行的 `dev-sidecar-gpui-windows-x64` 产物（Actions 归档 6,860,635 字节，SHA-256 `7f2af010252c6c4655523dbd20fc9b3668feac041ae8be9a3f7e4ef070d3bded`）解压后原样上传并重命名为 `dev-sidecar-gpui-windows-x64.exe`：**17,394,688 字节**，`MZ=0x5A4D`、PE 签名有效、optional-header magic `0x20B`、`subsystem=2`，SHA-256 **`84730dbb832d62e738cf4b75efe8dc128939c0391194a3a1fad81950c433a8f0`**。GitHub Release API 报告附件状态 `uploaded`、大小与 `sha256` 摘要一致；同轮 `formatted-source`（归档 116,702 字节，SHA-256 `e805dd85fe2c134c8a5e9ba1ea1e261b7aa0a908f53179cb09a9ec92224b0d89`）规范化换行后与仓库源码一致，`cargo-lock` 产物规范化换行后与仓库 `Cargo.lock` 一致。修复依据为 v0.3.0 用户实机截图暴露的 Google/Cloudflare DoH 不可达；开发机已直接探测阿里云 `dns.alidns.com`、`doh.pub`、`doh.360.cn` 三个 HTTPS JSON 端点均返回 HTTP 200 与有效响应，TLS 证书分别由 GlobalSign、TrustAsia、WoTrus 签发。用户随后下载并实机运行 v0.3.1 确认修复生效：界面显示 `Rust core v0.3.1`，网络诊断五层全部通过——系统 DNS 2042 ms（`57.155.223.240`）、阿里云公共 DNS DoH 205 ms（`20.205.243.166`）、TCP 2/2 可达（最快 `20.205.243.166` 74 ms；另一地址 106 ms）、TLS 123 ms、GitHub HTTP 200 65 ms，总耗时 2686 ms、整体可达。
 - **2026-12-21 · v0.3.0**：构建源码提交 `cfe28e3839a723738b601e57c34104d634f7381a`（标签 `v0.3.0`）的 GitHub Actions run [`50793695119`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50793695119) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **42 passed / 0 failed**；其他目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。父提交 `eb67715abd2b3464d647d9a1bb266d132f037fc4` 将工作区版本升至 `0.3.0`，其 run [`50793026944`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50793026944) 全绿；由此生成的 `cargo-lock` 产物仅将 `ds-core`、`ds-gpui` 的版本字段更新为 `0.3.0`，已回写为当前构建提交。Release `v0.3.0` 附件由本次成功运行的 `dev-sidecar-gpui-windows-x64` 产物（Actions 归档 6,860,696 字节，SHA-256 `da3ad2d26aaccca8b9caaee9bed12a679ad9b0add8c07c7c6d11790e6fc0af6d`）解压后原样上传并重命名为 `dev-sidecar-gpui-windows-x64.exe`：**17,394,688 字节**，`MZ=0x5A4D`、PE 签名有效、optional-header magic `0x20B`、`subsystem=2`，SHA-256 **`c9f2bfa8d13b43354f443e000cbe0fd7666b5fae3a4310a5f463d921b9b1a658`**。GitHub Release API 报告附件状态 `uploaded`、大小与 `sha256` 摘要一致；同轮 `formatted-source`（归档 116,415 字节，SHA-256 `238886f23175bc96e1a17d98ab56b64b88bb3bffa203698d9a5f5b22ed5013b8`）规范化换行后与仓库源码一致，`cargo-lock` 产物规范化换行后与仓库 `Cargo.lock` 一致。用户随后下载并实际运行了 `v0.3.0`：界面显示 `Rust core v0.3.0`，网络诊断得到“整体可达”；系统 DNS（16 ms）、TCP 候选（1/1，最快 89 ms）、TLS（119 ms）与 GitHub HTTP（64 ms）通过，但内置 DoH 的 Google 超时（3000 ms）且 Cloudflare 被重置（3107 ms 阶段失败）。这证明新增页面已可运行，同时暴露当前内置 DoH 端点在部分网络不可用，后续需补充可达的备用解析器。
