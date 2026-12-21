@@ -1873,7 +1873,7 @@ fn build_upstream_request(
     outbound.extend_from_slice(format!("{} {} HTTP/1.1\r\n", head.method, target.path).as_bytes());
     for (name, value) in &head.headers {
         let lower = name.to_ascii_lowercase();
-        if lower == "upgrade" && websocket_upgrade {
+        if lower == "upgrade" && matches!(connection_mode, UpstreamConnectionMode::Upgrade) {
             outbound.extend_from_slice(b"Upgrade: websocket\r\n");
             continue;
         }
