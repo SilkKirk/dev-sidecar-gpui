@@ -230,10 +230,22 @@ action: { type: "block", status: 403, body: "Blocked by dev-sidecar-gpui" }
 ### `mock`
 
 ```json5
-action: { type: "mock", status: 204, content_type: "text/plain", body: "" }
+action: {
+  type: "mock",
+  status: 200,
+  content_type: "application/json",
+  body: "{\"ok\":true}",
+  headers: {
+    "Access-Control-Allow-Origin": "*",
+    "Cache-Control": "no-store",
+    "X-Mock": "yes",
+  },
+}
 ```
 
-不连接上游，直接返回 `status`、`Content-Type` 与正文。`status` 默认 200，`content_type` 默认 `text/plain; charset=utf-8`。
+不连接上游，直接返回 `status`、`content_type`、`body` 与可选静态 `headers`。`status` 默认 200，`content_type` 默认 `text/plain; charset=utf-8`，`headers` 默认空映射（旧配置无需修改）。自定义头适合补充 CORS、缓存策略或调试标记；值在配置中写死，不支持模板、变量、正则或脚本。
+
+`headers` 的名称必须是有效 HTTP token，值仅允许可见 ASCII/HTAB；按大小写不区分检查重复。以下头由本地响应生成器保留，不能出现在 `headers` 中：`Content-Type`（请使用单独的 `content_type` 字段）、`Content-Length`、`Transfer-Encoding`、`Connection`、`Proxy-Connection`、`Proxy-Authenticate`、`Keep-Alive`、`TE`、`Trailer`、`Upgrade`、`HTTP2-Settings`、`Content-Encoding` 及 `Sec-WebSocket-*`。`Content-Length` 始终由实际 `body` 字节数生成，`Connection` 由本地响应 keep-alive 条件决定，因此自定义头不能改变帧边界。`mock` 仍不读取请求体；若它是启用的全主机非 `pass` 规则，规则审计的宽泛 TLS 拦截提示同样适用。
 
 ### `pass`
 

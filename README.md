@@ -8,7 +8,7 @@
 
 > 这是一个可编译、可运行、可持续演进的**原生重写基线（MVP）**，不是对上游所有插件和平台能力的逐行等价移植。完整的迁移对照与边界见[迁移说明](docs/MIGRATION.md)。
 >
-> 下面描述的是 `main` 分支的最新源码；已发布的 `v0.3.1` 已包含“开发工具”代理配置、网络诊断（含地区 DoH 回退）、chunked 请求体与 `rewrite_host` 头改写支持，但不包含 `main` 上后续新增的 WebSocket 升级穿透、npm / pip 包源预设切换、规则安全审计与本地响应客户端 keep-alive 复用。
+> 下面描述的是 `main` 分支的最新源码；已发布的 `v0.3.1` 已包含“开发工具”代理配置、网络诊断（含地区 DoH 回退）、chunked 请求体与 `rewrite_host` 头改写支持，但不包含 `main` 上后续新增的 WebSocket 升级穿透、npm / pip 包源预设切换、规则安全审计、本地响应客户端 keep-alive 复用与 Mock 静态响应头。
 
 ## 为什么是 Rust + GPUI
 
@@ -30,7 +30,7 @@
 - **WebSocket 升级穿透**：对转发路径以及按需解密的 HTTPS 请求，标准 `GET` + `Connection: Upgrade` + `Upgrade: websocket` 握手会以受控升级头发往上游；收到 `101 Switching Protocols` 后切为双向原始字节隧道，透传 WebSocket 帧、扩展协商与长连接通信。非 101 仍按普通一次性 HTTP 响应返回。
 - **按需 HTTPS MITM**：只对存在启用拦截规则的主机终止 TLS，其余 `CONNECT` 保持不透明隧道，不签发叶证书。
 - **证书中心**：首次启动生成 ECDSA P-256 本地根证书；按主机签发并缓存叶证书；显示指纹与路径；Windows 一键调用 `certutil` 安装到当前用户。
-- **拦截动作**：`redirect`（302 镜像前缀）、`rewrite_host`（改写上游主机，可覆盖端口、SNI、是否校验上游证书）、`block`、`mock`、`pass`。
+- **拦截动作**：`redirect`（302 镜像前缀）、`rewrite_host`（改写上游主机，可覆盖端口、SNI、是否校验上游证书）、`block`、`mock`（可带经校验的静态响应头，如 CORS/Cache-Control）、`pass`。
 - **系统代理**：Windows 当前用户 Internet Settings 的设置/恢复与 WinINet 刷新；启动时可选自动设置，停止与退出时尝试恢复。
 - **流量可观测性**：累计计数、最近 300 条请求、耗时/状态/字节数；`logs/traffic.jsonl` 持久化日志，不记录查询串、请求头和请求体。
 - **开发工具代理配置**：在“开发工具”页显式把 Git、npm、pip 的用户级配置指向本地代理；保存原文快照，可手动恢复，停止代理或退出应用时也会尝试还原。不关闭 TLS 校验，不写环境变量；包源切换是另一组显式按钮（见下条）。
@@ -224,6 +224,7 @@ GPUI 依赖通过 crates.io 的 `gpui = "0.3.0"` 与 `gpui_platform = "0.3.0"` �
 核心测试覆盖：
 
 - 默认配置可解析并通过校验；非法端口、重复规则 ID 被拒绝；
+- Mock 静态响应头：旧配置缺 `headers` 默认空映射且详情不变；合法 CORS/Cache-Control 头在真实本地响应中各发送一次并保留 Content-Type/Content-Length/Connection 帧边界；拒绝 Content-Type 及帧/逐跳/编码/升级受保护头、非法头名/值注入与大小写重复。
 - 主机通配/正则、路径匹配、规则顺序、停用规则；
 - 规则审计：默认规则零误报；通配全主机与常见全匹配正则仅对启用的非 `pass` 动作报警；`pass`/停用/限定子域不误报；`rewrite_host.insecure` 报警；仅更晚且同 host、同路径范围的启用重复规则被标为遮蔽，停用前项、不同路径或仅近似正则不误报，运行时仍由首条规则命中。
 - CA 生成、持久化重载、指纹稳定性、叶证书缓存与重置；
@@ -242,6 +243,7 @@ CI 日志是测试结果的权威来源。
 
 ### 构建验证记录
 
+- **2026-12-21 · main Mock 静态响应头迁移（未发布）**：源码提交 `3938aa4c052c41c8f142be696e0cd0b057b2ea93` 的 GitHub Actions run [`50814014437`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50814014437) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **59 passed / 0 failed**，本轮新增 3 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（归档 125,894 字节，SHA-256 `c15fad9f0bc655f019a7e3d7195bb650c124204d8fe2fcccebd4fc3557c9ee15`）已回写到提交 `041e0c1deedef3c56400b1a2e17ea856b6f24f11`；同轮 `cargo-lock` 产物（归档 SHA-256 `edd0e247d749c712a702fd71e326ae23fd2da7513ad28efad97c79ffaf2523c9`）规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。回环本地响应验证 CORS/Cache-Control/X-Mock 等静态头各发送一次，Content-Type、由实际正文生成的 Content-Length 与 Connection: close 帧边界保持唯一；校验测试覆盖缺省空映射旧 JSON、Content-Type/帧/逐跳/编码/升级/WebSocket 握手受保护头及非法名值、CR/LF 注入、大小写重复拒绝。功能仍在 `main` 开发中，不在已发布的 `v0.3.1` 下载包内，未在本机运行 exe 或验证真实浏览器/CORS 行为。
 - **2026-12-21 · main 本地响应客户端 keep-alive 迁移（未发布）**：源码提交 `31566c141fefe1fed863f9815668a536c455d745` 的 GitHub Actions run [`50811160269`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50811160269) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **56 passed / 0 failed**，本轮新增 2 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（归档 124,740 字节，SHA-256 `4819f0258634c361f759ef6b4bfd95d4a3d45f3348db887783e47026ee6583b0`）已回写到提交 `13ceb00dd02c8935c0464a2e303be6120873bdcd`；同轮 `cargo-lock` 产物（归档 SHA-256 `c286ba23fa2200fa6186bb50886e100ffe678b8219cec1434b10947ef623e88a`）规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。回环客户端在同一 TCP 连接上先收到 Mock 200 再发送 Redirect 请求收到 302，两个 TrafficRecord 分别计数；条件测试覆盖 HTTP/1.0、非 GET、请求体帧头、Upgrade、Connection/Proxy-Connection close 与已缓冲额外字节均禁止复用。未在本机运行 exe 或真实浏览器实测；功能仍在 `main` 开发中，不在已发布的 `v0.3.1` 下载包内。
 - **2026-12-21 · main 规则安全审计迁移（未发布）**：源码提交 `7727d15016ca9c9598645518b9f547be4a7626cc` 的 GitHub Actions run [`50808588826`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50808588826) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **54 passed / 0 failed**，本轮新增 4 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（归档 123,456 字节，SHA-256 `c991311ca33f7754a37985b481cc3f33498ad978a18dd9f164521d7c10451c94`）已回写到提交 `3fb3f379d6ef5e979b39ab3a5b6258f9fc108756`；同轮 `cargo-lock` 产物（归档 SHA-256 `adc4c8ef018755bf9fff61f24a671a1003da55f733d57d979cb87cf278cd14d3`）规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。单元测试确认内置默认规则零误报，全主机通配/常见全匹配正则只在启用的非 `pass` 动作上报警，`rewrite_host.insecure` 被提示，仅可证明同范围的更晚启用规则被标为遮蔽且匹配行为不变；未在本机运行新界面，仅验证 CI 编译测试。
 - **2026-12-21 · main npm/pip 包源预设迁移（未发布）**：源码提交 `99f8775b1d4376391581867fb726304d23760ed0` 的 GitHub Actions run [`50806318812`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50806318812) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **50 passed / 0 failed**，本轮新增 4 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。首轮 run `50805785611` 仅因旧快照迁移结构体字段未读取被 Clippy `-D warnings` 拒绝，随后在迁移时显式校验 v1 版本修复。该成功运行生成的 `formatted-source`（归档 120,626 字节，SHA-256 `58faf12cf8c6841b7c331efc6817708ec62655c1d7d7981be2585feed749e252`）已回写到提交 `4b963812457e5309316a478c27a234895e72fc36`；同轮 `cargo-lock` 产物（归档 SHA-256 `8fb26b942097fbef47c815e30f08e0775dd94e8926f6e496fc1ba732c29ee05f`）规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。临时配置测试覆盖 npm/pip 包源与代理任意顺序共用快照、重复切换、缺失文件创建/恢复、v1 快照迁移及非法 URL 拒绝，均不访问真实用户配置或公网镜像；功能仍在 `main` 开发中，不在已发布的 `v0.3.1` 下载包内，未在本机运行新界面或实测真实 npm/pip 下载。

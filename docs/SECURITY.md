@@ -109,6 +109,7 @@ Windows 上应用通过 HKCU `Internet Settings` 写入 `ProxyEnable`、`ProxySe
 - `rewrite_host.insecure = true` 或全局 `verify_upstream_tls = false` 会关闭上游证书校验，容易受到中间人攻击；仅在可信网络排障时临时使用。
 - `redirect` 与 `rewrite_host` 规则会把流量发送到规则指定的第三方。请审计每条启用规则的目标。
 - 规则主机是正则/通配时可能匹配超出预期的域名，应尽量写精确主机名并保持 `path` 限定。
+- `mock.headers` 只用于本地合成响应：头名/值与 `rewrite_host` 头编辑采用同样的 token、可见 ASCII/HTAB、大小写重复和 CR/LF 注入校验；额外禁止 `Content-Type`、`Content-Length`、`Transfer-Encoding`、`Connection`、`Content-Encoding`、`Upgrade`、`Sec-WebSocket-*` 等受保护头，帧长度和连接生命周期始终由响应生成器决定。头值是本地配置明文且会原样发给匹配客户端，不要在调试头中写令牌/私钥；`Access-Control-Allow-Origin: *` 等 CORS 放宽是用户显式配置，只影响本地 Mock 响应，不会透传到上游或改变 TLS 校验。
 - 当前没有上游 allowlist 或防 SSRF 设计；本应用假定用户控制自己的配置和本机环境。
 
 ## 客户端本地响应 keep-alive 边界
