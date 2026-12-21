@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     net::SocketAddr,
     path::Path,
     sync::{Arc, RwLock},
@@ -475,6 +476,8 @@ where
     let mut upstream_port = target.port;
     let mut upstream_sni: Option<String> = None;
     let mut insecure_upstream = !state.options.verify_upstream_tls;
+    let mut request_header_edits: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut response_header_edits: BTreeMap<String, Option<String>> = BTreeMap::new();
 
     if let Some(rule) = &rule {
         rule_id = Some(rule.id.clone());
@@ -576,6 +579,8 @@ where
                 port,
                 sni,
                 insecure,
+                request_headers,
+                response_headers,
             } => {
                 upstream_host = normalize_host(host);
                 if let Some(port) = port {
@@ -583,6 +588,8 @@ where
                 }
                 upstream_sni = sni.clone();
                 insecure_upstream |= *insecure;
+                request_header_edits = request_headers.clone();
+                response_header_edits = response_headers.clone();
             }
             Action::Pass => {}
         }
@@ -618,7 +625,14 @@ where
             }
         };
 
-    let outbound = build_upstream_request(head, &target, &upstream_host, upstream_port, &body);
+    let outbound = build_upstream_request(
+        head,
+        &target,
+        &upstream_host,
+        upstream_port,
+        &body,
+        &request_header_edits,
+    );
     let timeout_duration = Duration::from_millis(state.options.timeout_ms);
     let tcp = match timeout(
         timeout_duration,
@@ -815,25 +829,8 @@ where
     };
     let upstream_status = parse_status_code(&first[..first_len]);
 
-    if let Err(error) = stream.write_all(&first[..first_len]).await {
-        record_traffic(
-            &state.stats,
-            &method,
-            &target.host,
-            &log_path,
-            &action_label,
-            Outcome::Failed,
-            rule_id,
-            upstream_status,
-            started,
-            first_len as u64,
-            Some(format!("向客户端写入响应失败: {error}")),
-        );
-        return Ok(());
-    }
-    let copied = match tokio::io::copy(&mut upstream, stream).await {
-        Ok(copied) => copied,
-        Err(error) => {
+    let written_bytes = if response_header_edits.is_empty() {
+        if let Err(error) = stream.write_all(&first[..first_len]).await {
             record_traffic(
                 &state.stats,
                 &method,
@@ -841,14 +838,112 @@ where
                 &log_path,
                 &action_label,
                 Outcome::Failed,
-                rule_id,
+                rule_id.clone(),
                 upstream_status,
                 started,
                 first_len as u64,
-                Some(format!("转发响应体时中断: {error}")),
+                Some(format!("向客户端写入响应失败: {error}")),
             );
             return Ok(());
         }
+        match tokio::io::copy(&mut upstream, stream).await {
+            Ok(copied) => first_len as u64 + copied,
+            Err(error) => {
+                record_traffic(
+                    &state.stats,
+                    &method,
+                    &target.host,
+                    &log_path,
+                    &action_label,
+                    Outcome::Failed,
+                    rule_id.clone(),
+                    upstream_status,
+                    started,
+                    first_len as u64,
+                    Some(format!("转发响应体时中断: {error}")),
+                );
+                return Ok(());
+            }
+        }
+    } else {
+        let (head, body_prefix) = match read_rewritten_response_head(
+            &mut upstream,
+            &first[..first_len],
+            state.options.max_header_bytes,
+            &response_header_edits,
+        )
+        .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                return upstream_failure(
+                    stream,
+                    state,
+                    &method,
+                    &target.host,
+                    &log_path,
+                    &action_label,
+                    rule_id,
+                    started,
+                    format!("读取或改写上游响应头失败: {error:#}"),
+                    502,
+                    "Bad Gateway",
+                )
+                .await;
+            }
+        };
+        if let Err(error) = stream.write_all(&head).await {
+            record_traffic(
+                &state.stats,
+                &method,
+                &target.host,
+                &log_path,
+                &action_label,
+                Outcome::Failed,
+                rule_id.clone(),
+                upstream_status,
+                started,
+                head.len() as u64,
+                Some(format!("向客户端写入响应头失败: {error}")),
+            );
+            return Ok(());
+        }
+        if let Err(error) = stream.write_all(&body_prefix).await {
+            record_traffic(
+                &state.stats,
+                &method,
+                &target.host,
+                &log_path,
+                &action_label,
+                Outcome::Failed,
+                rule_id.clone(),
+                upstream_status,
+                started,
+                head.len() as u64,
+                Some(format!("向客户端写入响应失败: {error}")),
+            );
+            return Ok(());
+        }
+        let copied = match tokio::io::copy(&mut upstream, stream).await {
+            Ok(copied) => copied,
+            Err(error) => {
+                record_traffic(
+                    &state.stats,
+                    &method,
+                    &target.host,
+                    &log_path,
+                    &action_label,
+                    Outcome::Failed,
+                    rule_id.clone(),
+                    upstream_status,
+                    started,
+                    head.len() as u64 + body_prefix.len() as u64,
+                    Some(format!("转发响应体时中断: {error}")),
+                );
+                return Ok(());
+            }
+        };
+        head.len() as u64 + body_prefix.len() as u64 + copied
     };
     let _ = stream.flush().await;
     let _ = stream.shutdown().await;
@@ -862,7 +957,7 @@ where
         rule_id,
         upstream_status,
         started,
-        first_len as u64 + copied,
+        written_bytes,
         None,
     );
     Ok(())
@@ -909,6 +1004,7 @@ fn build_upstream_request(
     upstream_host: &str,
     upstream_port: u16,
     body: &BufferedRequestBody,
+    header_edits: &BTreeMap<String, Option<String>>,
 ) -> Vec<u8> {
     let host_header = host_header_value(upstream_host, upstream_port, &target.scheme);
     let body_bytes = &body.bytes;
@@ -930,7 +1026,8 @@ fn build_upstream_request(
                 | "te"
                 | "trailer"
                 | "upgrade"
-        ) {
+        ) || find_header_edit(header_edits, name).is_some()
+        {
             continue;
         }
         outbound.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
@@ -939,9 +1036,94 @@ fn build_upstream_request(
     if body.had_body_framing {
         outbound.extend_from_slice(format!("Content-Length: {}\r\n", body_bytes.len()).as_bytes());
     }
+    for (name, value) in header_edits {
+        if let Some(value) = value {
+            outbound.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+        }
+    }
     outbound.extend_from_slice(b"\r\n");
     outbound.extend_from_slice(body_bytes);
     outbound
+}
+
+fn find_header_edit<'a>(
+    edits: &'a BTreeMap<String, Option<String>>,
+    name: &str,
+) -> Option<&'a Option<String>> {
+    edits
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value)
+}
+
+async fn read_rewritten_response_head(
+    upstream: &mut Box<dyn IoStream>,
+    first: &[u8],
+    max_header_bytes: usize,
+    edits: &BTreeMap<String, Option<String>>,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let mut buffer = first.to_vec();
+    loop {
+        if let Some(end) = header_end(&buffer) {
+            if end > max_header_bytes {
+                bail!("上游响应头 {end} 字节超过上限 {max_header_bytes}");
+            }
+            let head = rewrite_response_header_block(&buffer[..end], edits)?;
+            return Ok((head, buffer[end..].to_vec()));
+        }
+        if buffer.len() > max_header_bytes {
+            bail!("上游响应头超过上限 {max_header_bytes} 字节");
+        }
+        let mut chunk = [0u8; 16 * 1024];
+        let read = upstream
+            .read(&mut chunk)
+            .await
+            .context("读取上游响应头失败")?;
+        if read == 0 {
+            bail!("上游在响应头完成前关闭连接");
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    }
+}
+
+fn rewrite_response_header_block(
+    raw_head: &[u8],
+    edits: &BTreeMap<String, Option<String>>,
+) -> Result<Vec<u8>> {
+    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut response = httparse::Response::new(&mut headers);
+    match response
+        .parse(raw_head)
+        .context("解析上游响应头失败")?
+    {
+        httparse::Status::Complete(_) => {}
+        httparse::Status::Partial => bail!("上游响应头不完整"),
+    }
+    let status_line_end = raw_head
+        .windows(2)
+        .position(|window| window == b"\r\n")
+        .context("上游响应缺少状态行")?;
+    let mut output = Vec::with_capacity(raw_head.len() + 256);
+    output.extend_from_slice(&raw_head[..status_line_end + 2]);
+    for header in response.headers.iter().filter(|header| !header.name.is_empty()) {
+        if find_header_edit(edits, header.name).is_some() {
+            continue;
+        }
+        output.extend_from_slice(header.name.as_bytes());
+        output.extend_from_slice(b": ");
+        output.extend_from_slice(header.value);
+        output.extend_from_slice(b"\r\n");
+    }
+    for (name, value) in edits {
+        if let Some(value) = value {
+            output.extend_from_slice(name.as_bytes());
+            output.extend_from_slice(b": ");
+            output.extend_from_slice(value.as_bytes());
+            output.extend_from_slice(b"\r\n");
+        }
+    }
+    output.extend_from_slice(b"\r\n");
+    Ok(output)
 }
 
 fn host_header_value(host: &str, port: u16, scheme: &str) -> String {
@@ -1591,6 +1773,8 @@ mod tests {
                     port: Some(origin_port),
                     sni: None,
                     insecure: false,
+                    request_headers: BTreeMap::new(),
+                    response_headers: BTreeMap::new(),
                 },
             ),
         ];
@@ -1696,6 +1880,8 @@ mod tests {
                 port: Some(origin_port),
                 sni: Some("origin.test".into()),
                 insecure: true,
+                request_headers: BTreeMap::new(),
+                response_headers: BTreeMap::new(),
             },
         )]);
         let home = temp_home();
@@ -1952,6 +2138,8 @@ mod tests {
                 port: Some(origin_port),
                 sni: None,
                 insecure: false,
+                request_headers: BTreeMap::new(),
+                response_headers: BTreeMap::new(),
             },
         )]);
         let home = temp_home();
@@ -1991,6 +2179,93 @@ mod tests {
         assert_eq!(snapshot.total, 1);
         assert_eq!(snapshot.forwarded, 1);
         assert_eq!(snapshot.recent[0].status, Some(201));
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn rewrite_host_applies_request_and_response_header_edits() {
+        let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_thread = thread::spawn(move || {
+            let (mut socket, _) = origin.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                let read = socket.read(&mut buffer).unwrap();
+                assert!(read > 0, "upstream closed before request headers");
+                request.extend_from_slice(&buffer[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nServer: origin-secret\r\nX-Remove-Me: yes\r\nX-Frame-Options: ALLOWALL\r\nConnection: close\r\n\r\nbody-ok",
+                )
+                .unwrap();
+            request
+        });
+
+        let request_headers = BTreeMap::from([
+            ("X-Added".to_string(), Some("request-value".to_string())),
+            ("User-Agent".to_string(), Some("dev-sidecar-test".to_string())),
+            ("X-Removed".to_string(), None),
+            ("Authorization".to_string(), None),
+        ]);
+        let response_headers = BTreeMap::from([
+            ("Server".to_string(), Some("dev-sidecar-test".to_string())),
+            ("X-Frame-Options".to_string(), Some("DENY".to_string())),
+            ("X-Remove-Me".to_string(), None),
+        ]);
+        let config = test_config(vec![rule(
+            "header-edits",
+            "origin.test",
+            ".*",
+            Action::RewriteHost {
+                host: "127.0.0.1".into(),
+                port: Some(origin_port),
+                sni: None,
+                insecure: false,
+                request_headers,
+                response_headers,
+            },
+        )]);
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        let response = raw_http(
+            proxy.local_addr(),
+            "GET http://origin.test/resource HTTP/1.1\r\nHost: origin.test\r\nUser-Agent: original-agent\r\nX-Removed: sensitive\r\nAuthorization: Bearer client-secret\r\nX-Keep: yes\r\nConnection: close\r\n\r\n",
+        );
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(response.contains("\r\nServer: dev-sidecar-test\r\n"), "{response}");
+        assert!(response.contains("\r\nX-Frame-Options: DENY\r\n"), "{response}");
+        assert!(response.contains("\r\nContent-Length: 7\r\n"), "{response}");
+        assert!(!response.contains("origin-secret"), "{response}");
+        assert!(!response.to_ascii_lowercase().contains("\r\nx-remove-me:"));
+        assert!(response.ends_with("\r\n\r\nbody-ok"), "{response}");
+
+        let upstream = origin_thread.join().unwrap();
+        let upstream = String::from_utf8(upstream).unwrap();
+        assert!(upstream.starts_with("GET /resource HTTP/1.1\r\n"), "{upstream}");
+        assert!(upstream.contains("\r\nX-Added: request-value\r\n"), "{upstream}");
+        assert!(upstream.contains("\r\nUser-Agent: dev-sidecar-test\r\n"), "{upstream}");
+        assert!(!upstream.contains("original-agent"), "{upstream}");
+        assert!(!upstream.to_ascii_lowercase().contains("\r\nx-removed:"));
+        assert!(!upstream.to_ascii_lowercase().contains("\r\nauthorization:"));
+        assert!(upstream.contains("\r\nX-Keep: yes\r\n"), "{upstream}");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.forwarded, 1);
+        assert_eq!(snapshot.recent[0].status, Some(200));
         let _ = fs::remove_dir_all(home);
     }
 }
