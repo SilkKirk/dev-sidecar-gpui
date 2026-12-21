@@ -595,8 +595,19 @@ where
         }
     }
 
-    let body =
-        match read_request_body(stream, head, rest, state.options.max_request_body_bytes).await {
+    let websocket_upgrade = is_websocket_upgrade(head);
+    let (body, pending_upgrade_bytes) = if websocket_upgrade {
+        (
+            BufferedRequestBody {
+                bytes: Vec::new(),
+                had_body_framing: false,
+            },
+            rest,
+        )
+    } else {
+        let body =
+            match read_request_body(stream, head, rest, state.options.max_request_body_bytes).await
+            {
             Ok(body) => body,
             Err(error) => {
                 let message = format!("{error:#}");
@@ -624,6 +635,8 @@ where
                 return Ok(());
             }
         };
+        (body, Vec::new())
+    };
 
     let outbound = build_upstream_request(
         head,
@@ -632,6 +645,7 @@ where
         upstream_port,
         &body,
         &request_header_edits,
+        websocket_upgrade,
     );
     let timeout_duration = Duration::from_millis(state.options.timeout_ms);
     let tcp = match timeout(
@@ -774,6 +788,40 @@ where
         )
         .await;
     }
+    if !pending_upgrade_bytes.is_empty() {
+        if let Err(error) = upstream.write_all(&pending_upgrade_bytes).await {
+            return upstream_failure(
+                stream,
+                state,
+                &method,
+                &target.host,
+                &log_path,
+                &action_label,
+                rule_id,
+                started,
+                format!("发送 WebSocket 升级初始数据失败: {error}"),
+                502,
+                "Bad Gateway",
+            )
+            .await;
+        }
+        if let Err(error) = upstream.flush().await {
+            return upstream_failure(
+                stream,
+                state,
+                &method,
+                &target.host,
+                &log_path,
+                &action_label,
+                rule_id,
+                started,
+                format!("刷新 WebSocket 升级初始数据失败: {error}"),
+                502,
+                "Bad Gateway",
+            )
+            .await;
+        }
+    }
 
     let mut first = vec![0u8; 16 * 1024];
     let first_len = match timeout(timeout_duration, upstream.read(&mut first)).await {
@@ -846,9 +894,18 @@ where
             );
             return Ok(());
         }
-        match tokio::io::copy(&mut upstream, stream).await {
-            Ok(copied) => first_len as u64 + copied,
-            Err(error) => {
+        let already_written = first_len as u64;
+        match relay_response_or_upgrade(
+            stream,
+            &mut upstream,
+            upstream_status,
+            websocket_upgrade,
+            already_written,
+        )
+        .await
+        {
+            Ok(written) => written,
+            Err(message) => {
                 record_traffic(
                     &state.stats,
                     &method,
@@ -859,8 +916,8 @@ where
                     rule_id.clone(),
                     upstream_status,
                     started,
-                    first_len as u64,
-                    Some(format!("转发响应体时中断: {error}")),
+                    already_written,
+                    Some(message),
                 );
                 return Ok(());
             }
@@ -924,9 +981,18 @@ where
             );
             return Ok(());
         }
-        let copied = match tokio::io::copy(&mut upstream, stream).await {
-            Ok(copied) => copied,
-            Err(error) => {
+        let already_written = head.len() as u64 + body_prefix.len() as u64;
+        match relay_response_or_upgrade(
+            stream,
+            &mut upstream,
+            upstream_status,
+            websocket_upgrade,
+            already_written,
+        )
+        .await
+        {
+            Ok(written) => written,
+            Err(message) => {
                 record_traffic(
                     &state.stats,
                     &method,
@@ -937,13 +1003,12 @@ where
                     rule_id.clone(),
                     upstream_status,
                     started,
-                    head.len() as u64 + body_prefix.len() as u64,
-                    Some(format!("转发响应体时中断: {error}")),
+                    already_written,
+                    Some(message),
                 );
                 return Ok(());
             }
-        };
-        head.len() as u64 + body_prefix.len() as u64 + copied
+        }
     };
     let _ = stream.flush().await;
     let _ = stream.shutdown().await;
@@ -961,6 +1026,31 @@ where
         None,
     );
     Ok(())
+}
+
+async fn relay_response_or_upgrade<S>(
+    stream: &mut S,
+    upstream: &mut Box<dyn IoStream>,
+    upstream_status: Option<u16>,
+    websocket_upgrade: bool,
+    already_written: u64,
+) -> std::result::Result<u64, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if websocket_upgrade && upstream_status == Some(101) {
+        match tokio::io::copy_bidirectional(stream, upstream).await {
+            Ok((sent, received)) => Ok(already_written
+                .saturating_add(sent)
+                .saturating_add(received)),
+            Err(error) => Err(format!("WebSocket 升级隧道中断: {error}")),
+        }
+    } else {
+        match tokio::io::copy(upstream, stream).await {
+            Ok(copied) => Ok(already_written.saturating_add(copied)),
+            Err(error) => Err(format!("转发响应体时中断: {error}")),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -998,6 +1088,36 @@ where
     Ok(())
 }
 
+fn is_websocket_upgrade(head: &ParsedHead) -> bool {
+    if !head.method.eq_ignore_ascii_case("GET") {
+        return false;
+    }
+    if head
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-length") || name.eq_ignore_ascii_case("transfer-encoding"))
+    {
+        return false;
+    }
+    let connection_upgrade = head
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, value)| value.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
+    if !connection_upgrade {
+        return false;
+    }
+    let mut upgrades = head
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("upgrade"));
+    matches!(
+        (upgrades.next(), upgrades.next()),
+        (Some((_, value)), None) if value.trim().eq_ignore_ascii_case("websocket")
+    )
+}
+
 fn build_upstream_request(
     head: &ParsedHead,
     target: &RequestTarget,
@@ -1005,6 +1125,7 @@ fn build_upstream_request(
     upstream_port: u16,
     body: &BufferedRequestBody,
     header_edits: &BTreeMap<String, Option<String>>,
+    websocket_upgrade: bool,
 ) -> Vec<u8> {
     let host_header = host_header_value(upstream_host, upstream_port, &target.scheme);
     let body_bytes = &body.bytes;
@@ -1012,6 +1133,10 @@ fn build_upstream_request(
     outbound.extend_from_slice(format!("{} {} HTTP/1.1\r\n", head.method, target.path).as_bytes());
     for (name, value) in &head.headers {
         let lower = name.to_ascii_lowercase();
+        if lower == "upgrade" && websocket_upgrade {
+            outbound.extend_from_slice(b"Upgrade: websocket\r\n");
+            continue;
+        }
         if matches!(
             lower.as_str(),
             "host"
@@ -1032,7 +1157,9 @@ fn build_upstream_request(
         }
         outbound.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
     }
-    outbound.extend_from_slice(format!("Host: {host_header}\r\nConnection: close\r\n").as_bytes());
+    let connection = if websocket_upgrade { "Upgrade" } else { "close" };
+    outbound
+        .extend_from_slice(format!("Host: {host_header}\r\nConnection: {connection}\r\n").as_bytes());
     if body.had_body_framing {
         outbound.extend_from_slice(format!("Content-Length: {}\r\n", body_bytes.len()).as_bytes());
     }
@@ -2285,6 +2412,245 @@ mod tests {
         assert_eq!(snapshot.total, 1);
         assert_eq!(snapshot.forwarded, 1);
         assert_eq!(snapshot.recent[0].status, Some(200));
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn websocket_upgrade_recognizes_only_bodyless_get_handshakes() {
+        let head = |method: &str, headers: &[(&str, &str)]| ParsedHead {
+            method: method.into(),
+            target: "/socket".into(),
+            headers: headers
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+        };
+        assert!(is_websocket_upgrade(&head(
+            "GET",
+            &[
+                ("Connection", "keep-alive, Upgrade"),
+                ("Upgrade", "WebSocket"),
+                ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+                ("Sec-WebSocket-Version", "13"),
+            ],
+        )));
+        assert!(!is_websocket_upgrade(&head(
+            "POST",
+            &[("Connection", "Upgrade"), ("Upgrade", "websocket")],
+        )));
+        assert!(!is_websocket_upgrade(&head(
+            "GET",
+            &[("Connection", "keep-alive"), ("Upgrade", "websocket")],
+        )));
+        assert!(!is_websocket_upgrade(&head(
+            "GET",
+            &[("Connection", "Upgrade"), ("Upgrade", "h2c")],
+        )));
+        assert!(!is_websocket_upgrade(&head(
+            "GET",
+            &[
+                ("Connection", "Upgrade"),
+                ("Upgrade", "websocket"),
+                ("Content-Length", "0"),
+            ],
+        )));
+        assert!(!is_websocket_upgrade(&head(
+            "GET",
+            &[
+                ("Connection", "Upgrade"),
+                ("Upgrade", "websocket"),
+                ("Upgrade", "websocket"),
+            ],
+        )));
+    }
+
+    #[test]
+    fn websocket_upgrade_relays_initial_and_bidirectional_bytes() {
+        let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_thread = thread::spawn(move || {
+            let (mut socket, _) = origin.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let mut received = Vec::new();
+            let mut buffer = [0u8; 1024];
+            let header_end = loop {
+                let read = socket.read(&mut buffer).unwrap();
+                assert!(read > 0, "origin closed before WebSocket handshake");
+                received.extend_from_slice(&buffer[..read]);
+                if let Some(end) = received
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                {
+                    break end + 4;
+                }
+            };
+            let request_head = received[..header_end].to_vec();
+            let mut tunneled = received[header_end..].to_vec();
+            socket
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: test-accept\r\n\r\n",
+                )
+                .unwrap();
+            socket.flush().unwrap();
+            while tunneled.len() < 10 {
+                let read = socket.read(&mut buffer).unwrap();
+                assert!(read > 0, "origin closed before receiving tunnel bytes");
+                tunneled.extend_from_slice(&buffer[..read]);
+            }
+            socket.write_all(&tunneled[..10]).unwrap();
+            socket.flush().unwrap();
+            let mut eof = [0u8; 1];
+            let _ = socket.read(&mut eof);
+            request_head
+        });
+
+        let config = test_config(vec![rule(
+            "local-websocket-origin",
+            "origin.test",
+            ".*",
+            Action::RewriteHost {
+                host: "127.0.0.1".into(),
+                port: Some(origin_port),
+                sni: None,
+                insecure: false,
+                request_headers: BTreeMap::new(),
+                response_headers: BTreeMap::new(),
+            },
+        )]);
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        let mut client = std::net::TcpStream::connect(proxy.local_addr()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        client
+            .write_all(
+                b"GET http://origin.test/socket HTTP/1.1\r\nHost: origin.test\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\nearly",
+            )
+            .unwrap();
+        client.flush().unwrap();
+
+        let mut response_head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !response_head.ends_with(b"\r\n\r\n") {
+            let read = client.read(&mut byte).unwrap();
+            assert!(read > 0, "proxy closed before 101 response headers");
+            response_head.push(byte[0]);
+        }
+        let response_text = String::from_utf8_lossy(&response_head);
+        assert!(
+            response_text.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
+            "{response_text}"
+        );
+        assert!(response_text.contains("\r\nSec-WebSocket-Accept: test-accept\r\n"));
+        assert!(response_text.contains("\r\nUpgrade: websocket\r\n"));
+
+        client.write_all(b"later").unwrap();
+        client.flush().unwrap();
+        let mut echoed = [0u8; 10];
+        client.read_exact(&mut echoed).unwrap();
+        assert_eq!(&echoed, b"earlylater");
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        let mut tail = Vec::new();
+        let _ = client.read_to_end(&mut tail);
+
+        let upstream_head = origin_thread.join().unwrap();
+        let upstream_text = String::from_utf8(upstream_head).unwrap();
+        assert!(
+            upstream_text.starts_with("GET /socket HTTP/1.1\r\n"),
+            "{upstream_text}"
+        );
+        assert!(upstream_text.contains("\r\nConnection: Upgrade\r\n"), "{upstream_text}");
+        assert!(upstream_text.contains("\r\nUpgrade: websocket\r\n"), "{upstream_text}");
+        assert!(
+            upstream_text.contains("\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"),
+            "{upstream_text}"
+        );
+        assert!(upstream_text.contains("\r\nSec-WebSocket-Version: 13\r\n"), "{upstream_text}");
+        assert!(!upstream_text.to_ascii_lowercase().contains("proxy-connection"));
+        assert!(!upstream_text.contains("\r\nConnection: close\r\n"));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.forwarded, 1);
+        assert_eq!(snapshot.recent[0].status, Some(101));
+        assert!(snapshot.recent[0].bytes >= 10);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn websocket_upgrade_falls_back_to_regular_response_when_not_101() {
+        let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_thread = thread::spawn(move || {
+            let (mut socket, _) = origin.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            loop {
+                let read = socket.read(&mut buffer).unwrap();
+                assert!(read > 0, "origin closed before upgrade rejection");
+                request.extend_from_slice(&buffer[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndeny",
+                )
+                .unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let config = test_config(vec![rule(
+            "local-websocket-reject",
+            "origin.test",
+            ".*",
+            Action::RewriteHost {
+                host: "127.0.0.1".into(),
+                port: Some(origin_port),
+                sni: None,
+                insecure: false,
+                request_headers: BTreeMap::new(),
+                response_headers: BTreeMap::new(),
+            },
+        )]);
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        let response = raw_http(
+            proxy.local_addr(),
+            "GET http://origin.test/socket HTTP/1.1\r\nHost: origin.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        );
+        assert!(response.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{response}");
+        assert!(response.ends_with("\r\n\r\ndeny"), "{response}");
+        let upstream = origin_thread.join().unwrap();
+        assert!(upstream.contains("\r\nConnection: Upgrade\r\n"), "{upstream}");
+        assert!(upstream.contains("\r\nUpgrade: websocket\r\n"), "{upstream}");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.forwarded, 1);
+        assert_eq!(snapshot.recent[0].status, Some(403));
         let _ = fs::remove_dir_all(home);
     }
 }
