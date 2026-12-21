@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
