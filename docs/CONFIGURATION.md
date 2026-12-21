@@ -74,6 +74,20 @@
 - 快照位于本应用数据目录的 `toolchain/`（受 `DEVSIDECAR_HOME` 控制），不会写入项目目录。快照包含应用前配置的原文，可能含有原本就存在的带凭据的代理地址，应按本机私密数据处理。
 - 这些设置只解决“工具走哪个 HTTP 代理”。本应用不会关闭 `http.sslVerify`、npm 的 `strict-ssl` 或 pip 的证书校验，也不会自动安装本地根证书；如果某工具的请求命中 HTTPS 拦截规则，需要自行把 `ca/root-ca.crt` 加入该工具的信任库。未命中拦截规则的请求仍是不透明隧道，无需导入证书。
 
+## 网络诊断（只读）
+
+“网络诊断”页在用户点击“开始 GitHub 诊断”后，只检查固定目标 `github.com:443`。本功能没有新增 `config.json5` 字段，不保存报告，也不修改任何配置项。诊断在后台线程运行，单步超时默认 3 秒；它直接发起网络连接，不经过本应用的本地代理。
+
+分层检查顺序：
+
+1. **系统 DNS**：通过操作系统解析器获取 `github.com:443` 的 A/AAAA 地址并去重，IPv4 排在 IPv6 前。
+2. **DoH**：使用 HTTPS 访问 `https://dns.google/resolve?name=github.com&type=A`（接受 `application/dns-json`）；失败时回退 `https://cloudflare-dns.com/dns-query?name=github.com&type=A`。只接受状态码为 0 的 JSON 中的 A/AAAA 记录；若内置解析器都失败，仍保留系统 DNS 结果继续后续步骤。
+3. **TCP 连接与候选 IP 延迟**：合并 DoH 地址与系统 DNS 地址，去重、IPv4 优先、最多 4 个，依次对 `:443` 建立 TCP 连接并记录建连耗时；汇总显示最快可达地址，失败地址显示错误。这里的毫秒数是测得的 TCP 建连耗时，不是下载带宽。
+4. **TLS 握手**：对 TCP 最快可达地址用 SNI `github.com` 进行 TLS 握手，使用内置 `webpki-roots` 可信根校验服务器证书；没有跳过校验的选项。
+5. **GitHub HTTP 响应**：在同一 TLS 连接发送 `HEAD /`（HTTP/1.1），读取响应头；2xx/3xx 视为 HTTP 层可达。不会下载页面正文。TLS 未建立时 HTTP 阶段标记为跳过。
+
+报告仅保存在本次应用运行的内存中，不写入 `logs/traffic.jsonl` 或其他日志；重新启动应用后不会保留。诊断结果不会自动修改系统 DNS、系统代理、监听端口、规则表或上游路由。DoH 请求会直接发送给上述第三方解析器，它们能看到本机对固定域名 `github.com` 的解析请求；详见[安全说明](SECURITY.md)。
+
 ## 规则
 
 ```json5

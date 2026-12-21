@@ -8,7 +8,7 @@
 
 > 这是一个可编译、可运行、可持续演进的**原生重写基线（MVP）**，不是对上游所有插件和平台能力的逐行等价移植。完整的迁移对照与边界见[迁移说明](docs/MIGRATION.md)。
 >
-> 下面描述的是 `main` 分支的最新源码；当前已发布的 `v0.2.0` 已包含“开发工具”代理配置页面。
+> 下面描述的是 `main` 分支的最新源码；当前已发布的 `v0.2.0` 已包含“开发工具”代理配置页面，但不包含 `main` 上后续新增的“网络诊断”页面。
 
 ## 为什么是 Rust + GPUI
 
@@ -31,12 +31,13 @@
 - **系统代理**：Windows 当前用户 Internet Settings 的设置/恢复与 WinINet 刷新；启动时可选自动设置，停止与退出时尝试恢复。
 - **流量可观测性**：累计计数、最近 300 条请求、耗时/状态/字节数；`logs/traffic.jsonl` 持久化日志，不记录查询串、请求头和请求体。
 - **开发工具代理配置**：在“开发工具”页显式把 Git、npm、pip 的用户级配置指向本地代理；保存原文快照，可手动恢复，停止代理或退出应用时也会尝试还原。不关闭 TLS 校验，不写环境变量或包源。
-- **原生桌面界面**：总览、代理规则、流量日志、证书中心、系统与设置、开发工具、关于与迁移七个页面。
+- **GitHub 分层网络诊断**：在“网络诊断”页按需检查系统 DNS、DoH A 记录、候选 IP 的 TCP 连接延迟、TLS 握手与 HTTP 响应；只读、固定目标、不自动改 DNS 或路由，也不写入流量日志。
+- **原生桌面界面**：总览、代理规则、流量日志、证书中心、系统与设置、开发工具、网络诊断、关于与迁移八个页面。
 - **CI 交付**：GitHub Actions 上完成 `cargo fmt`、`clippy -D warnings`、`cargo test --workspace`、release 构建，并上传 Windows 可执行文件与解析后的 `Cargo.lock`。
 
 ### 尚未迁移
 
-上游的 DNS 优选/测速、远程配置同步、脚本注入、npm 镜像环境变量与包源切换、xget/free-eye 等扩展插件、P2P 共享、ECH、macOS/Linux 自动系统代理、托盘、自启动和自动更新尚未实现。HTTP 代理目前是 HTTP/1.1、每连接一个请求，不支持把带 `Transfer-Encoding` 的请求体或 WebSocket 升级穿透 MITM。详见[迁移说明](docs/MIGRATION.md)。
+上游的自动 DNS 优选与路由、远程配置同步、脚本注入、npm 镜像环境变量与包源切换、xget/free-eye 等扩展插件、P2P 共享、ECH、macOS/Linux 自动系统代理、托盘、自启动和自动更新尚未实现。HTTP 代理目前是 HTTP/1.1、每连接一个请求，不支持把带 `Transfer-Encoding` 的请求体或 WebSocket 升级穿透 MITM。详见[迁移说明](docs/MIGRATION.md)。
 
 ## 界面
 
@@ -48,14 +49,15 @@
 - **证书中心**：根证书状态与指纹、证书/私钥路径、安装/重新生成/打开目录，以及“可能被解密的 HTTPS 主机模式”列表。
 - **系统与设置**：系统代理状态与设置/恢复按钮，监听端口步进器，HTTPS 解密、上游证书校验、自动系统代理开关，绕过列表。
 - **开发工具**：Git、npm、pip 的本地代理应用/恢复按钮，工具级状态、受管配置路径与外部修改冲突提示。
+- **网络诊断**：GitHub 连通性一键分层探测，展示系统 DNS、DoH、TCP 候选 IP 延迟、TLS 与 HTTP 的状态、耗时和详情。
 - **关于与迁移**：项目来源、实现范围、未迁移项、许可证与仓库链接。
 
 ## 架构
 
 ```text
 ┌──────────────────────────────┐
-│  ds-gpui  (GPUI 0.3.0)       │  原生窗口、七个页面、定时刷新统计
-│  app.rs / theme.rs / main.rs │  启停、规则热更新、证书/系统代理/工具链操作
+│  ds-gpui  (GPUI 0.3.0)       │  原生窗口、八个页面、定时刷新统计
+│  app.rs / theme.rs / main.rs │  启停、规则热更新、证书/系统代理/工具链/诊断操作
 └──────────────┬───────────────┘
                │ 直接调用（同一进程）
 ┌──────────────▼───────────────┐
@@ -68,6 +70,7 @@
 │  stats   ── 内存环形缓冲+JSONL│
 │  system_proxy ── Windows 注册表│
 │  toolchain ── Git/npm/pip 用户配置│
+│  diagnostics ─ GitHub 分层只读探测│
 └──────────────┬───────────────┘
                │ 127.0.0.1:31181
         本地应用 / 浏览器 / Git
@@ -169,6 +172,10 @@
 
 启动代理后，在**开发工具**页可分别把 Git（`http.proxy`、`https.proxy`）、npm（`proxy`、`https-proxy`）或 pip（`[global] proxy`）的默认用户级配置指向 `http://127.0.0.1:<端口>`。应用前的配置原文保存在本应用数据目录的 `toolchain/` 下，适用于恢复；停止代理或退出应用时会尝试还原本应用写入且未被外部修改的配置。如果应用后手工改过受管文件，恢复会拒绝覆盖并提示检查。该功能不会关闭 `sslVerify` / `strict-ssl`，不会自动安装根证书，也不会写入系统环境变量或新增软件源。路径、冲突处理和限制见[配置参考](docs/CONFIGURATION.md#开发工具代理配置)。
 
+### GitHub 连通性诊断
+
+打开**网络诊断**页并点击“开始 GitHub 诊断”，应用会在后台线程依次检查固定目标 `github.com:443`：系统 DNS 解析、DoH A 记录（`dns.google`，失败时回退 `cloudflare-dns.com`）、候选 IP 的 TCP 连接延迟（去重并优先 IPv4，最多 4 个）、最快可达地址的 TLS 握手（校验证书）以及 `HEAD /` 的 HTTP 响应。结果只保存在本次运行内存中，不写入 `traffic.jsonl`、不携带本地规则/Cookie/查询串，也不会自动修改 DNS、系统代理、规则或上游路由。完整边界见[配置参考](docs/CONFIGURATION.md#网络诊断只读)。
+
 ## 本地源码与 GitHub 构建
 
 本工作区的约束是**本地不安装任何 Rust 工具**，只保留源代码：
@@ -202,6 +209,7 @@ GPUI 依赖通过 crates.io 的 `gpui = "0.3.0"` 与 `gpui_platform = "0.3.0"` �
 - 只有命中启用规则的主机才会进入 MITM；未命中主机保持 TLS 隧道。`pass` 规则不触发解密。
 - 根证书是本地自签的，安装到系统信任存储意味着本机上的这个私钥可以解密对应流量；请保护数据目录，不再使用时从系统证书管理器删除 `DevSidecar Rust Local Root CA`。
 - `toolchain/` 中的应用前配置快照可能含有原有代理地址的凭据，应与 `ca/root-ca.key` 一样视为本机私密数据，不要分享数据目录。
+- “网络诊断”只在手动点击后直接访问固定目标 `github.com:443` 和固定 DoH 服务，TLS 证书使用内置可信根校验；不修改 DNS/代理设置、不扫描任意主机、不写日志或持久化结果。DoH 服务会看到本机对固定域名 `github.com` 的解析请求，请自行判断是否点击。
 - 日志不包含查询串、请求头和请求体，但会记录主机与路径；在共享日志前仍应自行检查。
 - 第三方镜像会看到被重定向的 URL 和流量内容。不要在公共镜像上传输凭据或私密数据。
 
@@ -218,11 +226,13 @@ GPUI 依赖通过 crates.io 的 `gpui = "0.3.0"` 与 `gpui_platform = "0.3.0"` �
 - 通过真实本地监听端口验证 HTTP 重定向、Mock、上游主机改写和流量记录；
 - 系统代理在非 Windows 平台返回可操作错误。
 - 开发工具配置：npm/pip 保留其他键与换行并精确恢复、缺失 pip 文件创建后删除、重复应用更新端口、外部修改冲突不覆盖、非法代理地址拒绝、损坏快照报告、Git 临时配置往返；所有测试使用临时路径，不读写真实用户工具配置。
+- 网络诊断：DoH JSON 正常/错误/空答案解析、候选 IP 去重与 IPv4 优先、TCP 成功探测和最快候选汇总、HTTP `Content-Length` 与 chunked 读取及截断检测、HEAD 仅读响应头、报告可达性判定；测试使用内存流和本地回环监听，不访问外部网络。
 
 CI 日志是测试结果的权威来源。
 
 ### 构建验证记录
 
+- **2026-12-21 · main 网络诊断迁移（未发布）**：UI 源码提交 `7dcdb24f839c7ec9ea002e93dead49c462612814` 的 GitHub Actions run [`50783818276`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50783818276) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` 33 passed / 0 failed，其中新增网络诊断测试 9 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（归档 110,404 字节，SHA-256 `298dad03ff85a119c456a5f3a209a88a9a23774c0182c39a61af300678534415`）已回写为提交 `03907dc2ced7b76fb0e72977ecad7db8552e8572`；同轮 `cargo-lock` 产物规范化换行后与仓库 `Cargo.lock` 一致，无需提交锁文件变更。本功能尚在 `main` 开发中，不在已发布的 `v0.2.0` 下载包内；未在本机运行对应可执行文件或发起真实网络诊断。
 - **2026-12-21 · v0.2.0**：构建源码提交 `f1ed1920a9add27f3753968037f5a934f9d121e7`（标签 `v0.2.0`）的 GitHub Actions run [`50778741646`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50778741646) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` 24 passed / 0 failed，其中新增工具链测试 8 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。父提交 `302f1eb08401e3ce10f8f54b237abf8ef90f3c50` 将工作区版本升至 `0.2.0`，其 run `50778113166` 全绿；由此产生的 `cargo-lock` 产物仅将 `ds-core`、`ds-gpui` 的版本字段更新为 `0.2.0` 并回写为当前构建提交。Release `v0.2.0` 附件由本次成功运行的 `dev-sidecar-gpui-windows-x64` 产物（Actions 归档 6,710,809 字节，SHA-256 `0f612e9c7e6bb42a17b570e9f576d20c426c72ca4dae8b168e2ea96abf6a89fb`）解压后原样上传并重命名为 `dev-sidecar-gpui-windows-x64.exe`：**16,996,864 字节**，`MZ=0x5A4D`、PE 签名有效、optional-header magic `0x20B`、`subsystem=2`，SHA-256 **`f2f0bd98488b783d6ba2aea609a82fe196de5092328a1342f5033b832ca92002`**。GitHub Release API 报告附件状态 `uploaded`、大小与 `sha256` 摘要一致；发布后不带认证凭据从公开下载链接取得同一文件，大小和 SHA-256 复核一致。同轮 `formatted-source`（归档 99,213 字节，SHA-256 `03ae0dc040589646622e32a41bc443fa903f212d51976a96ca6fc6955570c2b2`）规范化换行后与仓库源码一致，`cargo-lock` 产物规范化换行后与仓库 `Cargo.lock` 一致。按用户要求未在本机运行可执行文件或修改系统设置，下载与实机测试由用户自行完成。
 - **2026-12-21 · v0.2.0 开发阶段**：工具链功能源码提交 `3423380a07f7d958bf5984ed7b8d6ea5c9504470` 的 GitHub Actions run [`50771735127`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50771735127) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` 24 passed / 0 failed，其中新增工具链测试 8 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source` 产物（99,100 字节，SHA-256 `a6b31d9d4c774b90814a7dc72d8921e68c2a0dc973bc87a672a7d7e4ea084a5b`）已由 runner 的 `cargo fmt --all` 格式化并回写本地，相关提交为 `f3ef7fa8d2da8d456f06c6eb3ee3d1515b5537e6`；同轮 `cargo-lock` 产物解压后与仓库 `Cargo.lock` 在 CRLF 归一化后逐字节一致，无需提交锁文件差异。对应 Windows 可执行文件仅下载至临时目录做静态检查：16,997,376 字节，SHA-256 `f8396bcadac5cdba647089f9b8345eb7ef694b8f9fe7a0e22c6e6129e254b5f5`，`MZ=0x5A4D`、PE 签名有效、`subsystem=2`；未在本机运行。该开发阶段产物未作为 Release 上传，正式附件来自上方 run `50778741646`。
 - **2026-12-21 · v0.1.1**：构建源码提交 `1a6e4d1d0c29a23d8158f4d58b5585f2d23a30ab` 的 GitHub Actions run [`50766433752`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50766433752) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（16 passed / 0 failed）、release 构建、新增 PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。
