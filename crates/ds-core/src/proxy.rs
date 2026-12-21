@@ -1068,9 +1068,7 @@ where
                 write_fixed_response_body(stream, &mut upstream, &head, body_prefix, body_len).await
             }
             ForwardedResponseReuse::Chunked => {
-                write_chunked_response_body(stream, &mut upstream, &head, body_prefix)
-                    .await
-                    .map(|written| (written, false))
+                write_chunked_response_body(stream, &mut upstream, &head, body_prefix).await
             }
             ForwardedResponseReuse::CloseDelimited => {
                 write_reframed_chunked_response_body(stream, &mut upstream, &head, body_prefix)
@@ -1466,7 +1464,7 @@ async fn write_chunked_response_body<C, U>(
     upstream: &mut U,
     head: &[u8],
     body_prefix: &[u8],
-) -> std::result::Result<u64, (u64, String)>
+) -> std::result::Result<(u64, bool), (u64, String)>
 where
     C: AsyncWrite + Unpin,
     U: AsyncRead + Unpin,
@@ -1607,7 +1605,7 @@ where
             written = written.saturating_add(consumed as u64);
         }
         if finished {
-            return Ok(written);
+            return Ok((written, consumed == pending.len()));
         }
         pending.clear();
         let mut chunk = [0u8; 16 * 1024];
@@ -4083,7 +4081,7 @@ mod tests {
                     upstream_writer.flush().await.unwrap();
                 });
                 let (mut client_writer, mut client_reader) = tokio::io::duplex(4096);
-                let written = write_chunked_response_body(
+                let (written, clean) = write_chunked_response_body(
                     &mut client_writer,
                     &mut upstream_reader,
                     head,
@@ -4099,7 +4097,35 @@ mod tests {
                 expected.extend_from_slice(raw);
                 assert_eq!(received, expected, "step {step}");
                 assert_eq!(written, expected.len() as u64, "step {step}");
+                assert!(clean, "step {step}");
             }
+        });
+    }
+
+    #[test]
+    fn chunked_response_relay_marks_extra_bytes_after_terminal_as_not_reusable() {
+        body_test_runtime().block_on(async {
+            let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
+            let wire = b"5\r\nhello\r\n0\r\n\r\nEXTRA";
+            let (upstream_writer, mut upstream_reader) = tokio::io::duplex(8);
+            drop(upstream_writer);
+            let (mut client_writer, mut client_reader) = tokio::io::duplex(4096);
+            let (written, clean) = write_chunked_response_body(
+                &mut client_writer,
+                &mut upstream_reader,
+                head,
+                wire,
+            )
+            .await
+            .unwrap();
+            assert!(!clean);
+            drop(client_writer);
+            let mut output = Vec::new();
+            client_reader.read_to_end(&mut output).await.unwrap();
+            let mut expected = head.to_vec();
+            expected.extend_from_slice(b"5\r\nhello\r\n0\r\n\r\n");
+            assert_eq!(output, expected);
+            assert_eq!(written, expected.len() as u64);
         });
     }
 
@@ -4869,6 +4895,126 @@ mod tests {
         client.flush().unwrap();
         let (_, second_body) = read_fixed_response(&mut client);
         assert_eq!(second_body, b"second");
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        let mut tail = Vec::new();
+        client.read_to_end(&mut tail).unwrap();
+        assert!(tail.is_empty());
+
+        let requests = origin_thread.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert!(
+                request.contains("\r\nConnection: keep-alive\r\n"),
+                "{request}"
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 2);
+        assert_eq!(snapshot.forwarded, 2);
+        assert_eq!(snapshot.failed, 0);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn upstream_pool_reuses_persistent_chunked_connection() {
+        let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_thread = thread::spawn(move || {
+            let (mut socket, _) = origin.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let responses = [
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: yes\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n6\r\nsecond\r\n0\r\n\r\n",
+            ];
+            let mut requests = Vec::new();
+            for (index, response) in responses.into_iter().enumerate() {
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = socket.read(&mut buffer).unwrap();
+                    assert!(read > 0, "origin closed before request {index}");
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                requests.push(String::from_utf8(request).unwrap());
+                socket.write_all(response.as_bytes()).unwrap();
+                socket.flush().unwrap();
+            }
+            requests
+        });
+
+        let config = test_config(vec![rule(
+            "upstream-chunked-reuse",
+            "origin.test",
+            ".*",
+            Action::RewriteHost {
+                host: "127.0.0.1".into(),
+                port: Some(origin_port),
+                sni: None,
+                insecure: false,
+                request_headers: BTreeMap::new(),
+                response_headers: BTreeMap::new(),
+            },
+        )]);
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        let mut client = std::net::TcpStream::connect(proxy.local_addr()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+
+        client
+            .write_all(
+                b"GET http://origin.test/one HTTP/1.1\r\nHost: origin.test\r\nConnection: keep-alive\r\n\r\n",
+            )
+            .unwrap();
+        client.flush().unwrap();
+        let (first_head, first_body) = read_chunked_response(&mut client);
+        assert!(
+            first_head.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{first_head}"
+        );
+        assert_eq!(
+            first_head.matches("Connection: keep-alive").count(),
+            1,
+            "{first_head}"
+        );
+        assert_eq!(
+            first_head.matches("Transfer-Encoding: chunked").count(),
+            1,
+            "{first_head}"
+        );
+        assert_eq!(
+            first_body, b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: yes\r\n\r\n",
+            "{first_body:?}"
+        );
+
+        client
+            .write_all(
+                b"GET http://origin.test/two HTTP/1.1\r\nHost: origin.test\r\nConnection: keep-alive\r\n\r\n",
+            )
+            .unwrap();
+        client.flush().unwrap();
+        let (second_head, second_body) = read_chunked_response(&mut client);
+        assert!(
+            second_head.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{second_head}"
+        );
+        assert_eq!(
+            second_head.matches("Connection: keep-alive").count(),
+            1,
+            "{second_head}"
+        );
+        assert_eq!(second_body, b"6\r\nsecond\r\n0\r\n\r\n", "{second_body:?}");
         let _ = client.shutdown(std::net::Shutdown::Write);
         let mut tail = Vec::new();
         client.read_to_end(&mut tail).unwrap();
