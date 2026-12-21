@@ -84,7 +84,7 @@
 
 直接下载：[`dev-sidecar-gpui-windows-x64.exe`](https://github.com/SilkKirk/dev-sidecar-gpui/releases/download/v0.1.0/dev-sidecar-gpui-windows-x64.exe)（16,830,464 字节，无需安装 Rust 或 Node.js）。
 
-> 仓库当前为私有仓库，下载 Release 附件或 Actions 产物需要在浏览器中登录有权限的 GitHub 账号。可执行文件未做代码签名，Windows SmartScreen 可能提示未知发布者；请核对下文 SHA-256。
+> 仓库为公开仓库，Release 附件可直接下载。可执行文件未做代码签名，Windows SmartScreen 可能提示未知发布者；请核对下文 SHA-256。
 
 ## 获取构建产物
 
