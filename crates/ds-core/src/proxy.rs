@@ -1092,10 +1092,7 @@ fn rewrite_response_header_block(
 ) -> Result<Vec<u8>> {
     let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
     let mut response = httparse::Response::new(&mut headers);
-    match response
-        .parse(raw_head)
-        .context("解析上游响应头失败")?
-    {
+    match response.parse(raw_head).context("解析上游响应头失败")? {
         httparse::Status::Complete(_) => {}
         httparse::Status::Partial => bail!("上游响应头不完整"),
     }
@@ -1105,7 +1102,11 @@ fn rewrite_response_header_block(
         .context("上游响应缺少状态行")?;
     let mut output = Vec::with_capacity(raw_head.len() + 256);
     output.extend_from_slice(&raw_head[..status_line_end + 2]);
-    for header in response.headers.iter().filter(|header| !header.name.is_empty()) {
+    for header in response
+        .headers
+        .iter()
+        .filter(|header| !header.name.is_empty())
+    {
         if find_header_edit(edits, header.name).is_some() {
             continue;
         }
@@ -2211,7 +2212,10 @@ mod tests {
 
         let request_headers = BTreeMap::from([
             ("X-Added".to_string(), Some("request-value".to_string())),
-            ("User-Agent".to_string(), Some("dev-sidecar-test".to_string())),
+            (
+                "User-Agent".to_string(),
+                Some("dev-sidecar-test".to_string()),
+            ),
             ("X-Removed".to_string(), None),
             ("Authorization".to_string(), None),
         ]);
@@ -2241,8 +2245,14 @@ mod tests {
             "GET http://origin.test/resource HTTP/1.1\r\nHost: origin.test\r\nUser-Agent: original-agent\r\nX-Removed: sensitive\r\nAuthorization: Bearer client-secret\r\nX-Keep: yes\r\nConnection: close\r\n\r\n",
         );
         assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
-        assert!(response.contains("\r\nServer: dev-sidecar-test\r\n"), "{response}");
-        assert!(response.contains("\r\nX-Frame-Options: DENY\r\n"), "{response}");
+        assert!(
+            response.contains("\r\nServer: dev-sidecar-test\r\n"),
+            "{response}"
+        );
+        assert!(
+            response.contains("\r\nX-Frame-Options: DENY\r\n"),
+            "{response}"
+        );
         assert!(response.contains("\r\nContent-Length: 7\r\n"), "{response}");
         assert!(!response.contains("origin-secret"), "{response}");
         assert!(!response.to_ascii_lowercase().contains("\r\nx-remove-me:"));
@@ -2250,9 +2260,18 @@ mod tests {
 
         let upstream = origin_thread.join().unwrap();
         let upstream = String::from_utf8(upstream).unwrap();
-        assert!(upstream.starts_with("GET /resource HTTP/1.1\r\n"), "{upstream}");
-        assert!(upstream.contains("\r\nX-Added: request-value\r\n"), "{upstream}");
-        assert!(upstream.contains("\r\nUser-Agent: dev-sidecar-test\r\n"), "{upstream}");
+        assert!(
+            upstream.starts_with("GET /resource HTTP/1.1\r\n"),
+            "{upstream}"
+        );
+        assert!(
+            upstream.contains("\r\nX-Added: request-value\r\n"),
+            "{upstream}"
+        );
+        assert!(
+            upstream.contains("\r\nUser-Agent: dev-sidecar-test\r\n"),
+            "{upstream}"
+        );
         assert!(!upstream.contains("original-agent"), "{upstream}");
         assert!(!upstream.to_ascii_lowercase().contains("\r\nx-removed:"));
         assert!(!upstream.to_ascii_lowercase().contains("\r\nauthorization:"));

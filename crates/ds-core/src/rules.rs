@@ -491,9 +491,12 @@ mod tests {
             ]),
             header_edits(&[("X-Frame-Options", Some("DENY")), ("Server", None)]),
         );
-        let set = RuleSet::compile(&[sample_rule("headers", "origin.test", ".*", action)])
-            .unwrap();
-        let detail = set.match_request("origin.test", "/").unwrap().action.detail();
+        let set = RuleSet::compile(&[sample_rule("headers", "origin.test", ".*", action)]).unwrap();
+        let detail = set
+            .match_request("origin.test", "/")
+            .unwrap()
+            .action
+            .detail();
         assert!(detail.contains("请求头编辑 3 项"));
         assert!(detail.contains("响应头编辑 2 项"));
 
@@ -526,8 +529,7 @@ mod tests {
             let action = rewrite_action(header_edits(&[(name, Some("x"))]), BTreeMap::new());
             let error = format!(
                 "{:#}",
-                RuleSet::compile(&[sample_rule("bad", "origin.test", ".*", action)])
-                    .unwrap_err()
+                RuleSet::compile(&[sample_rule("bad", "origin.test", ".*", action)]).unwrap_err()
             );
             assert!(error.contains("受保护头"), "{name}: {error}");
         }
@@ -542,8 +544,7 @@ mod tests {
             let action = rewrite_action(BTreeMap::new(), header_edits(&[(name, None)]));
             let error = format!(
                 "{:#}",
-                RuleSet::compile(&[sample_rule("bad", "origin.test", ".*", action)])
-                    .unwrap_err()
+                RuleSet::compile(&[sample_rule("bad", "origin.test", ".*", action)]).unwrap_err()
             );
             assert!(error.contains("受保护头"), "{name}: {error}");
         }
@@ -552,7 +553,10 @@ mod tests {
     #[test]
     fn rewrite_host_rejects_invalid_header_names_values_and_case_duplicates() {
         for (edits, expected) in [
-            (header_edits(&[("X Bad", Some("x"))]), "不是有效的 HTTP token"),
+            (
+                header_edits(&[("X Bad", Some("x"))]),
+                "不是有效的 HTTP token",
+            ),
             (
                 header_edits(&[("X-Test\r\nInjected", Some("x"))]),
                 "不是有效的 HTTP token",
@@ -571,8 +575,7 @@ mod tests {
             let action = rewrite_action(edits, BTreeMap::new());
             let error = format!(
                 "{:#}",
-                RuleSet::compile(&[sample_rule("bad", "origin.test", ".*", action)])
-                    .unwrap_err()
+                RuleSet::compile(&[sample_rule("bad", "origin.test", ".*", action)]).unwrap_err()
             );
             assert!(error.contains(expected), "{error}");
         }
