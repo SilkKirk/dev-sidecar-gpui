@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, bail};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 fn default_true() -> bool {
     true
@@ -117,6 +118,10 @@ pub enum RuleAuditKind {
     CatchAllInterception,
     /// A `rewrite_host` action explicitly disables upstream certificate verification.
     InsecureUpstream,
+    /// Static request header edits explicitly set sensitive authentication material.
+    SensitiveRequestHeader,
+    /// A redirect target embeds username/password user information in its URL.
+    RedirectCredentials,
     /// A later enabled rule has the same match scope as an earlier enabled rule and cannot win.
     Shadowed,
 }
@@ -126,6 +131,8 @@ impl RuleAuditKind {
         match self {
             Self::CatchAllInterception => "全主机拦截",
             Self::InsecureUpstream => "关闭上游校验",
+            Self::SensitiveRequestHeader => "静态敏感请求头",
+            Self::RedirectCredentials => "重定向含凭据",
             Self::Shadowed => "规则被遮蔽",
         }
     }
@@ -433,6 +440,45 @@ impl RuleSet {
                     rule_id: rule.id.clone(),
                     kind: RuleAuditKind::InsecureUpstream,
                     message: "rewrite_host.insecure = true 关闭了上游 TLS 证书校验；若该规则处理 HTTPS，上游连接无法发现证书异常并可能被篡改。建议仅临时排障，尽快恢复校验并收窄 host。".into(),
+                });
+            }
+
+            if let Action::RewriteHost {
+                request_headers, ..
+            } = &rule.action
+            {
+                let sensitive = request_headers
+                    .iter()
+                    .filter(|(name, value)| {
+                        value.as_deref().is_some_and(|value| !value.is_empty())
+                            && matches!(
+                                name.to_ascii_lowercase().as_str(),
+                                "authorization" | "cookie" | "x-api-key" | "x-auth-token"
+                            )
+                    })
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>();
+                if !sensitive.is_empty() {
+                    findings.push(RuleAuditFinding {
+                        rule_id: rule.id.clone(),
+                        kind: RuleAuditKind::SensitiveRequestHeader,
+                        message: format!(
+                            "request_headers 为 {} 设置了静态敏感值；这些值会以明文保存在本机配置并发送到改写后的上游，可能泄露认证凭据。建议移除或仅在临时排查时使用，并限制配置文件权限；审计不会显示或记录具体值。",
+                            sensitive.join("、")
+                        ),
+                    });
+                }
+            }
+
+            if let Action::Redirect { to, .. } = &rule.action
+                && Url::parse(to).is_ok_and(|url| {
+                    !url.username().is_empty() || url.password().is_some()
+                })
+            {
+                findings.push(RuleAuditFinding {
+                    rule_id: rule.id.clone(),
+                    kind: RuleAuditKind::RedirectCredentials,
+                    message: "redirect.to 在 URL 中内嵌了用户名/密码；生成的 Location 会把凭据发给匹配客户端，并可能进入浏览器历史或访问日志。请移除 URL 中的用户信息，改用不含凭据的镜像地址；审计不会显示具体值。".into(),
                 });
             }
 
@@ -1150,5 +1196,85 @@ mod tests {
             assert!(error.contains(expected), "{name}: {error}");
             assert!(error.contains("bad-block"), "{name}: {error}");
         }
+    }
+
+    #[test]
+    fn audit_flags_static_sensitive_request_headers_without_leaking_values() {
+        let action = rewrite_action(
+            header_edits(&[
+                ("Authorization", Some("Bearer TOP-SECRET-TOKEN")),
+                ("Cookie", Some("session=COOKIE-SECRET")),
+                ("X-API-Key", Some("KEY-SECRET")),
+                ("X-Auth-Token", Some("AUTH-SECRET")),
+                ("X-Trace", Some("trace-safe")),
+                ("X-Removed", None),
+            ]),
+            BTreeMap::new(),
+        );
+        let set = RuleSet::compile(&[sample_rule("credential-headers", "origin.test", ".*", action)])
+            .unwrap();
+        let findings = set.audit();
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        let finding = &findings[0];
+        assert_eq!(finding.kind, RuleAuditKind::SensitiveRequestHeader);
+        assert!(finding.kind.is_security());
+        assert_eq!(finding.kind.label(), "静态敏感请求头");
+        for expected in ["Authorization", "Cookie", "X-API-Key", "X-Auth-Token"] {
+            assert!(finding.message.contains(expected), "{expected}: {}", finding.message);
+        }
+        assert!(!finding.message.contains("X-Trace"));
+        assert!(!finding.message.contains("X-Removed"));
+        for secret in [
+            "TOP-SECRET-TOKEN",
+            "COOKIE-SECRET",
+            "KEY-SECRET",
+            "AUTH-SECRET",
+            "session=",
+            "Bearer ",
+            "trace-safe",
+        ] {
+            assert!(!finding.message.contains(secret), "{secret}: {}", finding.message);
+        }
+
+        let safe = rewrite_action(
+            header_edits(&[
+                ("X-Trace", Some("trace-safe")),
+                ("Authorization", None),
+            ]),
+            BTreeMap::new(),
+        );
+        let set = RuleSet::compile(&[sample_rule("safe-headers", "origin.test", ".*", safe)]).unwrap();
+        assert!(set.audit().is_empty());
+    }
+
+    #[test]
+    fn audit_flags_redirect_userinfo_without_leaking_credentials() {
+        let action = Action::Redirect {
+            to: "https://mirror-user:MIRROR-PASS-SECRET@mirror.example/github.com".into(),
+            status: 302,
+            headers: BTreeMap::new(),
+        };
+        let set =
+            RuleSet::compile(&[sample_rule("credential-redirect", "origin.test", ".*", action)])
+                .unwrap();
+        let findings = set.audit();
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        let finding = &findings[0];
+        assert_eq!(finding.kind, RuleAuditKind::RedirectCredentials);
+        assert!(finding.kind.is_security());
+        assert_eq!(finding.kind.label(), "重定向含凭据");
+        assert!(finding.message.contains("内嵌了用户名/密码"));
+        assert!(finding.message.contains("不会显示具体值"));
+        assert!(!finding.message.contains("mirror-user"));
+        assert!(!finding.message.contains("MIRROR-PASS-SECRET"));
+
+        let safe = Action::Redirect {
+            to: "https://mirror.example/github.com?ref=STATIC-VALUE".into(),
+            status: 302,
+            headers: BTreeMap::new(),
+        };
+        let set = RuleSet::compile(&[sample_rule("safe-redirect", "origin.test", ".*", safe)])
+            .unwrap();
+        assert!(set.audit().is_empty());
     }
 }

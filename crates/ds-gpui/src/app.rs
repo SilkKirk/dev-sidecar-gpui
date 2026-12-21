@@ -1278,7 +1278,10 @@ impl DevSidecarApp {
                 for finding in &findings {
                     let (finding_fg, finding_bg) = match finding.kind {
                         RuleAuditKind::Shadowed => (MUTED, PANEL_ALT),
-                        RuleAuditKind::CatchAllInterception | RuleAuditKind::InsecureUpstream => {
+                        RuleAuditKind::CatchAllInterception
+                        | RuleAuditKind::InsecureUpstream
+                        | RuleAuditKind::SensitiveRequestHeader
+                        | RuleAuditKind::RedirectCredentials => {
                             (DANGER, DANGER_SOFT)
                         }
                     };
