@@ -59,8 +59,8 @@
 | `rewrite_host` 请求/响应头编辑 | ✅ 已实现（静态键值） | `request_headers` / `response_headers` 可设置或删除头；拒绝 Host、Content-Length、Transfer-Encoding、Connection、Expect、Content-Encoding 等受保护头；响应正文仍流式转发 |
 | 本地动作静态响应头 | ✅ 已实现（静态键值） | `redirect`/`block`/`mock` 的 `headers` 可补充 CORS/Cache-Control/Retry-After 等；拒绝 Content-Type、帧/逐跳/编码/升级/WebSocket 握手头，Redirect 另禁 Location；Content-Length 始终由实际正文生成 |
 | 规则安全审计（只读） | ✅ 已实现（规则生态第一增量） | 提示明确全主机模式触发宽泛 TLS 拦截、`rewrite_host.insecure`、静态敏感认证请求头、`redirect.to` URL 用户信息与可证明的同范围后项遮蔽；凭据提示不回显值，不修改规则，不做完整正则重叠/语言包含分析 |
-| 客户端本地响应顺序 keep-alive | ✅ 已实现（仅本地成功 GET） | Redirect/Block/Mock 成功响应可复用同一客户端连接；无流水线、带体/Upgrade/close/HTTP1.0 关闭，空闲超时约束 |
-| 上游连接池与 keep-alive | ❌ 未实现 | 转发请求仍强制 `Connection: close`，以吞吐换实现简洁；客户端本地响应复用不是上游连接池 |
+| 客户端顺序 keep-alive | ✅ 已实现（本地响应与定长转发响应） | Redirect/Block/Mock 成功响应，以及上游首读完整头、单一定长 Content-Length、无 TE 的转发响应可复用同一客户端连接；无流水线/空闲超时，分块或无长度响应仍关闭，每转发仍用新上游连接 |
+| 上游连接池与 keep-alive | ❌ 未实现 | 转发请求仍强制上游 `Connection: close`，定长转发成功后代理丢弃上游连接；客户端侧复用不是上游连接池 |
 
 ## 有意为之的设计差异
 
@@ -68,7 +68,7 @@
 2. **不自动拉取远程配置**：上游的远程配置可更新镜像和脚本；本重写默认完全离线地使用内置配置，避免远程内容在用户不知情时改变流量去向。
 3. **不执行远程脚本**：上游的油猴脚本/响应脚本注入能实现更丰富的 GitHub 页面增强；本项目不在代理中执行 JS，因此这部分功能不在当前范围。
 4. **默认镜像只是示例**：上游的镜像地址随远程配置变化；本项目内置 `ghfast.top` 等公共地址作为可编辑的起点，不能保证长期可用。
-5. **HTTP/1.1 简化传输**：为了在无 Node 生态依赖的情况下获得可审计的核心，当前代理的普通转发请求每个客户端连接处理一个请求，并在上游请求中强制 `Connection: close`；不使用 HTTP/2 或上游连接池。大文件响应按块流式转发，不整体缓存在内存；请求体（包括 chunked 解码后）则按上限整块缓冲，以保证请求头上限、正文上限和上游 `Content-Length` 一致。两个受控例外：成功的本地 Redirect/Block/Mock 对符合严格条件的 HTTP/1.1 GET 可按顺序复用同一客户端连接，每轮重新匹配并受空闲超时限制（不支持流水线）；标准 WebSocket 升级在上游返回 `101` 后同一连接退出请求生命周期，转为双向原始字节隧道，以便长连接帧持续通行。
+5. **HTTP/1.1 简化传输**：为了在无 Node 生态依赖的情况下获得可审计的核心，每个普通转发请求仍使用独立上游连接并在上游请求中强制 `Connection: close`；不使用 HTTP/2 或上游连接池。大文件响应按块流式转发，不整体缓存在内存；请求体（包括 chunked 解码后）则按上限整块缓冲，以保证请求头上限、正文上限和上游 `Content-Length` 一致。客户端侧受控顺序复用包括：成功的本地 Redirect/Block/Mock，以及上游首读已含完整头、恰有单一定长 `Content-Length` 且无 TE 的转发 GET（代理重写 Connection 为 keep-alive、只复制精确长度后丢弃上游，截断则失败关闭）；每轮重新匹配并受空闲超时限制，不支持流水线，无长度/chunked 转发仍关闭。标准 WebSocket 升级在上游返回 `101` 后同一连接退出请求生命周期，转为双向原始字节隧道，以便长连接帧持续通行。
 6. **工具链集成必须显式且可恢复**：应用不会在启动代理时自动改动 Git、npm 或 pip 配置，也不会关闭 `http.sslVerify` / `strict-ssl` 或修改工具信任库。用户点击代理“应用”或 npm/pip 包源预设后才写入用户级键并保存原文快照；代理与包源共用第一份原文快照，可任意顺序更新并整体恢复。正常停止代理或退出应用只清除本地代理键，显式包源作为持久设置保留（`clear_proxy` 若同时有包源会从原文重建仅含包源的内容并保留快照），直到用户点击“恢复应用前配置”才整体还原。若文件在应用后被外部修改，自动清理/恢复与任何新的写入都会拒绝覆盖并提示检查。包源仅接受 HTTPS，不自动探测镜像，不清理作用域 registry、extra-index-url 或 trusted-host。
 7. **网络诊断只读且有固定边界**：只有用户点击按钮才向固定目标 `github.com:443` 与内置 DoH 服务发起请求；不接受任意主机/端口输入，不经过本地代理，不携带本地配置或流量内容，不写 `traffic.jsonl`，也不自动修改 DNS、系统代理或规则。所有 TLS 连接使用可信根校验证书，不提供“忽略证书错误”的诊断开关。
 8. **头编辑只做静态、经过校验的替换**：只有 `rewrite_host` 动作支持 `request_headers` / `response_headers`（写死 ASCII 文本或 `null` 删除），本地 `redirect`/`block`/`mock` 支持只追加的静态 `headers`（写死文本）；不支持模板、变量、正则或脚本，不允许修改影响消息帧、连接语义、内容编码或升级握手的受保护头，本地动作另禁止用 `headers` 覆盖 `Content-Type`，Redirect 还禁止覆盖生成的 `Location`。用户配置删除/覆盖何种非受保护头由其自己负责，默认规则不携带任何头编辑。
@@ -78,7 +78,7 @@
 1. **补齐上游工具链集成（前两增量已完成）**：Git、npm、pip 的用户级代理配置已支持显式应用、状态检查与快照恢复；npm/pip 已支持显式 HTTPS 包源预设及共享快照，代理清理不撤销已显式应用的持久包源。npm 镜像环境变量自动化、更广的环境变量集成以及 xget / free-eye 仍待后续。
 2. **DNS 与连通性诊断（只读第一增量已完成）**：已实现手动触发的系统 DNS、DoH A 记录、候选 IP TCP 延迟测速、TLS 握手与 GitHub HTTP 响应分层检查；自动 DNS 优选、上游路由切换与持续探测仍待后续。
 3. **多平台系统代理**：macOS `networksetup`/SCNetworkConfiguration，Linux GNOME/KDE 与 `http_proxy` 环境变量；抽象为平台 trait。
-4. **传输层增强（前四个增量已完成，并补充 Mock 静态响应头）**：`Transfer-Encoding: chunked` 请求体、`Expect: 100-continue`、`rewrite_host` 静态请求/响应头编辑、Mock 经校验的静态响应头、按需 MITM WebSocket `101` 双向隧道与本地成功响应的客户端顺序 keep-alive 已实现；上游 keep-alive/连接池、请求/响应流式复用、客户端流水线、HTTP/2/3 Extended CONNECT、WebSocket 帧级检查/空闲超时、跨更多动作的动态/模板头改写仍待后续。
+4. **传输层增强（前四个增量已完成，并补充本地静态响应头与定长转发复用）**：`Transfer-Encoding: chunked` 请求体、`Expect: 100-continue`、`rewrite_host` 静态请求/响应头编辑、本地动作经校验的静态响应头、按需 MITM WebSocket `101` 双向隧道、本地成功响应与单一定长 Content-Length 转发响应的客户端顺序 keep-alive 已实现；上游 keep-alive/连接池、chunked/无长度转发的客户端复用、请求/响应流式复用、客户端流水线、HTTP/2/3 Extended CONNECT、WebSocket 帧级检查/空闲超时、跨更多动作的动态/模板头改写仍待后续。
 5. **桌面产品化**：托盘、开机自启、退出确认与系统代理恢复保护、应用图标、代码签名安装包、自动更新（签名校验）。
 6. **规则生态（第一增量已完成）**：已实现“代理规则”页的只读安全审计，对宽泛全主机 TLS 拦截、`rewrite_host.insecure` 与明确遮蔽给出建议；导入上游 JSON5 规则的安全转换器（拒绝脚本/SNI 等高风险动作）、复杂选择器的重叠/可达性分析、自动修复或规则模板仍待后续。
 

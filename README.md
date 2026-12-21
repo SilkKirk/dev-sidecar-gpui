@@ -8,7 +8,7 @@
 
 > 这是一个可编译、可运行、可持续演进的**原生重写基线（MVP）**，不是对上游所有插件和平台能力的逐行等价移植。完整的迁移对照与边界见[迁移说明](docs/MIGRATION.md)。
 >
-> 下面描述的是 `main` 分支的最新源码；已发布的 `v0.3.1` 已包含“开发工具”代理配置、网络诊断（含地区 DoH 回退）、chunked 请求体与 `rewrite_host` 头改写支持，但不包含 `main` 上后续新增的 WebSocket 升级穿透、npm / pip 包源预设切换、规则安全审计、本地响应客户端 keep-alive 复用、本地动作静态响应头、包源持久化生命周期与当前包源只读展示。
+> 下面描述的是 `main` 分支的最新源码；已发布的 `v0.3.1` 已包含“开发工具”代理配置、网络诊断（含地区 DoH 回退）、chunked 请求体与 `rewrite_host` 头改写支持，但不包含 `main` 上后续新增的 WebSocket 升级穿透、npm / pip 包源预设切换、规则安全审计、客户端 keep-alive 扩展、本地动作静态响应头、包源持久化生命周期与当前包源只读展示。
 
 ## 为什么是 Rust + GPUI
 
@@ -24,7 +24,7 @@
 ## 已实现的能力
 
 - **规则引擎与安全审计**：精确、通配（`*.example.com`）和正则主机匹配；路径正则；按配置顺序首个命中的启用规则生效；规则可在界面中开关并即时热更新。“代理规则”页只读提示全主机非 `pass` 规则的宽泛 TLS 拦截风险、`rewrite_host.insecure = true` 的上游校验关闭、静态明文写入的敏感请求头、`redirect.to` URL 内嵌凭据，以及被更靠前同范围规则遮蔽的不可达规则。
-- **本地代理**：单端口同时处理普通 HTTP 代理请求与 HTTPS `CONNECT`；上游超时、错误映射与响应流式转发。成功的本地 Redirect/Block/Mock 对无请求体、无 Upgrade、未要求关闭的 HTTP/1.1 `GET` 可顺序复用同一客户端连接，并由空闲读超时约束；转发响应与错误仍关闭连接。
+- **本地代理**：单端口同时处理普通 HTTP 代理请求与 HTTPS `CONNECT`；上游超时、错误映射与响应流式转发。客户端 keep-alive 覆盖两类顺序 GET：成功的本地 Redirect/Block/Mock 响应，以及上游首读已含完整头、恰有单一定长 `Content-Length` 且无 `Transfer-Encoding` 的转发响应（包括带 `rewrite_host.response_headers` 编辑者）。复用有严格条件与空闲读超时；无长度/分块/头未读全的转发、错误与 Upgrade 路径仍关闭连接。
 - **有界 chunked 请求体**：普通 HTTP 或按需解密的 HTTPS 转发请求支持 `Transfer-Encoding: chunked`（含分块扩展与 trailers），解码后受 `max_request_body_bytes` 限制并向上游改发准确的 `Content-Length`；支持转发请求的 `Expect: 100-continue`。
 - **`rewrite_host` 请求/响应头改写**：可选静态映射设置新值或删除已有头值，支持覆盖用户代理、补充自定义头或移除敏感请求头；头名/值经过 token 与 CR/LF 注入校验，Host、Content-Length、Transfer-Encoding、Connection 等帧/逐跳头不可修改，响应正文继续流式转发。
 - **WebSocket 升级穿透**：对转发路径以及按需解密的 HTTPS 请求，标准 `GET` + `Connection: Upgrade` + `Upgrade: websocket` 握手会以受控升级头发往上游；收到 `101 Switching Protocols` 后切为双向原始字节隧道，透传 WebSocket 帧、扩展协商与长连接通信。非 101 仍按普通一次性 HTTP 响应返回。
@@ -42,7 +42,7 @@
 
 ### 尚未迁移
 
-上游的自动 DNS 优选与路由、远程配置同步、脚本注入、npm 镜像环境变量自动化、xget/free-eye 等扩展插件、P2P 共享、ECH、macOS/Linux 自动系统代理、托盘、自启动和自动更新尚未实现。普通 HTTP 转发仍是 HTTP/1.1、转发请求每个客户端连接一个、上游强制关闭，请求体整块缓冲而非流式转发，未实现到上游的 keep-alive/连接池、响应解压或 HTTP/2/HTTP/3；只有本地 Redirect/Block/Mock 的成功 GET 响应可在客户端侧顺序复用（不支持流水线）。升级后的 WebSocket 连接可双向持续通信，但握手仍限定 HTTP/1.1 `Upgrade`，不支持 HTTP/2 Extended CONNECT。`Transfer-Encoding` 仅支持 `chunked`，其他传输编码会被明确拒绝。头改写仅支持 `rewrite_host` 的静态键值，不含模板、脚本或动态变量。详见[迁移说明](docs/MIGRATION.md)。
+上游的自动 DNS 优选与路由、远程配置同步、脚本注入、npm 镜像环境变量自动化、xget/free-eye 等扩展插件、P2P 共享、ECH、macOS/Linux 自动系统代理、托盘、自启动和自动更新尚未实现。普通 HTTP 转发仍是 HTTP/1.1，每个转发请求使用独立上游连接并强制上游关闭，请求体整块缓冲而非流式转发，未实现到上游的 keep-alive/连接池、响应解压或 HTTP/2/HTTP/3。客户端侧顺序 keep-alive 支持本地成功 GET 及上述单一定长 Content-Length 的转发 GET；chunked/无长度/跨首读分块的上游响应仍关闭，且不支持流水线。升级后的 WebSocket 连接可双向持续通信，但握手仍限定 HTTP/1.1 `Upgrade`，不支持 HTTP/2 Extended CONNECT。`Transfer-Encoding` 仅支持 `chunked`，其他传输编码会被明确拒绝。头改写仅支持 `rewrite_host` 的静态键值，不含模板、脚本或动态变量。详见[迁移说明](docs/MIGRATION.md)。
 
 ## 界面
 
@@ -240,11 +240,13 @@ GPUI 依赖通过 crates.io 的 `gpui = "0.3.0"` 与 `gpui_platform = "0.3.0"` �
 - 当前包源只读观察：已有 npm `.npmrc` registry（带引号/空格）与 pip `[global]` 的 `index-url`/`index_url` 可在未应用状态读取，观察过程不改文件；内嵌用户名/密码、查询串、片段被替换为脱敏提示，非 HTTP(S) 或无法解析的环境变量占位值不展示，Git 不展示；应用/切换/清除代理/全量恢复后 observed_source 同步反映实际值，并保留原文中的自定义源。
 - WebSocket 升级：仅识别无请求体帧的标准 GET 握手（Connection token、唯一 Upgrade: websocket）；真实本地 HTTP 上游完成 101 握手与双向帧回显，验证初始缓冲字节不丢失、后续双向数据、受控 `Connection: Upgrade`/`Upgrade: websocket`、Sec-WebSocket-* 保留、统计 status=101；非 101（403）按普通响应返回且不进入隧道。
 - 本地响应 keep-alive：仅 HTTP/1.1 无请求体/Upgrade 且未要求关闭的顺序 GET 符合复用条件；真实本地客户端在同一 TCP 连接上先收到 Mock 200，再发送 Redirect 请求收到 302，两条记录分别计数；HTTP/1.0、非 GET、Content-Length/Transfer-Encoding/Expect/Upgrade、Connection/Proxy-Connection close 与已缓冲额外字节均拒绝复用。
+- 定长转发响应 keep-alive：单一定长 Content-Length 的解析接受 204/304 等无正文状态并拒绝重复长度、Transfer-Encoding、非法数字、缺少长度与 1xx；回环上游返回 `Connection: close` + Content-Length 时客户端收到改写后的 `Connection: keep-alive`、保留用户响应头编辑，同一客户端连接随后再请求本地 Mock 成功，上游请求仍为 `Connection: close`，两条流量分别计数。
 
 CI 日志是测试结果的权威来源。
 
 ### 构建验证记录
 
+- **2026-12-21 · main 定长转发响应客户端 keep-alive（未发布）**：源码提交 `8cf65f718748dba7b761569a0b24247f9416c106` 的 GitHub Actions run [`50828540597`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50828540597) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **71 passed / 0 failed**，本轮新增 2 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（归档 131,959 字节，SHA-256 `9a2b8f374feefab543a55439b04034e03017225b6681c9cab1e36caca29a6a60`）已回写到提交 `ee58c6d60e24b19f60027f13fdf9c5e132235b0f`；同轮 `cargo-lock` 产物（归档 SHA-256 `594a86cc01247061691443c267f4af49a6e465a24854946ec17472754987ad1e`）规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。回环上游返回 `Connection: close`、单一定长 Content-Length 的响应时，客户端收到仅一个 `Connection: keep-alive` 且保留用户响应头编辑；代理按准确长度流式复制后丢弃上游，同一客户端连接随后请求本地 Mock 成功，上游请求仍为 `Connection: close`，两条流量独立计数。纯测试覆盖重复/非法/缺失长度、TE、1xx 与 204/205/304 无正文边界。未在本机运行 exe 或真实浏览器实测，分块/跨首读响应仍关闭；功能仍在 `main` 开发中，不在已发布的 `v0.3.1` 下载包内。
 - **2026-12-21 · main 规则凭据风险静态审计（未发布）**：源码提交 `266129b6982619567357c7ff7af3e788a5a39dda` 的 GitHub Actions run [`50825751857`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50825751857) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **69 passed / 0 failed**，本轮新增 2 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（归档 130,431 字节，SHA-256 `4aa13ffe83f71c1d9c954c6993b1790641a14f721260e217d95dddb450cd1645`）已回写到提交 `8b92b9f283a49d673af2aa4123a027e1b24b5c63`；同轮 `cargo-lock` 产物（归档 SHA-256 `1394da37d6ec7d61355e921d7d6d93b38c2aa3cb930519eb928fb18132b0829c`）规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。测试用哨兵值确认非空 Authorization/Cookie/X-API-Key/X-Auth-Token 静态编辑只报告头名且审计消息不含值、Bearer 前缀或 Cookie 内容，删除头/普通头不误报；Redirect URL 内嵌 userinfo 触发凭据风险且消息不含用户名/密码，普通查询参数不误报。未在本机运行新界面或对真实敏感配置做验证，审计仅启发式，仍需用户自行轮换已泄露凭据；功能仍在 `main` 开发中，不在已发布的 `v0.3.1` 下载包内。
 - **2026-12-21 · main 当前包源只读展示（未发布）**：源码提交 `8a3590f1be25ce652b8c8388aaaae317de9154e4` 的 GitHub Actions run [`50823219394`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50823219394) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **67 passed / 0 failed**，本轮新增 2 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（归档 129,233 字节，SHA-256 `78d1281ecb6574de4a74e5e67399e1c00ef4aa25e86177fdf2db836577260549`）已回写到提交 `47a039ea4826979ca33c4a8c1971d2755d900a2a`；同轮 `cargo-lock` 产物（归档 SHA-256 `4b3632cd015d7ca62c701b3ef413dee077dbd848257f6e94218a8b4679fa54ec`）规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。测试验证未应用 npm/pip 自定义源可只读观察且不改文件，带引号 npm registry、pip `index_url`、HTTP 自定义源可识别；内嵌用户名/密码/查询串/片段被脱敏且不泄露原值，环境变量占位与非 HTTP(S) 不展示，Git 不展示；应用/切换/清除代理/全量恢复后观察值同步实际文件。未在本机运行 exe 或核查真实用户配置文件，界面脱敏展示需实机确认；功能仍在 `main` 开发中，不在已发布的 `v0.3.1` 下载包内。
 - **2026-12-21 · main 包源持久化与代理独立清理（未发布）**：源码提交 `e89e80842da292ff7ed4a1c8371e700df414c678` 的 GitHub Actions run [`50820594519`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50820594519) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **65 passed / 0 failed**，本轮新增 3 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（归档 128,072 字节，SHA-256 `269d6a101624a36a5ca9a9861b8e270c0d2ea6955640bf587937efffa7f287f1`）规范化后与仓库源码一致，无需格式回写提交；同轮 `cargo-lock` 产物（归档 SHA-256 `3b46f2522bfb1177371529b3ce2acdcca76e76c85ba895888ccc5c71d33882f7`）规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。核心测试验证：无包源时代理清理精确还原原文并删除快照；代理+包源组合清理后只保留显式包源和原快照，状态为 Applied 且 applied_proxy 为空，手动全量恢复仍回首次原文；外部修改时清理拒绝覆盖，仅包源状态清理无操作。UI 自动停止/退出改用代理独立清理，显式包源作为持久设置保留。未在本机运行 exe 或实际停止/退出应用，生命周期行为需实机确认；功能仍在 `main` 开发中，不在已发布的 `v0.3.1` 下载包内。
