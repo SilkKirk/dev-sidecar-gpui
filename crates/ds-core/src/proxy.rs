@@ -600,7 +600,8 @@ async fn open_upstream_connection(
                 ));
             }
         };
-        let tls_stream = match timeout(timeout_duration, connector.connect(server_name, tcp)).await {
+        let tls_stream = match timeout(timeout_duration, connector.connect(server_name, tcp)).await
+        {
             Ok(Ok(tls)) => tls,
             Ok(Err(error)) => {
                 return Err((
@@ -633,11 +634,7 @@ async fn send_upstream_request(
     first: &mut [u8],
 ) -> std::result::Result<usize, (String, u16, &'static str)> {
     if let Err(error) = upstream.write_all(outbound).await {
-        return Err((
-            format!("向上游发送请求失败: {error}"),
-            502,
-            "Bad Gateway",
-        ));
+        return Err((format!("向上游发送请求失败: {error}"), 502, "Bad Gateway"));
     }
     if let Err(error) = upstream.flush().await {
         return Err((format!("刷新上游连接失败: {error}"), 502, "Bad Gateway"));
@@ -661,11 +658,7 @@ async fn send_upstream_request(
     match timeout(timeout_duration, upstream.read(first)).await {
         Ok(Ok(0)) => Err(("上游返回了空响应".to_string(), 502, "Bad Gateway")),
         Ok(Ok(read)) => Ok(read),
-        Ok(Err(error)) => Err((
-            format!("读取上游响应失败: {error}"),
-            502,
-            "Bad Gateway",
-        )),
+        Ok(Err(error)) => Err((format!("读取上游响应失败: {error}"), 502, "Bad Gateway")),
         Err(_) => Err((
             format!("等待上游响应超时: {upstream_host}:{upstream_port}"),
             504,
@@ -1075,7 +1068,8 @@ where
                 write_fixed_response_body(stream, &mut upstream, &head, body_prefix, body_len).await
             }
             ForwardedResponseReuse::Chunked => {
-                write_chunked_response_body(stream, &mut upstream, &head, body_prefix).await
+                write_chunked_response_body(stream, &mut upstream, &head, body_prefix)
+                    .await
                     .map(|written| (written, false))
             }
             ForwardedResponseReuse::CloseDelimited => {
@@ -4783,10 +4777,7 @@ mod tests {
                 request.contains("\r\nConnection: keep-alive\r\n"),
                 "{request}"
             );
-            assert!(
-                !request.contains("\r\nConnection: close\r\n"),
-                "{request}"
-            );
+            assert!(!request.contains("\r\nConnection: close\r\n"), "{request}");
         }
         let deadline = Instant::now() + Duration::from_secs(3);
         while stats.snapshot().total < 2 && Instant::now() < deadline {
