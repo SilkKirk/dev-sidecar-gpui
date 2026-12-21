@@ -12,7 +12,7 @@ use ds_core::{
     Action, CertificateAuthority, CheckStatus, Config, ConfigStore, DIAGNOSTIC_PORT,
     DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage, DiagnosticStageKind, DiagnosticsOptions,
     Outcome, Rule, RuleAuditKind, RuleSet, RunningProxy, Stats, StatsSnapshot, Tool,
-    ToolchainManager, ToolchainState, ToolchainStatus, default_home,
+    ToolchainManager, ToolchainState, ToolchainStatus, default_home, rule_templates,
     run_github_diagnostics_blocking, system_proxy,
 };
 use gpui::{
@@ -486,6 +486,71 @@ impl DevSidecarApp {
             )),
             Err(error) => Notice::error(format!("规则已切换，但保存配置失败：{error:#}")),
         });
+        cx.notify();
+    }
+
+    /// Add a built-in static template as a disabled rule for explicit review.
+    /// Any compile, hot-reload or save failure rolls the in-memory rule list back.
+    fn add_rule_template(&mut self, template_key: &str, cx: &mut Context<Self>) {
+        let Some(template) = rule_templates()
+            .into_iter()
+            .find(|template| template.key == template_key)
+        else {
+            self.notice = Some(Notice::error(format!(
+                "未找到规则模板：{template_key}"
+            )));
+            cx.notify();
+            return;
+        };
+        let template_name = template.rule.name.clone();
+        if let Some(existing) = template.existing_rule(&self.config.rules) {
+            let existing_id = existing.id.clone();
+            self.notice = Some(Notice::error(format!(
+                "模板「{template_name}」已有相同规则（id: {existing_id}），未重复添加"
+            )));
+            cx.notify();
+            return;
+        }
+
+        let new_rule = template.instantiate(&self.config.rules);
+        let new_id = new_rule.id.clone();
+        self.config.rules.push(new_rule);
+        if let Err(error) = RuleSet::compile(&self.config.rules) {
+            self.config.rules.pop();
+            self.notice = Some(Notice::error(format!("添加模板规则失败：{error:#}")));
+            cx.notify();
+            return;
+        }
+        if let Some(proxy) = &self.running
+            && let Err(error) = proxy.reload_rules(&self.config)
+        {
+            self.config.rules.pop();
+            let _ = proxy.reload_rules(&self.config);
+            self.notice = Some(Notice::error(format!(
+                "热更新模板规则失败，已回滚：{error:#}"
+            )));
+            cx.notify();
+            return;
+        }
+        if let Err(error) = self.store.save(&self.config) {
+            self.config.rules.pop();
+            if let Some(proxy) = &self.running {
+                let _ = proxy.reload_rules(&self.config);
+            }
+            self.notice = Some(Notice::error(format!(
+                "模板规则已回滚，保存配置失败：{error:#}"
+            )));
+            cx.notify();
+            return;
+        }
+        self.notice = Some(Notice::ok(format!(
+            "模板「{template_name}」已添加为停用规则（id: {new_id}）；确认说明后可在列表中启用{}",
+            if self.running.is_some() {
+                "并即时生效"
+            } else {
+                ""
+            }
+        )));
         cx.notify();
     }
 
@@ -1221,6 +1286,115 @@ impl DevSidecarApp {
         if let Some(notice) = self.render_notice() {
             root = root.child(notice);
         }
+        let templates = rule_templates();
+        let mut template_panel = div()
+            .w_full()
+            .rounded_xl()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT))
+                            .child("规则模板库"),
+                    )
+                    .child(pill(
+                        format!("{} 个本地静态模板", templates.len()),
+                        BLUE,
+                        BLUE_SOFT,
+                    )),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("模板仅包含本地静态 host、path 与动作定义，不联网、不执行脚本；添加后默认停用，不会自动改变正在运行的规则。启用前请阅读说明并确认第三方镜像风险。"),
+            );
+        for template in templates {
+            let present = template
+                .existing_rule(&rules)
+                .map(|rule| rule.id.clone());
+            let action_label = template.rule.action_label();
+            let (action_fg, action_bg) = action_colors(&template.rule.action);
+            let key = template.key;
+            let mut row = div()
+                .w_full()
+                .flex()
+                .items_start()
+                .gap_3()
+                .p_3()
+                .rounded_lg()
+                .bg(rgb(PANEL_ALT))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT))
+                                        .child(template.rule.name.clone()),
+                                )
+                                .child(pill(action_label, action_fg, action_bg)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(template.summary.to_string()),
+                        )
+                        .child(code_chip(format!(
+                            "host  {} · path  {}",
+                            template.rule.host, template.rule.path
+                        )))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(format!("动作：{}", template.rule.action.detail())),
+                        ),
+                );
+            if let Some(existing_id) = present {
+                row = row.child(
+                    pill(format!("已存在 · {existing_id}"), MUTED, PANEL).flex_none(),
+                );
+            } else {
+                row = row.child(
+                    button("添加模板", ButtonKind::Secondary)
+                        .flex_none()
+                        .id(SharedString::from(format!("rule-template-add-{key}")))
+                        .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.add_rule_template(key, cx);
+                        })),
+                );
+            }
+            template_panel = template_panel.child(row);
+        }
+        root = root.child(template_panel);
         if let Ok(set) = RuleSet::compile(&rules) {
             let findings = set.audit();
             if !findings.is_empty() {

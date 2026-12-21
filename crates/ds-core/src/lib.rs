@@ -20,7 +20,9 @@ pub use diagnostics::{
     run_github_diagnostics_blocking,
 };
 pub use proxy::RunningProxy;
-pub use rules::{Action, Rule, RuleAuditFinding, RuleAuditKind, RuleSet};
+pub use rules::{
+    Action, Rule, RuleAuditFinding, RuleAuditKind, RuleSet, RuleTemplate, rule_templates,
+};
 pub use stats::{Outcome, Stats, StatsSnapshot, TrafficRecord};
 pub use toolchain::{Tool, ToolchainManager, ToolchainState, ToolchainStatus};
 

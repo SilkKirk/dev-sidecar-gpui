@@ -229,6 +229,198 @@ impl Action {
     }
 }
 
+/// Built-in static rule templates. Templates never perform network requests or
+/// execute scripts; adding one always creates a disabled rule for explicit review.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RuleTemplate {
+    pub key: &'static str,
+    pub summary: &'static str,
+    pub rule: Rule,
+}
+
+impl RuleTemplate {
+    /// Return an existing rule with the same host, path and action (ignoring id,
+    /// display metadata and enabled state), to avoid adding an identical template.
+    pub fn existing_rule<'a>(&self, rules: &'a [Rule]) -> Option<&'a Rule> {
+        rules.iter().find(|rule| {
+            rule.host == self.rule.host
+                && rule.path == self.rule.path
+                && rule.action == self.rule.action
+        })
+    }
+
+    /// Create a disabled copy with a unique id that does not collide with `rules`.
+    pub fn instantiate(&self, rules: &[Rule]) -> Rule {
+        let mut rule = self.rule.clone();
+        rule.id = unique_template_rule_id(&self.rule.id, rules);
+        rule.enabled = false;
+        rule
+    }
+}
+
+fn unique_template_rule_id(base: &str, rules: &[Rule]) -> String {
+    if !rules.iter().any(|rule| rule.id == base) {
+        return base.to_string();
+    }
+    let mut suffix = 2u64;
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if !rules.iter().any(|rule| rule.id == candidate) {
+            return candidate;
+        }
+        suffix = suffix.saturating_add(1);
+    }
+}
+
+/// Static rule templates shown in the rules page. Adding a template is a local
+/// configuration edit; it never fetches remote rules, mirrors or scripts.
+pub fn rule_templates() -> Vec<RuleTemplate> {
+    let redirect = |to: &str| Action::Redirect {
+        to: to.to_string(),
+        status: 302,
+        headers: BTreeMap::new(),
+    };
+    vec![
+        RuleTemplate {
+            key: "github-release-mirror",
+            summary: "将 GitHub Release 附件请求 302 到 ghfast.top 前缀；第三方镜像不保证可用性，启用前请自行确认镜像。",
+            rule: Rule {
+                id: "github-release-mirror".into(),
+                name: "GitHub Release 下载镜像".into(),
+                description: "将 GitHub Release 附件请求 302 到 ghfast.top 前缀；第三方镜像不保证可用性，启用前请自行确认镜像。".into(),
+                enabled: false,
+                host: "github.com".into(),
+                path: r"^/[^/]+/[^/]+/releases/download/.+".into(),
+                action: redirect("https://ghfast.top/https://github.com"),
+            },
+        },
+        RuleTemplate {
+            key: "github-archive-mirror",
+            summary: "将仓库 archive（zip / tar.gz）下载重定向到 ghfast.top 前缀；第三方镜像不保证可用性。",
+            rule: Rule {
+                id: "github-archive-mirror".into(),
+                name: "GitHub 源码归档镜像".into(),
+                description: "将仓库 archive（zip / tar.gz）下载重定向到 ghfast.top 前缀；第三方镜像不保证可用性。".into(),
+                enabled: false,
+                host: "github.com".into(),
+                path: r"^/[^/]+/[^/]+/archive/.+\.(zip|tar\.gz)$".into(),
+                action: redirect("https://ghfast.top/https://github.com"),
+            },
+        },
+        RuleTemplate {
+            key: "github-raw-mirror",
+            summary: "将 raw.githubusercontent.com 请求重定向到 ghfast.top 前缀；仅适合非敏感公开内容。",
+            rule: Rule {
+                id: "github-raw-mirror".into(),
+                name: "GitHub Raw 文件镜像".into(),
+                description: "将 raw.githubusercontent.com 请求重定向到 ghfast.top 前缀；仅适合非敏感公开内容。".into(),
+                enabled: false,
+                host: "raw.githubusercontent.com".into(),
+                path: ".*".into(),
+                action: redirect("https://ghfast.top/https://raw.githubusercontent.com"),
+            },
+        },
+        RuleTemplate {
+            key: "google-fonts-cn",
+            summary: "把 fonts.googleapis.com 改写为 fonts.googleapis.cn；TLS 由代理重新发起，目标可用性需自行确认。",
+            rule: Rule {
+                id: "google-fonts-cn".into(),
+                name: "Google Fonts 国内镜像".into(),
+                description: "把 fonts.googleapis.com 改写为 fonts.googleapis.cn；TLS 由代理重新发起，目标可用性需自行确认。".into(),
+                enabled: false,
+                host: "fonts.googleapis.com".into(),
+                path: ".*".into(),
+                action: rewrite_host("fonts.googleapis.cn"),
+            },
+        },
+        RuleTemplate {
+            key: "google-ajax-ustc",
+            summary: "把 ajax.googleapis.com 改写为中科大镜像 ajax.proxy.ustclug.org；目标可用性需自行确认。",
+            rule: Rule {
+                id: "google-ajax-ustc".into(),
+                name: "Google AJAX 镜像（中科大）".into(),
+                description: "把 ajax.googleapis.com 改写为中科大镜像 ajax.proxy.ustclug.org；目标可用性需自行确认。".into(),
+                enabled: false,
+                host: "ajax.googleapis.com".into(),
+                path: ".*".into(),
+                action: rewrite_host("ajax.proxy.ustclug.org"),
+            },
+        },
+        RuleTemplate {
+            key: "recaptcha-mirror",
+            summary: "仅把 www.gstatic.com 的 /recaptcha/ 路径改写为 www.recaptcha.net。",
+            rule: Rule {
+                id: "recaptcha-mirror".into(),
+                name: "reCAPTCHA 国内镜像".into(),
+                description: "仅把 www.gstatic.com 的 /recaptcha/ 路径改写为 www.recaptcha.net。".into(),
+                enabled: false,
+                host: "www.gstatic.com".into(),
+                path: r"^/recaptcha/.*".into(),
+                action: rewrite_host("www.recaptcha.net"),
+            },
+        },
+        RuleTemplate {
+            key: "github-collector-mock",
+            summary: "对 collector.github.com/github/collect 本地返回 204，快速结束遥测请求。",
+            rule: Rule {
+                id: "github-collector-mock".into(),
+                name: "GitHub 遥测快速成功".into(),
+                description: "对 collector.github.com/github/collect 本地返回 204，快速结束遥测请求。".into(),
+                enabled: false,
+                host: "collector.github.com".into(),
+                path: r"^/github/collect(\?.*)?$".into(),
+                action: Action::Mock {
+                    status: 204,
+                    content_type: "text/plain".into(),
+                    body: String::new(),
+                    headers: BTreeMap::new(),
+                },
+            },
+        },
+        RuleTemplate {
+            key: "block-google-location-history",
+            summary: "示例：阻断 *.googleapis.com 的 /v1/locationhistory 路径，返回 403 与说明文本。",
+            rule: Rule {
+                id: "block-google-location-history".into(),
+                name: "阻断位置历史遥测（示例）".into(),
+                description: "示例：阻断 *.googleapis.com 的 /v1/locationhistory 路径，返回 403 与说明文本。".into(),
+                enabled: false,
+                host: "*.googleapis.com".into(),
+                path: r"^/v1/locationhistory.*".into(),
+                action: Action::Block {
+                    status: 403,
+                    body: Some("Blocked by dev-sidecar-gpui".into()),
+                    headers: BTreeMap::new(),
+                },
+            },
+        },
+        RuleTemplate {
+            key: "huggingface-mirror-example",
+            summary: "示例：将 huggingface.co 改写为 hf-mirror.com；启用前请确认镜像来源可信且目标可用。",
+            rule: Rule {
+                id: "huggingface-mirror-example".into(),
+                name: "Hugging Face 镜像（示例，默认关闭）".into(),
+                description: "示例：将 huggingface.co 改写为 hf-mirror.com；启用前请确认镜像来源可信且目标可用。".into(),
+                enabled: false,
+                host: "huggingface.co".into(),
+                path: ".*".into(),
+                action: rewrite_host("hf-mirror.com"),
+            },
+        },
+    ]
+}
+
+fn rewrite_host(host: &str) -> Action {
+    Action::RewriteHost {
+        host: host.to_string(),
+        port: None,
+        sni: None,
+        insecure: false,
+        request_headers: BTreeMap::new(),
+        response_headers: BTreeMap::new(),
+    }
+}
+
 #[derive(Debug)]
 enum HostMatcher {
     Exact(String),
@@ -1290,5 +1482,61 @@ mod tests {
         let set =
             RuleSet::compile(&[sample_rule("safe-redirect", "origin.test", ".*", safe)]).unwrap();
         assert!(set.audit().is_empty());
+    }
+
+    #[test]
+    fn rule_templates_are_static_valid_and_instantiate_disabled_unique_rules() {
+        let templates = rule_templates();
+        assert!(templates.len() >= 9, "expected built-in templates");
+        let mut keys = std::collections::BTreeSet::new();
+        for template in &templates {
+            assert!(keys.insert(template.key), "duplicate key {}", template.key);
+            assert_eq!(template.rule.id.as_str(), template.key);
+            assert!(!template.rule.enabled);
+            assert_eq!(template.rule.description.as_str(), template.summary);
+            let mut enabled = template.rule.clone();
+            enabled.enabled = true;
+            let set = RuleSet::compile(&[enabled]).unwrap_or_else(|error| {
+                panic!("template {} must compile: {error:#}", template.key)
+            });
+            let findings = set.audit();
+            assert!(
+                findings.is_empty(),
+                "template {} unexpectedly flags {:?}",
+                template.key,
+                findings
+            );
+        }
+
+        let release = &templates[0];
+        assert!(release.existing_rule(&[]).is_none());
+        let existing = vec![release.rule.clone()];
+        assert_eq!(
+            release.existing_rule(&existing).map(|rule| rule.id.as_str()),
+            Some(release.key)
+        );
+        let added = release.instantiate(&existing);
+        assert_eq!(added.id, "github-release-mirror-2");
+        assert!(!added.enabled);
+        assert_eq!(added.action, release.rule.action);
+
+        let mut rules = existing;
+        rules.push(added);
+        assert_eq!(release.instantiate(&rules).id, "github-release-mirror-3");
+
+        let same_id_different_rule = vec![Rule {
+            id: "github-release-mirror".into(),
+            name: "custom".into(),
+            description: String::new(),
+            enabled: true,
+            host: "other.test".into(),
+            path: ".*".into(),
+            action: Action::Pass,
+        }];
+        assert!(release.existing_rule(&same_id_different_rule).is_none());
+        assert_eq!(
+            release.instantiate(&same_id_different_rule).id,
+            "github-release-mirror-2"
+        );
     }
 }
