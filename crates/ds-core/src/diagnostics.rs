@@ -334,11 +334,7 @@ async fn probe_doh(timeout_duration: Duration) -> DohOutcome {
                 return DohOutcome {
                     stage: DiagnosticStage::passed(
                         DiagnosticStageKind::Doh,
-                        format!(
-                            "{} 解析到 {} 个 A 记录",
-                            provider.name,
-                            addresses.len()
-                        ),
+                        format!("{} 解析到 {} 个 A 记录", provider.name, addresses.len()),
                         Some(detail),
                         elapsed_ms(overall_started),
                     ),
@@ -452,7 +448,10 @@ fn summarize_tcp(candidates: &[TcpCandidate]) -> DiagnosticStage {
             .collect::<Vec<_>>()
             .join("；"),
     );
-    if let Some(fastest) = reachable.iter().min_by_key(|candidate| candidate.latency_ms) {
+    if let Some(fastest) = reachable
+        .iter()
+        .min_by_key(|candidate| candidate.latency_ms)
+    {
         DiagnosticStage::passed(
             DiagnosticStageKind::Tcp,
             format!(
@@ -470,7 +469,10 @@ fn summarize_tcp(candidates: &[TcpCandidate]) -> DiagnosticStage {
             DiagnosticStageKind::Tcp,
             format!("{total} 个候选地址都无法建立 TCP 连接"),
             detail,
-            candidates.iter().map(|candidate| candidate.latency_ms).min(),
+            candidates
+                .iter()
+                .map(|candidate| candidate.latency_ms)
+                .min(),
         )
     }
 }
@@ -514,12 +516,7 @@ async fn probe_tls_http(
     };
 
     let tls_started = Instant::now();
-    let mut stream = match timeout(
-        timeout_duration,
-        connector.connect(server_name, tcp),
-    )
-    .await
-    {
+    let mut stream = match timeout(timeout_duration, connector.connect(server_name, tcp)).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(error)) => {
             return tls_failure(
@@ -593,10 +590,7 @@ fn tls_failure(
 ) -> (DiagnosticStage, DiagnosticStage) {
     (
         DiagnosticStage::failed(DiagnosticStageKind::Tls, summary, detail, None),
-        DiagnosticStage::skipped(
-            DiagnosticStageKind::Http,
-            "TLS 未建立，未发送 HTTP 请求",
-        ),
+        DiagnosticStage::skipped(DiagnosticStageKind::Http, "TLS 未建立，未发送 HTTP 请求"),
     )
 }
 
@@ -663,8 +657,7 @@ struct DnsAnswer {
 }
 
 fn parse_doh_document(body: &[u8]) -> Result<Vec<IpAddr>> {
-    let document: DnsJson =
-        serde_json::from_slice(body).context("DoH JSON 响应解析失败")?;
+    let document: DnsJson = serde_json::from_slice(body).context("DoH JSON 响应解析失败")?;
     if document.status != 0 {
         bail!(
             "DoH 返回 DNS 状态码 {}（{}）",
@@ -815,10 +808,7 @@ where
                     continue;
                 }
                 if let Some(length) = head.content_length()? {
-                    let total = head
-                        .len
-                        .checked_add(length)
-                        .context("HTTP 响应长度溢出")?;
+                    let total = head.len.checked_add(length).context("HTTP 响应长度溢出")?;
                     if total > max_bytes {
                         bail!("HTTP 响应体 {length} 字节超过上限 {max_bytes}");
                     }
@@ -894,10 +884,7 @@ mod tests {
     use tokio::io::duplex;
 
     fn test_runtime() -> tokio::runtime::Runtime {
-        Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
+        Builder::new_current_thread().enable_all().build().unwrap()
     }
 
     #[test]

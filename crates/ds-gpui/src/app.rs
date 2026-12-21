@@ -2,16 +2,17 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 
 use ds_core::{
-    Action, CertificateAuthority, Config, ConfigStore, Outcome, Rule, RuleSet, RunningProxy, Stats,
-    StatsSnapshot, Tool, ToolchainManager, ToolchainState, ToolchainStatus, default_home,
-    system_proxy,
+    Action, CertificateAuthority, CheckStatus, Config, ConfigStore, DIAGNOSTIC_PORT,
+    DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage, DiagnosticStageKind, DiagnosticsOptions,
+    Outcome, Rule, RuleSet, RunningProxy, Stats, StatsSnapshot, Tool, ToolchainManager,
+    ToolchainState, ToolchainStatus, default_home, run_github_diagnostics_blocking, system_proxy,
 };
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement, Render, SharedString, Styled,
@@ -28,6 +29,7 @@ enum Page {
     Certificate,
     System,
     Toolchain,
+    Diagnostics,
     About,
 }
 
@@ -40,7 +42,8 @@ impl Page {
             Self::Certificate => "04",
             Self::System => "05",
             Self::Toolchain => "06",
-            Self::About => "07",
+            Self::Diagnostics => "07",
+            Self::About => "08",
         }
     }
 
@@ -52,6 +55,7 @@ impl Page {
             Self::Certificate => "证书中心",
             Self::System => "系统与设置",
             Self::Toolchain => "开发工具",
+            Self::Diagnostics => "网络诊断",
             Self::About => "关于与迁移",
         }
     }
@@ -64,6 +68,7 @@ impl Page {
             Self::Certificate => "本地根证书、叶证书与信任说明",
             Self::System => "系统代理、监听端口与代理选项",
             Self::Toolchain => "Git、npm、pip 的用户级本地代理配置",
+            Self::Diagnostics => "GitHub 的 DNS、DoH、TCP、TLS 与 HTTP 分层探测",
             Self::About => "项目来源、实现范围与构建方式",
         }
     }
@@ -105,6 +110,9 @@ pub struct DevSidecarApp {
     system_proxy_owned: Arc<AtomicBool>,
     toolchain: ToolchainManager,
     toolchain_statuses: Vec<ToolchainStatus>,
+    diagnostics_slot: Arc<Mutex<Option<DiagnosticReport>>>,
+    diagnostics_running: bool,
+    diagnostics_report: Option<DiagnosticReport>,
 }
 
 impl DevSidecarApp {
@@ -143,17 +151,32 @@ impl DevSidecarApp {
         let system_status = system_proxy::status();
         let toolchain = ToolchainManager::new(home.clone());
         let toolchain_statuses = toolchain.inspect_all();
+        let diagnostics_slot = Arc::new(Mutex::new(None));
 
         let stats_for_tick = stats.clone();
+        let diagnostics_for_tick = diagnostics_slot.clone();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(800))
                     .await;
                 let snapshot = stats_for_tick.snapshot();
+                let finished_diagnostics = diagnostics_for_tick
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
                 if this
                     .update(cx, |this, cx| {
                         this.snapshot = snapshot;
+                        if let Some(report) = finished_diagnostics {
+                            this.diagnostics_running = false;
+                            this.notice = Some(if report.is_reachable() {
+                                Notice::ok("网络诊断完成：GitHub 分层连通性检查通过")
+                            } else {
+                                Notice::error("网络诊断完成：发现不可达环节，请查看分层结果")
+                            });
+                            this.diagnostics_report = Some(report);
+                        }
                         cx.notify();
                     })
                     .is_err()
@@ -179,6 +202,9 @@ impl DevSidecarApp {
             system_proxy_owned,
             toolchain,
             toolchain_statuses,
+            diagnostics_slot,
+            diagnostics_running: false,
+            diagnostics_report: None,
         }
     }
 
@@ -326,6 +352,37 @@ impl DevSidecarApp {
         }
         self.refresh_toolchain_statuses();
         (restored, errors)
+    }
+
+    fn run_diagnostics(&mut self, cx: &mut Context<Self>) {
+        if self.diagnostics_running {
+            self.notice = Some(Notice::error("网络诊断正在进行，请等待本次结果"));
+            cx.notify();
+            return;
+        }
+        *self
+            .diagnostics_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.diagnostics_running = true;
+        self.diagnostics_report = None;
+        let slot = self.diagnostics_slot.clone();
+        let spawned = std::thread::Builder::new()
+            .name("ds-diagnostics".to_string())
+            .spawn(move || {
+                let report = run_github_diagnostics_blocking(&DiagnosticsOptions::default());
+                if let Ok(mut slot) = slot.lock() {
+                    *slot = Some(report);
+                }
+            });
+        self.notice = Some(match spawned {
+            Ok(_) => Notice::ok("正在诊断 GitHub 连通性，请稍候…"),
+            Err(error) => {
+                self.diagnostics_running = false;
+                Notice::error(format!("无法启动网络诊断线程：{error}"))
+            }
+        });
+        cx.notify();
     }
 
     fn enable_system_proxy(&mut self, cx: &mut Context<Self>) {
@@ -664,6 +721,7 @@ impl DevSidecarApp {
             (Page::Certificate, "证书中心"),
             (Page::System, "系统与设置"),
             (Page::Toolchain, "开发工具"),
+            (Page::Diagnostics, "网络诊断"),
             (Page::About, "关于与迁移"),
         ] {
             sidebar = sidebar.child(self.nav_item(page, label, cx));
@@ -2147,6 +2205,247 @@ impl DevSidecarApp {
         card.into_any_element()
     }
 
+    fn render_diagnostics(&self, cx: &mut Context<Self>) -> AnyElement {
+        let running = self.diagnostics_running;
+        let (badge_text, badge_fg, badge_bg) = if running {
+            ("诊断进行中", BLUE, BLUE_SOFT)
+        } else if let Some(report) = &self.diagnostics_report {
+            if report.is_reachable() {
+                ("GitHub 可达", ACCENT, ACCENT_SOFT)
+            } else {
+                ("存在异常环节", DANGER, DANGER_SOFT)
+            }
+        } else {
+            ("尚未运行", MUTED, PANEL_ALT)
+        };
+        let button_kind = if running {
+            ButtonKind::Secondary
+        } else {
+            ButtonKind::Primary
+        };
+        let mut root = div().flex().flex_col().gap_4().w_full().child(page_header(
+            "网络诊断",
+            "按需检查 GitHub 的系统 DNS、DoH、候选 IP TCP 延迟、TLS 握手与 HTTP 响应；只读诊断，不会修改 DNS、系统代理或规则。".into(),
+        ));
+        if let Some(notice) = self.render_notice() {
+            root = root.child(notice);
+        }
+
+        root = root.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_6()
+                .p_5()
+                .rounded_xl()
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("GitHub 分层连通性"),
+                                )
+                                .child(pill(badge_text, badge_fg, badge_bg)),
+                        )
+                        .child(code_chip(format!(
+                            "固定目标  {DIAGNOSTIC_TARGET}:{DIAGNOSTIC_PORT}  ·  DoH  dns.google / cloudflare-dns.com"
+                        )))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child("只有点击按钮才会发起探测；不会自动轮询、不会把结果写入 traffic.jsonl，也不会自动选择或切换上游路由。"),
+                        ),
+                )
+                .child(
+                    button(
+                        if running {
+                            "诊断中…"
+                        } else {
+                            "开始 GitHub 诊断"
+                        },
+                        button_kind,
+                    )
+                    .id("diagnostics-run")
+                    .hover(move |style| style.bg(rgb(hover_bg(button_kind))))
+                    .on_click(cx.listener(|this, _, _, cx| this.run_diagnostics(cx))),
+                ),
+        );
+
+        if let Some(report) = &self.diagnostics_report {
+            let mut results = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_5()
+                .rounded_xl()
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("分层结果"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(pill(
+                                    if report.is_reachable() {
+                                        "整体可达"
+                                    } else {
+                                        "整体不可达"
+                                    },
+                                    if report.is_reachable() {
+                                        ACCENT
+                                    } else {
+                                        DANGER
+                                    },
+                                    if report.is_reachable() {
+                                        ACCENT_SOFT
+                                    } else {
+                                        DANGER_SOFT
+                                    },
+                                ))
+                                .child(pill(
+                                    format!("{} 个 TCP 候选", report.candidates.len()),
+                                    TEXT_SOFT,
+                                    PANEL_ALT,
+                                ))
+                                .child(pill(
+                                    format!("总耗时 {} ms", report.total_ms),
+                                    BLUE,
+                                    BLUE_SOFT,
+                                )),
+                        ),
+                );
+            for stage in &report.stages {
+                results = results.child(self.render_diagnostic_stage(stage));
+            }
+            root = root.child(results);
+        } else {
+            root = root.child(
+                div()
+                    .w_full()
+                    .p_5()
+                    .rounded_xl()
+                    .bg(rgb(if running { BLUE_SOFT } else { PANEL }))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .text_sm()
+                    .text_color(rgb(if running { BLUE } else { MUTED }))
+                    .child(if running {
+                        "正在后台执行分层探测；单步超时 3 秒，最坏情况下需等待数十秒。结果会在本次运行内存中显示。"
+                    } else {
+                        "尚未运行诊断。点击上方按钮后，将依次检查系统 DNS、DoH、TCP、TLS 与 HTTP。"
+                    }),
+            );
+        }
+
+        root = root.child(
+            div()
+                .w_full()
+                .p_4()
+                .rounded_xl()
+                .bg(rgb(WARN_SOFT))
+                .border_1()
+                .border_color(rgb(0x5b4625))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .text_xs()
+                .text_color(rgb(WARN))
+                .child("网络与隐私：探测会直接向你点击时使用的固定目标 github.com:443 与内置 DoH 端点 dns.google、cloudflare-dns.com 发起 HTTPS/TCP 请求，不经过本地代理，不携带 Cookie、规则、查询串或流量内容；TLS 使用内置可信根证书校验。DoH 服务会看到对固定域名 github.com 的解析请求。")
+                .child("本页只给出本次观测结果，不代表 GitHub 服务等级承诺；诊断通过也不会自动修复 DNS、代理规则或上游连通性。"),
+        );
+        root.into_any_element()
+    }
+
+    fn render_diagnostic_stage(&self, stage: &DiagnosticStage) -> AnyElement {
+        let (status_text, status_fg, status_bg) = match stage.status {
+            CheckStatus::Passed => ("通过", ACCENT, ACCENT_SOFT),
+            CheckStatus::Failed => ("失败", DANGER, DANGER_SOFT),
+            CheckStatus::Skipped => ("跳过", WARN, WARN_SOFT),
+        };
+        let mut meta = div().flex().items_center().gap_2();
+        if let Some(latency) = stage.latency_ms {
+            meta = meta.child(
+                div()
+                    .font_family("Consolas")
+                    .text_xs()
+                    .text_color(rgb(TEXT_SOFT))
+                    .child(format!("{latency} ms")),
+            );
+        }
+        meta = meta.child(pill(status_text, status_fg, status_bg));
+
+        let mut card = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_4()
+            .rounded_lg()
+            .bg(rgb(PANEL_ALT))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(diagnostic_stage_title(stage.kind)),
+                    )
+                    .child(meta),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(TEXT_SOFT))
+                    .child(stage.summary.clone()),
+            );
+        if let Some(detail) = &stage.detail {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(detail.clone()),
+            );
+        }
+        card.into_any_element()
+    }
+
     fn render_about(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut root = div().flex().flex_col().gap_4().w_full().child(page_header(
             "关于与迁移",
@@ -2269,12 +2568,19 @@ impl DevSidecarApp {
                 "Git、npm、pip 用户级代理的显式应用、快照恢复与外部修改冲突保护。",
             ),
             (
+                "GitHub 分层网络诊断",
+                "用户按需触发：系统 DNS、DoH、候选 IP TCP 延迟、TLS 与 HTTP；只读，不写日志、不改路由。",
+            ),
+            (
                 "原生桌面界面",
-                "总览、规则、流量、证书、系统设置、开发工具、关于七个页面。",
+                "总览、规则、流量、证书、系统设置、开发工具、网络诊断、关于八个页面。",
             ),
         ];
         let pending = [
-            ("DNS 优选与测速", "上游的 DoH / DNS 延迟探测尚未移植。"),
+            (
+                "DNS 自动优选与路由",
+                "已实现只读 DoH / TCP 延迟诊断；自动改写 DNS、规则或上游路由尚未迁移。",
+            ),
             (
                 "远程配置与脚本注入",
                 "不自动拉取远程规则，也不注入 Tampermonkey 脚本。",
@@ -2338,6 +2644,7 @@ impl Render for DevSidecarApp {
             Page::Certificate => self.render_certificate(cx),
             Page::System => self.render_system(cx),
             Page::Toolchain => self.render_toolchain(cx),
+            Page::Diagnostics => self.render_diagnostics(cx),
             Page::About => self.render_about(cx),
         };
         let sidebar = self.render_sidebar(cx);
@@ -2387,6 +2694,16 @@ fn tool_display_name(tool: Tool) -> &'static str {
         Tool::Git => "Git",
         Tool::Npm => "npm",
         Tool::Pip => "pip",
+    }
+}
+
+fn diagnostic_stage_title(kind: DiagnosticStageKind) -> &'static str {
+    match kind {
+        DiagnosticStageKind::SystemDns => "系统 DNS",
+        DiagnosticStageKind::Doh => "DoH 解析",
+        DiagnosticStageKind::Tcp => "TCP 连接与候选 IP 延迟",
+        DiagnosticStageKind::Tls => "TLS 握手",
+        DiagnosticStageKind::Http => "GitHub HTTP 响应",
     }
 }
 
