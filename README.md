@@ -8,7 +8,7 @@
 
 > 这是一个可编译、可运行、可持续演进的**原生重写基线（MVP）**，不是对上游所有插件和平台能力的逐行等价移植。完整的迁移对照与边界见[迁移说明](docs/MIGRATION.md)。
 >
-> 下面描述的是 `main` 分支的最新源码，包含 `v0.4.0` 之后的未发布增量（chunked 转发响应客户端 keep-alive、无长度 close-delimited 转发响应经 chunked 重新分帧后的客户端 keep-alive，以及限定范围的固定长度与干净 chunked 上游 keep-alive 连接复用）；当前 `v0.4.0` 从发布提交 `7ed40516d6221b48b503c5a05c7c60e08f8ecaba` 构建，已包含 WebSocket 升级穿透、包源预设与持久化、规则安全审计、本地与定长转发客户端 keep-alive、静态响应头等能力，但不含本段新描述的 chunked/无长度重分帧复用与上游 keep-alive 池；未迁移项仍以本文和迁移说明为准。
+> 下面描述的是 `main` 分支的最新源码，包含 `v0.4.0` 之后的未发布增量（chunked 转发响应客户端 keep-alive、无长度 close-delimited 转发响应经 chunked 重新分帧后的客户端 keep-alive、限定范围的固定长度与干净 chunked 上游 keep-alive 连接复用，以及本地静态规则模板库）；当前 `v0.4.0` 从发布提交 `7ed40516d6221b48b503c5a05c7c60e08f8ecaba` 构建，已包含 WebSocket 升级穿透、包源预设与持久化、规则安全审计、本地与定长转发客户端 keep-alive、静态响应头等能力，但不含本段新描述的 chunked/无长度重分帧复用、上游 keep-alive 池与规则模板库；未迁移项仍以本文和迁移说明为准。
 
 ## 为什么是 Rust + GPUI
 
@@ -23,7 +23,7 @@
 
 ## 已实现的能力
 
-- **规则引擎与安全审计**：精确、通配（`*.example.com`）和正则主机匹配；路径正则；按配置顺序首个命中的启用规则生效；规则可在界面中开关并即时热更新。“代理规则”页只读提示全主机非 `pass` 规则的宽泛 TLS 拦截风险、`rewrite_host.insecure = true` 的上游校验关闭、静态明文写入的敏感请求头、`redirect.to` URL 内嵌凭据，以及被更靠前同范围规则遮蔽的不可达规则。
+- **规则引擎与安全审计**：精确、通配（`*.example.com`）和正则主机匹配；路径正则；按配置顺序首个命中的启用规则生效；规则可在界面中开关并即时热更新。“代理规则”页只读提示全主机非 `pass` 规则的宽泛 TLS 拦截风险、`rewrite_host.insecure = true` 的上游校验关闭、静态明文写入的敏感请求头、`redirect.to` URL 内嵌凭据，以及被更靠前同范围规则遮蔽的不可达规则。同页还提供 9 个本地静态规则模板（镜像/改写/Mock/阻断示例），显示 host、path 与动作预览；添加后默认停用并生成唯一 ID，不联网、不执行脚本，编译/热更新/保存失败会回滚。
 - **本地代理**：单端口同时处理普通 HTTP 代理请求与 HTTPS `CONNECT`；上游超时、错误映射与响应流式转发。客户端 keep-alive 覆盖四类顺序 GET：成功的本地 Redirect/Block/Mock 响应；上游首读已含完整头、恰有单一定长 `Content-Length` 且无 `Transfer-Encoding` 的转发响应；首读已含完整 HTTP/1.1 200–599 响应头、恰有一个 `Transfer-Encoding: chunked` 且无 `Content-Length` 的转发响应；以及首读已含完整 HTTP/1.1 200–599（非 204/205/304）响应头、无 `Content-Length` 且无 `Transfer-Encoding` 的 close-delimited 转发响应（后三者均含 `rewrite_host.response_headers` 编辑）。定长响应按声明字节转发；chunked 响应原样流式转发分块帧、扩展与 trailer，直到终止块并校验分块边界；close-delimited 响应由代理改写为单个 `Connection: keep-alive` 与 `Transfer-Encoding: chunked`，移除 `Proxy-Connection`/`Trailer`，按读取块重新分块并在上游干净 EOF 后写入终止块。复用有严格条件与空闲读超时；头未读全、HTTP/1.0、不符合条件的无长度响应、多层或未知 TE、截断或畸形分块、读写错误与 Upgrade 路径仍关闭连接，重分帧路径出错时不写终止块。符合条件的转发 GET 同时使用上游 `Connection: keep-alive`，并在上游 HTTP/1.1 定长或 chunked 响应完整、无多余字节且连接头仅允许保持时将该连接放入有界空闲池（30 秒空闲超时、每目的地键最多 4 条、总计最多 16 条）；池中陈旧连接失败时丢弃并最多重试一次新连接，close-delimited 上游连接仍不放回池。
 - **有界 chunked 请求体**：普通 HTTP 或按需解密的 HTTPS 转发请求支持 `Transfer-Encoding: chunked`（含分块扩展与 trailers），解码后受 `max_request_body_bytes` 限制并向上游改发准确的 `Content-Length`；支持转发请求的 `Expect: 100-continue`。
 - **`rewrite_host` 请求/响应头改写**：可选静态映射设置新值或删除已有头值，支持覆盖用户代理、补充自定义头或移除敏感请求头；头名/值经过 token 与 CR/LF 注入校验，Host、Content-Length、Transfer-Encoding、Connection 等帧/逐跳头不可修改，响应正文继续流式转发。
@@ -49,7 +49,7 @@
 应用采用深色三栏工作台：左侧导航，顶部显示运行状态和启动/停止按钮，右侧是可滚动的页面内容。
 
 - **总览**：运行状态、监听地址、已启用规则数、请求计数、最近 5 条流量和核心能力说明。
-- **代理规则**：查看每条规则的 host/path、动作详情和启用状态，点击开关即时生效；存在全主机拦截、不安全上游或规则遮蔽时显示只读审计面板与对应规则 ID。
+- **代理规则**：查看每条规则的 host/path、动作详情和启用状态，点击开关即时生效；存在全主机拦截、不安全上游、敏感请求头、凭据风险或规则遮蔽时显示只读审计面板与对应规则 ID；顶部“规则模板库”展示本地静态模板预览，可将缺失模板添加为默认停用的规则（语义已存在则显示“已存在”且不重复添加）。
 - **流量日志**：按时间倒序展示方法、主机、路径、动作、状态码、耗时和流量，可清空列表或打开日志目录。
 - **证书中心**：根证书状态与指纹、证书/私钥路径、安装/重新生成/打开目录，以及“可能被解密的 HTTPS 主机模式”列表。
 - **系统与设置**：系统代理状态与设置/恢复按钮，监听端口步进器，HTTPS 解密、上游证书校验、自动系统代理开关，绕过列表。
@@ -228,6 +228,7 @@ GPUI 依赖通过 crates.io 的 `gpui = "0.3.0"` 与 `gpui_platform = "0.3.0"` �
 - 本地动作静态响应头：Mock 旧配置缺 `headers` 默认空映射且详情不变；合法 CORS/Cache-Control 头在真实本地响应中各发送一次并保留 Content-Type/Content-Length/Connection 帧边界；拒绝 Content-Type 及帧/逐跳/编码/升级受保护头、非法头名/值注入与大小写重复。Redirect/Block 同样覆盖旧配置缺省、详情计数、静态头回环发送、由 `redirect.to` 生成唯一 Location、固定 Content-Type 与准确正文长度，并拒绝 Location/Content-Type/帧头及非法重复字段。
 - 主机通配/正则、路径匹配、规则顺序、停用规则；
 - 规则审计：默认规则零误报；通配全主机与常见全匹配正则仅对启用的非 `pass` 动作报警；`pass`/停用/限定子域不误报；`rewrite_host.insecure` 报警；静态 `Authorization`/`Cookie`/`X-API-Key`/`X-Auth-Token` 非空设置仅按头名报警且消息不泄露任何值，删除头与非敏感头不误报；`redirect.to` 内嵌用户名/密码触发凭据风险且消息不含凭据，普通查询参数不误报；仅更晚且同 host、同路径范围的启用重复规则被标为遮蔽，停用前项、不同路径或仅近似正则不误报，运行时仍由首条规则命中。
+- 规则模板库：9 个内置静态模板 key/id 唯一、默认停用，可逐一单独编译并在启用状态下通过规则审计零发现；语义匹配按 host/path/action 识别已有规则（忽略 id、名称、描述与启用状态），同 ID 不同规则不误判；实例化对已占用 ID 生成 `-2`、`-3` 唯一后缀并保持停用与动作不变。
 - CA 生成、持久化重载、指纹稳定性、叶证书缓存与重置；
 - 统计计数与 JSONL 落盘；
 - 通过真实本地监听端口验证 HTTP 重定向、Mock、上游主机改写和流量记录；
@@ -249,6 +250,8 @@ GPUI 依赖通过 crates.io 的 `gpui = "0.3.0"` 与 `gpui_platform = "0.3.0"` �
 CI 日志是测试结果的权威来源。
 
 ### 构建验证记录
+
+- **2026-12-22 · main 本地静态规则模板库（路线图阶段 1.1，未发布）**：源码提交 `1f2f699230e715630e18d9fa542566a7bb3e1736` 的 GitHub Actions run [`50855656139`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50855656139) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **86 passed / 0 failed**，本轮新增 1 项；其他目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（Artifact ID `17460313351`，归档 142,868 字节，SHA-256 `b1961989abb06c078f20e52b0b032748df6a09c2a28019ed6b0a92c9bafe7f31`）中 `crates` 源码经换行规范化后与仓库源码一致，其中 `rules.rs` 与 `app.rs` 的 rustfmt 差异（仅换行与排版）已回写为提交 `31f3345726ccb118df45f533c30e66b4b2c4e7c7`；同轮 `cargo-lock` 产物（Artifact ID `17461134954`，归档 42,492 字节，SHA-256 `fdb291bdc504e299fc46241cd0a8b5fac623962f694c229270b706533af0ba40`）解压后的 `Cargo.lock` 为 183,119 字节、SHA-256 `05f117117dc3b76ca2eb39c1b710fa02aba4af1dafe92703a22a003374ddd113`，规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。测试验证：`rule_templates()` 的 9 个模板逐一可编译、启用后审计零发现；实例化生成停用且带 `-2`/`-3` 唯一 ID 的规则，按语义识别已有规则且不因 ID 冲突误判。未在本机运行 exe/GUI 或点击新模板面板，实际界面排版与添加按钮交互需用户实机确认；该增量仍在 `main` 开发中，不在已发布的 `v0.4.0` 下载包内。
 
 - **2026-12-22 · main chunked 上游响应接入有界连接池（未发布）**：源码提交 `5defbb03cfbc52f107b455eb948203b3a2524b6c` 的 GitHub Actions run [`50850349789`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50850349789) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **85 passed / 0 failed**，本轮新增 2 项；其他目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（Artifact ID `17458869094`，归档 139,659 字节，SHA-256 `a9e923e7c74fe502d63668d32c2c4f2c17bff671f8001ef11607965718461a5f`）中 `crates` 源码经换行规范化后与仓库源码一致，其中 `proxy.rs` 的 rustfmt 差异（仅换行与排版）已回写为提交 `87252a9b12df4c08fcabadbbbf0fb43b13964c62`；同轮 `cargo-lock` 产物（Artifact ID `17460006269`，归档 42,492 字节，SHA-256 `12a64d24a814686258e69a705a8fdbf72e24cc80b7d41b4e25ca26ebcce785f9`）解压后的 `Cargo.lock` 为 183,119 字节、SHA-256 `05f117117dc3b76ca2eb39c1b710fa02aba4af1dafe92703a22a003374ddd113`，规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。测试验证：`write_chunked_response_body` 在干净终止块后返回 `clean=true`，若终止块后的同一缓冲中还有多余字节则返回 `clean=false` 且只向客户端转发到终止块；回环上游在同一 TCP 连接上顺序服务两个符合条件的 chunked 转发 GET（首个无 Connection: close，第二个 Connection: close），客户端收到唯一 `Connection: keep-alive` 与原始分块帧/扩展/trailer，两个请求均向上游发送 `Connection: keep-alive`，统计 Forwarded=2/Failed=0；池化仅在 `clean` 为真且响应 HTTP/1.1 可保持时发生，畸形/截断/超限仍按旧路径失败关闭，close-delimited 上游连接仍不放回池。未在本机运行可执行文件、浏览器或真实上游站点；功能仍在 `main` 开发中，不在已发布的 `v0.4.0` 下载包内。
 

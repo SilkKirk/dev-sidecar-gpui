@@ -194,6 +194,31 @@
 
 对请求的 `path?query` 做区分大小写的 Rust 正则匹配，例如 `/recaptcha/.*`、`^/github/collect(\?.*)?$`。查询串参与匹配，但**不写入流量日志**。
 
+### 规则模板库（本地静态、默认停用）
+
+“代理规则”页顶部提供 9 个内置静态模板，均为编译进程序的固定 `host` / `path` / `action` 定义，不访问网络、不下载规则/镜像、不执行脚本或模板求值：
+
+| 模板 key（默认规则 ID） | 名称 | 动作摘要 |
+|---|---|---|
+| `github-release-mirror` | GitHub Release 下载镜像 | `redirect` 到 `ghfast.top` 前缀，302 |
+| `github-archive-mirror` | GitHub 源码归档镜像 | `archive/.+\.(zip 或 tar\.gz)$` 重定向到 `ghfast.top` |
+| `github-raw-mirror` | GitHub Raw 文件镜像 | `raw.githubusercontent.com` 重定向到 `ghfast.top` |
+| `google-fonts-cn` | Google Fonts 国内镜像 | `rewrite_host` → `fonts.googleapis.cn` |
+| `google-ajax-ustc` | Google AJAX 镜像（中科大） | `rewrite_host` → `ajax.proxy.ustclug.org` |
+| `recaptcha-mirror` | reCAPTCHA 国内镜像 | `/recaptcha/` → `rewrite_host` `www.recaptcha.net` |
+| `github-collector-mock` | GitHub 遥测快速成功 | `mock` 204 空正文 |
+| `block-google-location-history` | 阻断位置历史遥测（示例） | `block` 403，`*.googleapis.com/v1/locationhistory*` |
+| `huggingface-mirror-example` | Hugging Face 镜像（示例） | `rewrite_host` → `hf-mirror.com` |
+
+行为与安全边界：
+
+- 模板只包含本地静态文本与现有 `Action`；第三方镜像地址（`ghfast.top`、`fonts.googleapis.cn`、`ajax.proxy.ustclug.org`、`www.recaptcha.net`、`hf-mirror.com`）仍是可被用户替换的示例，可用性、内容与隐私策略不由本项目保证。
+- 卡片展示名称、动作、说明、`host`、`path`、动作详情和启用风险提示；“添加模板”按钮具有稳定控件 id `rule-template-add-<key>`。
+- 是否已存在按语义判断：`host`、`path`、`action` 完全相同（忽略 `id`、名称、描述与启用状态）即视为已有，显示“已存在 · <规则 id>”且不提供添加按钮。默认配置已包含上述 9 条规则，因此开箱时模板库全部显示“已存在”；删除规则或修改其匹配/动作后，可重新添加原始模板。
+- 点击“添加模板”只追加一条 **默认停用**（`enabled = false`）的新规则，位置在规则数组末尾；若模板基础 ID 已被其他规则占用则依次追加 `-2`、`-3` 等唯一后缀。新增后仍需用户在列表中手动启用；不自动启用、不自动联网或更换镜像。
+- 添加过程先写内存并 `RuleSet::compile`，代理运行中再原子热更新；任一步或最终配置保存失败时移除新增规则并尝试重新加载旧规则，界面显示错误 `Notice`，不静默吞错或假装成功。无新增配置字段，旧配置无需迁移。
+- 内置模板在独立编译和启用状态下均通过当前只读规则审计；若用户修改模板镜像地址、路径或动作，仍以修改后的规则重新接受审计与校验为准。
+
 ### 规则安全审计（只读）
 
 “代理规则”页对当前配置调用 `RuleSet::audit()`，对已启用规则给出配置风险提示；没有新增配置字段。审计不执行任何请求、不修改规则/顺序/开关，也不会阻止保存、热更新或启动代理。它只帮助发现以下常见模式，不代表形式化证明或穷尽审计：

@@ -191,6 +191,7 @@ cargo build --release -p ds-gpui
 - `rewrite_host` 可选 `request_headers` / `response_headers` 是静态 `BTreeMap<String, Option<String>>`（`Some` 设置/覆盖、`None` 删除）。必须校验头名为 HTTP token、值仅可见 ASCII/HTAB、禁止大小写重复；必须拒绝修改 Host、Content-Length、Transfer-Encoding、Connection、Keep-Alive、TE、Trailer、Upgrade、Expect、Proxy-*、HTTP2-Settings、Content-Encoding 以及全部 Sec-WebSocket-* 握手头等帧/逐跳/编码/升级头。不得加入模板、变量、正则或脚本求值，旧配置缺字段时默认为空映射。
 - `Action::Redirect.headers`、`Action::Block.headers`、`Action::Mock.headers` 是静态 `BTreeMap<String, String>`，serde 缺省为空且旧配置/详情保持兼容，统一走 `validate_local_response_headers`。必须复用同样严格的 token、可见 ASCII/HTAB、CR/LF 注入和大小写重复校验；额外拒绝 `Content-Type`（Mock 用 `content_type`；Redirect/Block 固定 text/plain）、全部响应帧/逐跳/编码/升级/WebSocket 握手头，Redirect 另拒绝 `Location`。不得允许模板/变量/脚本或覆盖 `Content-Length`/`Connection`；代理 `write_simple_response_with_connection` 始终由实际正文字节数生成长度、由 keep-alive 条件决定连接头，Redirect 的 Location 只由 `to` 生成，自定义头只能追加非受保护字段。
 - `RuleSet::audit` 是纯只读配置启发式，不得发流量、修改规则/顺序/开关、阻止保存或启动代理，界面也不得把提示当作自动修复。仅对启用的明显全主机模式且动作非 `pass` 提示宽泛 TLS 拦截（`should_intercept` 忽略 path，故窄路径不减轻风险）；只识别文档列出的 `*`/`?` 通配（至少一个 `*`）和常见全匹配正则文本，不能宣称完整覆盖。对 `rewrite_host.insecure = true` 提示上游校验关闭；对启用规则的非空静态 `Authorization`/`Cookie`/`X-API-Key`/`X-Auth-Token` 请求头设置提示明文凭据风险，消息只能列头名、绝不得回显值/长度或扫描任意自定义头；对启用 Redirect 的可解析 HTTP(S) URL 内嵌 username/password 提示 Location 泄露凭据，消息不得回显 userinfo，不把普通 query token 当作该检测命中。遮蔽只报更晚启用规则与前项在 trim 后 host 文本相同且 path 文本相同或双方均为 host-only (`.*`/`^.*$`) 的可证明重复；停用前项不算，不能用大小写归一可能改变转义语义的 host 比较。每项须包含规则 ID、稳定 `RuleAuditKind` 与可操作说明；测试须用明显哨兵值验证审计消息/标签不泄露，不得依赖外部网络。
+- 规则模板库（`RuleTemplate`/`rule_templates`）必须是编译进程序的本地静态规则定义：不得联网、读取远程配置/镜像、执行脚本或模板求值；模板均默认停用，实例化不得启用或改动动作，语义去重只比较 host、path、action（忽略 id、名称、描述、启用状态），ID 冲突追加 `-2`/`-3` 等唯一后缀。UI 添加模板在编译、热更新或保存任一步失败时必须回滚内存规则并报告错误；不得自动启用、自动联网或绕过审计。每项模板须独立编译且启用状态下通过当前规则审计零发现；新增模板须列出影响域名/动作/第三方风险说明并同步文档与测试。
 - 非法正则或动作应在保存/编译时给出规则 ID 和可读错误，运行中热更新失败必须回滚到旧状态。
 - 修改匹配语义时同步更新默认规则校验、文档和边界测试。
 
@@ -318,7 +319,7 @@ cargo build --release -p ds-gpui
 - 网络集成测试必须设置读超时和整体超时，失败时能退出而不是拖满 job 时限。
 - 代理测试至少覆盖：重定向/Mock/上游改写、HTTPS MITM 端到端、CA 持久化与重置、规则非法正则、
   停用规则、配置默认值与错误校验、统计与日志格式。
-- 当前 `main` 基线（chunked 上游响应接入连接池后）为 85 项 `ds-core` 测试全部通过（`v0.4.0` 发布基线为 71 项；`v0.2.0` 发布基线为 24 项）。新增测试后更新相关文档中的基线数字，
+- 当前 `main` 基线（静态规则模板库后）为 86 项 `ds-core` 测试全部通过（`v0.4.0` 发布基线为 71 项；`v0.2.0` 发布基线为 24 项）。新增测试后更新相关文档中的基线数字，
   但不得把历史记录中的旧 run ID/旧哈希伪造成当前结果。
 - **CI 是测试结果的唯一权威**；不得在本地伪造“已运行”输出。
 
