@@ -254,7 +254,7 @@ impl DevSidecarApp {
 
     fn stop_proxy(&mut self, cx: &mut Context<Self>) {
         let mut cleanup_errors = Vec::new();
-        let (restored_tools, tool_errors) = self.restore_applied_toolchains();
+        let (restored_tools, tool_errors) = self.clear_applied_toolchain_proxies();
         cleanup_errors.extend(tool_errors);
         if self.system_proxy_owned.swap(false, Ordering::SeqCst)
             && let Err(error) = system_proxy::disable()
@@ -272,7 +272,15 @@ impl DevSidecarApp {
                 restored.push("系统代理已恢复直连");
             }
             if restored_tools > 0 {
-                restored.push("已应用的工具配置已恢复");
+                if self
+                    .toolchain_statuses
+                    .iter()
+                    .any(|status| status.applied_source.is_some())
+                {
+                    restored.push("已移除本地工具代理配置（显式包源保留）");
+                } else {
+                    restored.push("已应用的工具代理配置已移除");
+                }
             }
             if restored.is_empty() {
                 Notice::ok("代理已停止")
@@ -352,29 +360,32 @@ impl DevSidecarApp {
         cx.notify();
     }
 
-    /// Restore only configurations that still match what this app wrote. Any file
-    /// changed by the user afterwards is reported instead of overwritten.
-    fn restore_applied_toolchains(&mut self) -> (usize, Vec<String>) {
-        let mut restored = 0;
+    /// Clear local proxy keys only while the file still matches what this app wrote.
+    /// Explicitly applied npm/pip package sources persist until the user restores them.
+    fn clear_applied_toolchain_proxies(&mut self) -> (usize, Vec<String>) {
+        let mut cleared = 0;
         let mut errors = Vec::new();
         for status in self.toolchain.inspect_all() {
             let name = tool_display_name(status.tool);
-            match status.state {
-                ToolchainState::Applied => match self.toolchain.restore(status.tool) {
-                    Ok(()) => restored += 1,
-                    Err(error) => errors.push(format!("恢复{name}配置失败：{error:#}")),
-                },
-                ToolchainState::Modified => errors.push(format!(
-                    "{name} 配置在应用后已被修改，请到「开发工具」页检查"
+            match &status.state {
+                ToolchainState::Applied if status.applied_proxy.is_some() => {
+                    match self.toolchain.clear_proxy(status.tool) {
+                        Ok(true) => cleared += 1,
+                        Ok(false) => {}
+                        Err(error) => errors.push(format!("移除{name}本地代理配置失败：{error:#}")),
+                    }
+                }
+                ToolchainState::Modified if status.applied_proxy.is_some() => errors.push(format!(
+                    "{name} 配置在应用后已被修改，未能自动移除本地代理项，请到「开发工具」页检查"
                 )),
                 ToolchainState::Invalid(error) => {
                     errors.push(format!("{name} 工具配置状态异常：{error}"));
                 }
-                ToolchainState::NotApplied => {}
+                _ => {}
             }
         }
         self.refresh_toolchain_statuses();
-        (restored, errors)
+        (cleared, errors)
     }
 
     fn run_diagnostics(&mut self, cx: &mut Context<Self>) {
@@ -2825,7 +2836,7 @@ impl Render for DevSidecarApp {
 
 impl Drop for DevSidecarApp {
     fn drop(&mut self) {
-        let _ = self.restore_applied_toolchains();
+        let _ = self.clear_applied_toolchain_proxies();
         if self.running.is_some() {
             let _ = self.running.take().map(RunningProxy::stop);
         }

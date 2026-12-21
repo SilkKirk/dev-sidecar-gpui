@@ -339,6 +339,65 @@ impl ToolchainManager {
             .context("配置文件已恢复，但清理工具配置快照失败；请保留快照并重试")
     }
 
+    /// Remove only the local proxy keys written by this app while keeping an
+    /// explicitly applied package source. Returns whether proxy keys were cleared.
+    ///
+    /// The original snapshot is retained when a package source must stay managed;
+    /// a later [`Self::restore`] still returns the whole file to its first baseline.
+    pub fn clear_proxy(&self, tool: Tool) -> Result<bool> {
+        let _guard = lock_operations();
+        let Some(mut saved) = self.load_state(tool)? else {
+            return Ok(false);
+        };
+        if saved.proxy_url.is_none() {
+            return Ok(false);
+        }
+        let path = self.config_path(tool).to_path_buf();
+        let before = read_config(&path)?;
+
+        if snapshots_equal(&before, &saved.original) {
+            // The proxy keys are already gone. Drop stale bookkeeping without writing.
+            self.remove_state(tool)?;
+            return Ok(false);
+        }
+        let current_hash = before.as_deref().map(|text| sha256_hex(text.as_bytes()));
+        if current_hash.as_deref() != Some(saved.applied_sha256.as_str()) {
+            bail!(
+                "{} 在应用后已被修改，未自动移除本地代理项。请检查该文件并手动清理，再删除快照 {}",
+                path.display(),
+                self.state_path(tool).display()
+            );
+        }
+
+        if let Some(source) = saved.package_source.clone() {
+            if let Err(error) =
+                self.write_package_source(tool, &path, saved.original.as_deref(), &source)
+            {
+                return Err(rollback_error(&path, before.as_deref(), error));
+            }
+            let after = match read_config(&path) {
+                Ok(Some(text)) => text,
+                Ok(None) => {
+                    let error = anyhow!("{} 移除代理后未找到配置文件", path.display());
+                    return Err(rollback_error(&path, before.as_deref(), error));
+                }
+                Err(error) => return Err(rollback_error(&path, before.as_deref(), error)),
+            };
+            saved.proxy_url = None;
+            saved.applied_sha256 = sha256_hex(after.as_bytes());
+            if let Err(error) = self.save_state(tool, &saved) {
+                return Err(rollback_error(&path, before.as_deref(), error));
+            }
+            return Ok(true);
+        }
+
+        write_snapshot(&path, saved.original.as_deref())
+            .with_context(|| format!("移除 {} 的本地代理配置失败", path.display()))?;
+        self.remove_state(tool)
+            .context("已移除本地代理项，但清理工具配置快照失败；请保留快照并重试")?;
+        Ok(true)
+    }
+
     fn write_proxy(
         &self,
         tool: Tool,
@@ -1176,6 +1235,111 @@ mod tests {
         manager.restore(Tool::Npm).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         assert!(!manager.state_path(Tool::Npm).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn clear_proxy_restores_original_when_no_package_source_is_managed() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::Npm).to_path_buf();
+        let original = "proxy=http://old.proxy:8080\nfund=false\n";
+        write_file(&path, original);
+        manager.apply(Tool::Npm, "http://127.0.0.1:45711").unwrap();
+        assert!(manager.inspect(Tool::Npm).applied_proxy.is_some());
+
+        assert!(manager.clear_proxy(Tool::Npm).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        let status = manager.inspect(Tool::Npm);
+        assert_eq!(status.state, ToolchainState::NotApplied);
+        assert_eq!(status.applied_proxy, None);
+        assert_eq!(status.applied_source, None);
+        assert!(!manager.state_path(Tool::Npm).exists());
+        assert!(!manager.clear_proxy(Tool::Npm).unwrap());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn clear_proxy_keeps_explicit_package_source_until_full_restore() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::Npm).to_path_buf();
+        let original = "registry=https://old.example/\nfund=false\n";
+        write_file(&path, original);
+        manager.apply(Tool::Npm, "http://127.0.0.1:45712").unwrap();
+        manager
+            .set_package_source(Tool::Npm, "https://registry.npmmirror.com/")
+            .unwrap();
+        let combined = fs::read_to_string(&path).unwrap();
+        assert!(combined.contains("proxy=http://127.0.0.1:45712"));
+        assert!(combined.contains("https-proxy=http://127.0.0.1:45712"));
+
+        assert!(manager.clear_proxy(Tool::Npm).unwrap());
+        let source_only = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            source_only,
+            "registry=https://registry.npmmirror.com/\nfund=false\n"
+        );
+        assert!(!source_only.contains("45712"));
+        assert!(!source_only.to_ascii_lowercase().contains("proxy="));
+        let status = manager.inspect(Tool::Npm);
+        assert_eq!(status.state, ToolchainState::Applied);
+        assert_eq!(status.applied_proxy, None);
+        assert_eq!(
+            status.applied_source.as_deref(),
+            Some("https://registry.npmmirror.com/")
+        );
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(manager.state_path(Tool::Npm)).unwrap())
+                .unwrap();
+        assert_eq!(saved["version"], 2);
+        assert_eq!(saved["proxy_url"], serde_json::Value::Null);
+        assert_eq!(saved["package_source"], "https://registry.npmmirror.com/");
+        assert_eq!(saved["original"], original);
+
+        assert!(!manager.clear_proxy(Tool::Npm).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), source_only);
+        manager.restore(Tool::Npm).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(manager.inspect(Tool::Npm).state, ToolchainState::NotApplied);
+        assert!(!manager.state_path(Tool::Npm).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn clear_proxy_refuses_external_edits_and_is_noop_for_source_only_state() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::Npm).to_path_buf();
+        let original = "fund=false\n";
+        write_file(&path, original);
+        manager.apply(Tool::Npm, "http://127.0.0.1:45713").unwrap();
+        let modified = format!("{}custom=true\n", fs::read_to_string(&path).unwrap());
+        fs::write(&path, &modified).unwrap();
+        let error = manager.clear_proxy(Tool::Npm).unwrap_err();
+        assert!(format!("{error:#}").contains("已被修改"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), modified);
+        assert_eq!(manager.inspect(Tool::Npm).state, ToolchainState::Modified);
+        let _ = fs::remove_dir_all(root);
+
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::Npm).to_path_buf();
+        manager
+            .set_package_source(Tool::Npm, "https://registry.npmmirror.com/")
+            .unwrap();
+        let source_only = fs::read_to_string(&path).unwrap();
+        assert!(!manager.clear_proxy(Tool::Npm).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), source_only);
+        let status = manager.inspect(Tool::Npm);
+        assert_eq!(status.state, ToolchainState::Applied);
+        assert_eq!(status.applied_proxy, None);
+        assert_eq!(
+            status.applied_source.as_deref(),
+            Some("https://registry.npmmirror.com/")
+        );
+        manager.restore(Tool::Npm).unwrap();
+        assert!(!path.exists());
         let _ = fs::remove_dir_all(root);
     }
 }
