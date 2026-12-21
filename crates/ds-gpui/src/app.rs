@@ -2436,12 +2436,7 @@ impl DevSidecarApp {
                     .child(stage.summary.clone()),
             );
         if let Some(detail) = &stage.detail {
-            card = card.child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(detail.clone()),
-            );
+            card = card.child(div().text_xs().text_color(rgb(MUTED)).child(detail.clone()));
         }
         card.into_any_element()
     }
