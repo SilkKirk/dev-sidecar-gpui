@@ -5,6 +5,7 @@
 
 pub mod ca;
 pub mod config;
+pub mod diagnostics;
 pub mod proxy;
 pub mod rules;
 pub mod stats;
@@ -13,6 +14,10 @@ pub mod toolchain;
 
 pub use ca::{CaPaths, CertificateAuthority};
 pub use config::{Config, ConfigStore, ServerConfig, SystemProxyConfig, default_home};
+pub use diagnostics::{
+    CheckStatus, DiagnosticReport, DiagnosticStage, DiagnosticStageKind, DiagnosticsOptions,
+    TcpCandidate, run_github_diagnostics, run_github_diagnostics_blocking,
+};
 pub use proxy::RunningProxy;
 pub use rules::{Action, Rule, RuleSet};
 pub use stats::{Outcome, Stats, StatsSnapshot, TrafficRecord};
