@@ -279,7 +279,7 @@ impl DevSidecarApp {
         self.refresh_toolchain_statuses();
         self.notice = Some(match result {
             Ok(()) => Notice::ok(format!(
-                "{}已使用本地代理 {proxy_url}，停止代理或退出应用时会自动恢复",
+                "{}已使用本地代理 {proxy_url}，停止代理或退出应用时会尝试恢复",
                 tool_display_name(tool)
             )),
             Err(error) => Notice::error(format!(
@@ -294,10 +294,7 @@ impl DevSidecarApp {
         let result = self.toolchain.restore(tool);
         self.refresh_toolchain_statuses();
         self.notice = Some(match result {
-            Ok(()) => Notice::ok(format!(
-                "{}已恢复为应用前的配置",
-                tool_display_name(tool)
-            )),
+            Ok(()) => Notice::ok(format!("{}已恢复为应用前的配置", tool_display_name(tool))),
             Err(error) => Notice::error(format!(
                 "恢复{}配置失败：{error:#}",
                 tool_display_name(tool)
@@ -1885,7 +1882,7 @@ impl DevSidecarApp {
             .count();
         let mut root = div().flex().flex_col().gap_4().w_full().child(page_header(
             "开发工具",
-            "把 Git、npm、pip 的用户级配置指向本地代理。只有点击“应用”才会写入，并在停止代理或退出应用时恢复。".into(),
+            "把 Git、npm、pip 的用户级配置指向本地代理。只有点击“应用”才会写入，并在停止代理或退出应用时尝试恢复。".into(),
         ));
         if let Some(notice) = self.render_notice() {
             root = root.child(notice);
@@ -2087,15 +2084,16 @@ impl DevSidecarApp {
                                     .child(tool_display_name(status.tool)),
                             )
                             .child(pill(state_text, state_fg, state_bg))
-                            .child(pill(
-                                format!("管理 {keys}"),
-                                TEXT_SOFT,
-                                PANEL_ALT,
-                            )),
+                            .child(pill(format!("管理 {keys}"), TEXT_SOFT, PANEL_ALT)),
                     )
                     .child(actions),
             )
-            .child(div().text_sm().text_color(rgb(TEXT_SOFT)).child(description))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(TEXT_SOFT))
+                    .child(description),
+            )
             .child(code_chip(format!("配置  {}", status.config_path.display())));
 
         if let Some(applied_proxy) = &status.applied_proxy

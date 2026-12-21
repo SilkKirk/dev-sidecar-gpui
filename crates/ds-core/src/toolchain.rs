@@ -308,7 +308,8 @@ impl ToolchainManager {
             Ok(text) => text,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => {
-                return Err(error).with_context(|| format!("无法读取工具配置快照 {}", path.display()));
+                return Err(error)
+                    .with_context(|| format!("无法读取工具配置快照 {}", path.display()));
             }
         };
         let saved: ToolState = serde_json::from_str(&text)
@@ -655,10 +656,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = env::temp_dir().join(format!(
-            "ds-core-toolchain-{}-{nonce}",
-            std::process::id()
-        ));
+        let root =
+            env::temp_dir().join(format!("ds-core-toolchain-{}-{nonce}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         root
     }
@@ -792,7 +791,9 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), applied);
         assert!(manager.state_path(Tool::Npm).exists());
 
-        let error = manager.apply(Tool::Npm, "http://127.0.0.1:45684").unwrap_err();
+        let error = manager
+            .apply(Tool::Npm, "http://127.0.0.1:45684")
+            .unwrap_err();
         assert!(format!("{error:#}").contains("已被修改"));
         assert_eq!(fs::read_to_string(&path).unwrap(), applied);
         let _ = fs::remove_dir_all(root);
