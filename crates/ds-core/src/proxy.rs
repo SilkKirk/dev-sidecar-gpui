@@ -3030,7 +3030,7 @@ mod tests {
             rule(
                 "headers-redirect",
                 "redirect.test",
-                "^/go$",
+                "^/go(\\?.*)?$",
                 Action::Redirect {
                     to: "https://mirror.example/base".into(),
                     status: 302,
