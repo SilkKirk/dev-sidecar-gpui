@@ -17,4 +17,3 @@ pub use rules::{Action, Rule, RuleSet};
 pub use stats::{Outcome, Stats, StatsSnapshot, TrafficRecord};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-

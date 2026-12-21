@@ -282,13 +282,13 @@ impl DevSidecarApp {
             cx.notify();
             return;
         }
-        if let Some(proxy) = &self.running {
-            if let Err(error) = proxy.reload_rules(&self.config) {
-                self.config.rules[index].enabled = !enabled;
-                self.notice = Some(Notice::error(format!("热更新失败：{error:#}")));
-                cx.notify();
-                return;
-            }
+        if let Some(proxy) = &self.running
+            && let Err(error) = proxy.reload_rules(&self.config)
+        {
+            self.config.rules[index].enabled = !enabled;
+            self.notice = Some(Notice::error(format!("热更新失败：{error:#}")));
+            cx.notify();
+            return;
         }
         let label = self.config.rules[index].name.clone();
         self.notice = Some(match self.store.save(&self.config) {
@@ -553,12 +553,7 @@ impl DevSidecarApp {
                                     .font_weight(FontWeight::BOLD)
                                     .child("DevSidecar"),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .child("GPUI NATIVE"),
-                            ),
+                            .child(div().text_xs().text_color(rgb(MUTED)).child("GPUI NATIVE")),
                     ),
             )
             .child(
@@ -597,18 +592,18 @@ impl DevSidecarApp {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(
-                            div()
-                                .size(px(8.0))
-                                .rounded_full()
-                                .bg(rgb(if running { ACCENT } else { MUTED })),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(if running { "边车运行中" } else { "边车未启动" }),
-                        ),
+                        .child(div().size(px(8.0)).rounded_full().bg(rgb(if running {
+                            ACCENT
+                        } else {
+                            MUTED
+                        })))
+                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(
+                            if running {
+                                "边车运行中"
+                            } else {
+                                "边车未启动"
+                            },
+                        )),
                 )
                 .child(
                     div()
@@ -677,10 +672,17 @@ impl DevSidecarApp {
                         if running { ACCENT_SOFT } else { PANEL },
                     ))
                     .child(
-                        button(if running { "停止代理" } else { "启动代理" }, kind)
-                            .id("topbar-toggle-proxy")
-                            .hover(move |style| style.bg(rgb(hover_bg(kind))))
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_proxy(cx))),
+                        button(
+                            if running {
+                                "停止代理"
+                            } else {
+                                "启动代理"
+                            },
+                            kind,
+                        )
+                        .id("topbar-toggle-proxy")
+                        .hover(move |style| style.bg(rgb(hover_bg(kind))))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_proxy(cx))),
                     ),
             )
             .into_any_element()
@@ -718,12 +720,12 @@ impl DevSidecarApp {
         } else {
             ButtonKind::Primary
         };
-        let next_page = if running {
-            Page::Traffic
+        let next_page = if running { Page::Traffic } else { Page::Rules };
+        let next_label = if running {
+            "查看流量"
         } else {
-            Page::Rules
+            "查看规则"
         };
-        let next_label = if running { "查看流量" } else { "查看规则" };
 
         let mut root = div().flex().flex_col().gap_5().w_full();
         root = root.child(
@@ -921,7 +923,9 @@ impl DevSidecarApp {
                     .justify_center()
                     .text_sm()
                     .text_color(rgb(MUTED))
-                    .child("暂无请求。启动代理并把应用或系统代理指向本机端口后，流量会出现在这里。"),
+                    .child(
+                        "暂无请求。启动代理并把应用或系统代理指向本机端口后，流量会出现在这里。",
+                    ),
             );
         } else {
             for record in recent {
@@ -1093,12 +1097,11 @@ impl DevSidecarApp {
                     )
                     .child(code_chip(format!("host  {}", rule.host)))
                     .child(code_chip(format!("path  {}", rule.path)))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(format!("动作：{} · id: {}", rule.action.detail(), rule.id)),
-                    ),
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                        "动作：{} · id: {}",
+                        rule.action.detail(),
+                        rule.id
+                    ))),
             )
             .into_any_element()
     }
@@ -1124,10 +1127,10 @@ impl DevSidecarApp {
                     .items_end()
                     .justify_between()
                     .gap_4()
-                    .child(page_header(
-                        "流量日志",
-                        "最近请求来自内存环形缓冲区（最多 300 条，本页展示最近 80 条）；完整记录写入 logs/traffic.jsonl，不包含查询串、请求头与请求体。",
-                    ))
+            .child(page_header(
+                "流量日志",
+                "最近请求来自内存环形缓冲区（最多 300 条，本页展示最近 80 条）；完整记录写入 logs/traffic.jsonl，不包含查询串、请求头与请求体。".into(),
+            ))
                     .child(
                         div()
                             .flex()
@@ -1176,9 +1179,7 @@ impl DevSidecarApp {
                         .to_string(),
                     format!(
                         "重定向 {} · 阻断 {} · 模拟 {}",
-                        self.snapshot.redirected,
-                        self.snapshot.blocked,
-                        self.snapshot.mocked
+                        self.snapshot.redirected, self.snapshot.blocked, self.snapshot.mocked
                     ),
                     PURPLE,
                 ))
@@ -1748,39 +1749,33 @@ impl DevSidecarApp {
             );
         }
         root = root.child(settings);
-        root = root.child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .p_5()
-                .rounded_xl()
-                .bg(rgb(PANEL))
-                .border_1()
-                .border_color(rgb(BORDER))
-                .child(
-                    div()
-                        .text_base()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("系统代理绕过列表"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child("写入 Windows ProxyOverride；可在配置文件中修改 system_proxy.bypass。"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .children(self.config.system_proxy.bypass.iter().map(|entry| {
+        root =
+            root.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_5()
+                    .rounded_xl()
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("系统代理绕过列表"),
+                    )
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(
+                        "写入 Windows ProxyOverride；可在配置文件中修改 system_proxy.bypass。",
+                    ))
+                    .child(div().flex().flex_wrap().gap_2().children(
+                        self.config.system_proxy.bypass.iter().map(|entry| {
                             pill(entry.clone(), TEXT_SOFT, PANEL_ALT).into_any_element()
-                        })),
-                ),
-        );
+                        }),
+                    )),
+            );
         root.into_any_element()
     }
 
@@ -1873,20 +1868,53 @@ impl DevSidecarApp {
         );
 
         let implemented = [
-            ("JSON5 配置与校验", "~/.dev-sidecar/config.json5，首次启动生成默认配置，非法文件保留备份。"),
-            ("规则引擎", "精确 / 通配 / 正则 host、路径正则、启用状态、首个命中规则生效、运行中热更新。"),
-            ("HTTP / HTTPS 代理", "单端口 31181；HTTP 转发、CONNECT 隧道与按需 MITM 解密。"),
-            ("本地 CA 与叶证书", "ECDSA P-256 根证书、按主机签发与缓存、PEM 指纹展示。"),
-            ("镜像与改写动作", "302 重定向、上游主机改写、阻断、Mock、直连放行。"),
-            ("流量统计与日志", "实时计数、最近 300 条请求、脱敏 JSONL 日志。"),
-            ("系统代理", "Windows 当前用户系统代理设置、恢复直连、退出清理。"),
-            ("原生桌面界面", "总览、规则、流量、证书、系统设置、关于六个页面。"),
+            (
+                "JSON5 配置与校验",
+                "~/.dev-sidecar/config.json5，首次启动生成默认配置，非法文件保留备份。",
+            ),
+            (
+                "规则引擎",
+                "精确 / 通配 / 正则 host、路径正则、启用状态、首个命中规则生效、运行中热更新。",
+            ),
+            (
+                "HTTP / HTTPS 代理",
+                "单端口 31181；HTTP 转发、CONNECT 隧道与按需 MITM 解密。",
+            ),
+            (
+                "本地 CA 与叶证书",
+                "ECDSA P-256 根证书、按主机签发与缓存、PEM 指纹展示。",
+            ),
+            (
+                "镜像与改写动作",
+                "302 重定向、上游主机改写、阻断、Mock、直连放行。",
+            ),
+            (
+                "流量统计与日志",
+                "实时计数、最近 300 条请求、脱敏 JSONL 日志。",
+            ),
+            (
+                "系统代理",
+                "Windows 当前用户系统代理设置、恢复直连、退出清理。",
+            ),
+            (
+                "原生桌面界面",
+                "总览、规则、流量、证书、系统设置、关于六个页面。",
+            ),
         ];
         let pending = [
             ("DNS 优选与测速", "上游的 DoH / DNS 延迟探测尚未移植。"),
-            ("远程配置与脚本注入", "不自动拉取远程规则，也不注入 Tampermonkey 脚本。"),
-            ("插件自动化", "npm / Git / pip / xget / P2P 等上游插件尚未实现。"),
-            ("跨平台系统代理", "macOS / Linux 的系统代理自动化与托盘、自启动、更新器尚未实现。"),
+            (
+                "远程配置与脚本注入",
+                "不自动拉取远程规则，也不注入 Tampermonkey 脚本。",
+            ),
+            (
+                "插件自动化",
+                "npm / Git / pip / xget / P2P 等上游插件尚未实现。",
+            ),
+            (
+                "跨平台系统代理",
+                "macOS / Linux 的系统代理自动化与托盘、自启动、更新器尚未实现。",
+            ),
         ];
         let implemented_panel = list_panel(
             "已实现",
@@ -1957,17 +1985,13 @@ impl Render for DevSidecarApp {
                     .h_full()
                     .child(topbar)
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .id("page-scroll")
-                                    .size_full()
-                                    .overflow_y_scroll()
-                                    .child(div().w_full().p_6().child(page)),
-                            ),
+                        div().flex_1().min_w_0().overflow_hidden().child(
+                            div()
+                                .id("page-scroll")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .child(div().w_full().p_6().child(page)),
+                        ),
                     ),
             )
     }
@@ -2118,19 +2142,9 @@ fn setting_toggle_row(
                             pill("可修改", BLUE, BLUE_SOFT)
                         }),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child(body),
-                ),
+                .child(div().text_xs().text_color(rgb(MUTED)).child(body)),
         )
-        .child(
-            toggle(enabled)
-                .id(id)
-                .cursor_pointer()
-                .on_click(listener),
-        )
+        .child(toggle(enabled).id(id).cursor_pointer().on_click(listener))
         .into_any_element()
 }
 

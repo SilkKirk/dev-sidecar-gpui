@@ -208,17 +208,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ProxyRuntime>) -> R
     if head.method.eq_ignore_ascii_case("CONNECT") {
         return handle_connect(stream, &head, state, started).await;
     }
-    handle_http_exchange(
-        &mut stream,
-        &state,
-        &head,
-        rest,
-        "http",
-        None,
-        80,
-        started,
-    )
-    .await
+    handle_http_exchange(&mut stream, &state, &head, rest, "http", None, 80, started).await
 }
 
 async fn handle_connect(
@@ -267,7 +257,9 @@ async fn handle_connect(
             }
         };
         client
-            .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: dev-sidecar-gpui\r\n\r\n")
+            .write_all(
+                b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: dev-sidecar-gpui\r\n\r\n",
+            )
             .await
             .context("无法回复 CONNECT 200")?;
         client.flush().await?;
@@ -329,64 +321,60 @@ async fn handle_connect(
 
     // No matching rule: keep the connection opaque. This is also the safe mode for HTTPS.
     let timeout_duration = Duration::from_millis(state.options.timeout_ms);
-    let mut upstream = match timeout(
-        timeout_duration,
-        TcpStream::connect((host.as_str(), port)),
-    )
-    .await
-    {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(error)) => {
-            let message = format!("无法连接 {host}:{port}: {error}");
-            let _ = write_simple_response(
-                &mut client,
-                502,
-                "Bad Gateway",
-                &text_headers(),
-                message.as_bytes(),
-            )
-            .await;
-            record_traffic(
-                &state.stats,
-                "CONNECT",
-                &host,
-                "/",
-                "CONNECT 隧道",
-                Outcome::Failed,
-                None,
-                Some(502),
-                started,
-                message.len() as u64,
-                Some(message),
-            );
-            return Ok(());
-        }
-        Err(_) => {
-            let message = format!("连接 {host}:{port} 超时");
-            let _ = write_simple_response(
-                &mut client,
-                504,
-                "Gateway Timeout",
-                &text_headers(),
-                message.as_bytes(),
-            )
-            .await;
-            record_traffic(
-                &state.stats,
-                "CONNECT",
-                &host,
-                "/",
-                "CONNECT 隧道",
-                Outcome::Failed,
-                None,
-                Some(504),
-                started,
-                message.len() as u64,
-                Some(message),
-            );
-            return Ok(());
-        }
-    };
+    let mut upstream =
+        match timeout(timeout_duration, TcpStream::connect((host.as_str(), port))).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                let message = format!("无法连接 {host}:{port}: {error}");
+                let _ = write_simple_response(
+                    &mut client,
+                    502,
+                    "Bad Gateway",
+                    &text_headers(),
+                    message.as_bytes(),
+                )
+                .await;
+                record_traffic(
+                    &state.stats,
+                    "CONNECT",
+                    &host,
+                    "/",
+                    "CONNECT 隧道",
+                    Outcome::Failed,
+                    None,
+                    Some(502),
+                    started,
+                    message.len() as u64,
+                    Some(message),
+                );
+                return Ok(());
+            }
+            Err(_) => {
+                let message = format!("连接 {host}:{port} 超时");
+                let _ = write_simple_response(
+                    &mut client,
+                    504,
+                    "Gateway Timeout",
+                    &text_headers(),
+                    message.as_bytes(),
+                )
+                .await;
+                record_traffic(
+                    &state.stats,
+                    "CONNECT",
+                    &host,
+                    "/",
+                    "CONNECT 隧道",
+                    Outcome::Failed,
+                    None,
+                    Some(504),
+                    started,
+                    message.len() as u64,
+                    Some(message),
+                );
+                return Ok(());
+            }
+        };
 
     client
         .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: dev-sidecar-gpui\r\n\r\n")
@@ -474,12 +462,7 @@ where
         .unwrap_or_else(|e| e.into_inner())
         .match_request(&target.host, &target.path)
         .cloned();
-    let log_path = target
-        .path
-        .split('?')
-        .next()
-        .unwrap_or("/")
-        .to_string();
+    let log_path = target.path.split('?').next().unwrap_or("/").to_string();
     let mut rule_id = None;
     let mut action_label = "直连转发".to_string();
     let mut upstream_host = target.host.clone();
@@ -599,41 +582,35 @@ where
         }
     }
 
-    let body = match read_request_body(
-        stream,
-        head,
-        rest,
-        state.options.max_request_body_bytes,
-    )
-    .await
-    {
-        Ok(body) => body,
-        Err(error) => {
-            let message = format!("{error:#}");
-            let _ = write_simple_response(
-                stream,
-                400,
-                "Bad Request",
-                &text_headers(),
-                message.as_bytes(),
-            )
-            .await;
-            record_traffic(
-                &state.stats,
-                &method,
-                &target.host,
-                &log_path,
-                &action_label,
-                Outcome::Failed,
-                rule_id,
-                Some(400),
-                started,
-                message.len() as u64,
-                Some(message),
-            );
-            return Ok(());
-        }
-    };
+    let body =
+        match read_request_body(stream, head, rest, state.options.max_request_body_bytes).await {
+            Ok(body) => body,
+            Err(error) => {
+                let message = format!("{error:#}");
+                let _ = write_simple_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &text_headers(),
+                    message.as_bytes(),
+                )
+                .await;
+                record_traffic(
+                    &state.stats,
+                    &method,
+                    &target.host,
+                    &log_path,
+                    &action_label,
+                    Outcome::Failed,
+                    rule_id,
+                    Some(400),
+                    started,
+                    message.len() as u64,
+                    Some(message),
+                );
+                return Ok(());
+            }
+        };
 
     let outbound = build_upstream_request(head, &target, &upstream_host, upstream_port, &body);
     let timeout_duration = Duration::from_millis(state.options.timeout_ms);
@@ -902,14 +879,8 @@ async fn upstream_failure<S>(
 where
     S: AsyncWrite + Unpin,
 {
-    let _ = write_simple_response(
-        stream,
-        status,
-        reason,
-        &text_headers(),
-        message.as_bytes(),
-    )
-    .await;
+    let _ =
+        write_simple_response(stream, status, reason, &text_headers(), message.as_bytes()).await;
     record_traffic(
         &state.stats,
         method,
@@ -935,9 +906,7 @@ fn build_upstream_request(
 ) -> Vec<u8> {
     let host_header = host_header_value(upstream_host, upstream_port, &target.scheme);
     let mut outbound = Vec::with_capacity(512 + body.len());
-    outbound.extend_from_slice(
-        format!("{} {} HTTP/1.1\r\n", head.method, target.path).as_bytes(),
-    );
+    outbound.extend_from_slice(format!("{} {} HTTP/1.1\r\n", head.method, target.path).as_bytes());
     for (name, value) in &head.headers {
         let lower = name.to_ascii_lowercase();
         if matches!(
@@ -957,7 +926,8 @@ fn build_upstream_request(
         }
         outbound.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
     }
-    outbound.extend_from_slice(format!("Host: {host_header}\r\nConnection: close\r\n\r\n").as_bytes());
+    outbound
+        .extend_from_slice(format!("Host: {host_header}\r\nConnection: close\r\n\r\n").as_bytes());
     outbound.extend_from_slice(body);
     outbound
 }
@@ -1085,10 +1055,7 @@ fn parse_request_target(
     if head.target.starts_with("http://") || head.target.starts_with("https://") {
         let url = Url::parse(&head.target)
             .with_context(|| format!("无法解析绝对 URL `{}`", head.target))?;
-        let host = url
-            .host_str()
-            .context("绝对 URL 缺少主机名")?
-            .to_string();
+        let host = url.host_str().context("绝对 URL 缺少主机名")?.to_string();
         let host = normalize_host(&host);
         let port = url
             .port_or_known_default()
@@ -1153,10 +1120,7 @@ fn split_host_port(input: &str, default_port: u16) -> Result<(String, u16)> {
         && !port.is_empty()
         && port.chars().all(|ch| ch.is_ascii_digit())
     {
-        return Ok((
-            host.to_string(),
-            port.parse::<u16>().context("无效的端口")?,
-        ));
+        return Ok((host.to_string(), port.parse::<u16>().context("无效的端口")?));
     }
     Ok((input.to_string(), default_port))
 }
@@ -1324,9 +1288,7 @@ impl ServerCertVerifier for NoCertificateVerification {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0
-            .signature_verification_algorithms
-            .supported_schemes()
+        self.0.signature_verification_algorithms.supported_schemes()
     }
 }
 
@@ -1541,9 +1503,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(8)))
             .unwrap();
         client
-            .write_all(
-                b"CONNECT origin.test:443 HTTP/1.1\r\nHost: origin.test:443\r\n\r\n",
-            )
+            .write_all(b"CONNECT origin.test:443 HTTP/1.1\r\nHost: origin.test:443\r\n\r\n")
             .unwrap();
         client.flush().unwrap();
         let mut connect_response = Vec::new();
@@ -1577,11 +1537,9 @@ mod tests {
             let tcp = tokio::net::TcpStream::from_std(client).unwrap();
             let server_name = ServerName::try_from("origin.test".to_string()).unwrap();
             let mut tls = connector.connect(server_name, tcp).await.unwrap();
-            tls.write_all(
-                b"GET /hello HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n",
-            )
-            .await
-            .unwrap();
+            tls.write_all(b"GET /hello HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
             tls.flush().await.unwrap();
             let mut response = Vec::new();
             tls.read_to_end(&mut response).await.unwrap();
@@ -1595,7 +1553,10 @@ mod tests {
         assert_eq!(snapshot.forwarded, 1);
         assert_eq!(snapshot.recent[0].host, "origin.test");
         assert_eq!(snapshot.recent[0].status, Some(200));
-        assert_eq!(snapshot.recent[0].rule_id.as_deref(), Some("local-tls-origin"));
+        assert_eq!(
+            snapshot.recent[0].rule_id.as_deref(),
+            Some("local-tls-origin")
+        );
         let _ = fs::remove_dir_all(home);
     }
 }

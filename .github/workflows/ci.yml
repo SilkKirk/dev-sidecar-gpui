@@ -18,6 +18,10 @@ jobs:
     name: Windows · fmt / clippy / test / build
     runs-on: windows-latest
     timeout-minutes: 90
+    env:
+      # Keep compiled dependencies across a failed lint/test iteration so the
+      # next GitHub-hosted build starts warm.
+      CACHE_ON_FAILURE: "true"
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain

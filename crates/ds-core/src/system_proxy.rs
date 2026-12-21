@@ -26,11 +26,11 @@ mod platform {
 
     use super::SystemProxyStatus;
 
-    const INTERNET_SETTINGS: &str =
-        r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    const INTERNET_SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
     pub fn status() -> SystemProxyStatus {
-        let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(INTERNET_SETTINGS, KEY_READ)
+        let Ok(key) =
+            RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(INTERNET_SETTINGS, KEY_READ)
         else {
             return SystemProxyStatus {
                 supported: true,
@@ -146,4 +146,3 @@ mod tests {
         assert!(error.contains("手动"));
     }
 }
-

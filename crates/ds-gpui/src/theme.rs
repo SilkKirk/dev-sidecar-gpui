@@ -1,6 +1,6 @@
 //! Visual language for the native desktop UI.
 
-use gpui::{Div, FontWeight, SharedString, Styled, div, px, rgb};
+use gpui::{Div, FontWeight, ParentElement, SharedString, Styled, div, px, rgb};
 
 pub const BG: u32 = 0x080d14;
 pub const SIDEBAR: u32 = 0x0c131d;
@@ -128,7 +128,12 @@ pub fn metric_card(
         .border_1()
         .border_color(rgb(BORDER))
         .rounded_xl()
-        .child(div().text_xs().text_color(rgb(MUTED)).child(label.to_string()))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .child(label.to_string()),
+        )
         .child(
             div()
                 .text_2xl()
@@ -140,13 +145,7 @@ pub fn metric_card(
         .child(div().text_xs().text_color(rgb(MUTED)).child(hint.into()))
 }
 
-pub fn feature_row(
-    marker: &str,
-    marker_fg: u32,
-    marker_bg: u32,
-    title: &str,
-    body: &str,
-) -> Div {
+pub fn feature_row(marker: &str, marker_fg: u32, marker_bg: u32, title: &str, body: &str) -> Div {
     div()
         .flex()
         .items_start()
@@ -200,12 +199,7 @@ pub fn page_header(title: &str, subtitle: String) -> Div {
                 .text_color(rgb(TEXT))
                 .child(title.to_string()),
         )
-        .child(
-            div()
-                .text_sm()
-                .text_color(rgb(MUTED))
-                .child(subtitle),
-        )
+        .child(div().text_sm().text_color(rgb(MUTED)).child(subtitle))
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -232,4 +226,3 @@ pub fn format_uptime(seconds: u64) -> String {
         format!("{minutes:02}:{secs:02}")
     }
 }
-

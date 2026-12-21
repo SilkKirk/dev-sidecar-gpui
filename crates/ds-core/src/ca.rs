@@ -111,9 +111,7 @@ impl CertificateAuthority {
         params.not_after = now + Duration::days(3650);
 
         let key_pair = KeyPair::generate()?;
-        let cert = params
-            .self_signed(&key_pair)
-            .context("生成根证书失败")?;
+        let cert = params.self_signed(&key_pair).context("生成根证书失败")?;
         let cert_pem = cert.pem();
         let key_pem = key_pair.serialize_pem();
 

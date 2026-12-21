@@ -1,10 +1,7 @@
 mod app;
 mod theme;
 
-use std::sync::{
-    Arc,
-    atomic::AtomicBool,
-};
+use std::sync::{Arc, atomic::AtomicBool};
 
 use app::DevSidecarApp;
 use gpui::{
@@ -38,4 +35,3 @@ fn main() {
             cx.activate(true);
         });
 }
-
