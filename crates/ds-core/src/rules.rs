@@ -221,10 +221,10 @@ impl RuleSet {
                     anyhow::bail!("规则 `{}` 的 redirect.status 必须是 3xx", rule.id);
                 }
             }
-            if let Action::RewriteHost { host, .. } = &rule.action {
-                if host.trim().is_empty() {
-                    anyhow::bail!("规则 `{}` 的 rewrite_host.host 不能为空", rule.id);
-                }
+            if let Action::RewriteHost { host, .. } = &rule.action
+                && host.trim().is_empty()
+            {
+                anyhow::bail!("规则 `{}` 的 rewrite_host.host 不能为空", rule.id);
             }
             compiled.push(CompiledRule {
                 rule: rule.clone(),

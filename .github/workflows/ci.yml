@@ -32,6 +32,14 @@ jobs:
       # formatting authority and normalizes the checkout before compiling it.
       - name: Format on runner
         run: cargo fmt --all
+      - name: Upload formatted source snapshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: formatted-source
+          path: |
+            crates
+            Cargo.lock
+          if-no-files-found: warn
       - name: Lint
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test

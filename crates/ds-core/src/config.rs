@@ -242,9 +242,10 @@ mod tests {
 
     #[test]
     fn wildcard_bind_uses_loopback_for_clients() {
-        let mut server = ServerConfig::default();
-        server.host = "0.0.0.0".into();
+        let server = ServerConfig {
+            host: "0.0.0.0".into(),
+            ..Default::default()
+        };
         assert_eq!(server.client_address(), "127.0.0.1:31181");
     }
 }
-

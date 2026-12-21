@@ -1988,9 +1988,8 @@ fn outcome_color(outcome: Outcome) -> u32 {
     match outcome {
         Outcome::Forwarded => ACCENT,
         Outcome::Redirected => BLUE,
-        Outcome::Blocked => DANGER,
+        Outcome::Blocked | Outcome::Failed => DANGER,
         Outcome::Mocked => PURPLE,
-        Outcome::Failed => DANGER,
     }
 }
 
@@ -1998,9 +1997,8 @@ fn outcome_bg(outcome: Outcome) -> u32 {
     match outcome {
         Outcome::Forwarded => ACCENT_SOFT,
         Outcome::Redirected => BLUE_SOFT,
-        Outcome::Blocked => DANGER_SOFT,
+        Outcome::Blocked | Outcome::Failed => DANGER_SOFT,
         Outcome::Mocked => PURPLE_SOFT,
-        Outcome::Failed => DANGER_SOFT,
     }
 }
 

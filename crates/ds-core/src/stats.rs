@@ -150,10 +150,10 @@ impl Stats {
             if let Some(parent) = path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-                if let Ok(line) = serde_json::to_string(&logged) {
-                    let _ = writeln!(file, "{line}");
-                }
+            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path)
+                && let Ok(line) = serde_json::to_string(&logged)
+            {
+                let _ = writeln!(file, "{line}");
             }
         }
     }
@@ -240,4 +240,3 @@ mod tests {
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }
-

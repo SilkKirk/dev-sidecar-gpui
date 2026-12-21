@@ -985,10 +985,10 @@ async fn read_request_body<S>(
 where
     S: AsyncRead + Unpin,
 {
-    if let Some(encoding) = head.header("transfer-encoding") {
-        if !encoding.eq_ignore_ascii_case("identity") {
-            bail!("暂不支持 Transfer-Encoding: {encoding}");
-        }
+    if let Some(encoding) = head.header("transfer-encoding")
+        && !encoding.eq_ignore_ascii_case("identity")
+    {
+        bail!("暂不支持 Transfer-Encoding: {encoding}");
     }
     let length = match head.header("content-length") {
         Some(value) => value
@@ -1149,13 +1149,14 @@ fn split_host_port(input: &str, default_port: u16) -> Result<(String, u16)> {
         };
         return Ok((host, port));
     }
-    if let Some((host, port)) = input.rsplit_once(':') {
-        if !port.is_empty() && port.chars().all(|ch| ch.is_ascii_digit()) {
-            return Ok((
-                host.to_string(),
-                port.parse::<u16>().context("无效的端口")?,
-            ));
-        }
+    if let Some((host, port)) = input.rsplit_once(':')
+        && !port.is_empty()
+        && port.chars().all(|ch| ch.is_ascii_digit())
+    {
+        return Ok((
+            host.to_string(),
+            port.parse::<u16>().context("无效的端口")?,
+        ));
     }
     Ok((input.to_string(), default_port))
 }
@@ -1467,6 +1468,134 @@ mod tests {
         assert_eq!(snapshot.forwarded, 1);
         assert_eq!(snapshot.recent[0].path, "/o/r/releases/download/v1/a.zip");
         assert_eq!(snapshot.recent[2].status, Some(200));
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn https_mitm_uses_the_local_ca_and_streams_the_upstream_response() {
+        use crate::ca::crypto_provider;
+        use rcgen::{CertificateParams, DnType, KeyPair};
+        use rustls::{
+            RootCertStore, ServerConfig,
+            pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
+        };
+
+        let origin_listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        origin_listener.set_nonblocking(true).unwrap();
+        let origin_port = origin_listener.local_addr().unwrap().port();
+
+        let origin_key = KeyPair::generate().unwrap();
+        let mut origin_params = CertificateParams::new(vec!["origin.test".to_string()]).unwrap();
+        origin_params
+            .distinguished_name
+            .push(DnType::CommonName, "origin.test");
+        let origin_cert = origin_params.self_signed(&origin_key).unwrap();
+        let origin_config = ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![origin_cert.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(origin_key.serialize_der())),
+            )
+            .unwrap();
+
+        let origin_thread = thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(origin_listener).unwrap();
+                let (tcp, _) = listener.accept().await.unwrap();
+                let acceptor = TlsAcceptor::from(Arc::new(origin_config));
+                let mut tls = acceptor.accept(tcp).await.unwrap();
+                let mut request = [0u8; 4096];
+                let _ = tls.read(&mut request).await.unwrap();
+                tls.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\nhello from tls",
+                )
+                .await
+                .unwrap();
+                let _ = tls.shutdown().await;
+            });
+        });
+
+        let config = test_config(vec![rule(
+            "local-tls-origin",
+            "origin.test",
+            ".*",
+            Action::RewriteHost {
+                host: "127.0.0.1".into(),
+                port: Some(origin_port),
+                sni: Some("origin.test".into()),
+                insecure: true,
+            },
+        )]);
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+
+        let mut client = std::net::TcpStream::connect(proxy.local_addr()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        client
+            .write_all(
+                b"CONNECT origin.test:443 HTTP/1.1\r\nHost: origin.test:443\r\n\r\n",
+            )
+            .unwrap();
+        client.flush().unwrap();
+        let mut connect_response = Vec::new();
+        let mut byte = [0u8; 1];
+        while !connect_response.ends_with(b"\r\n\r\n") {
+            let read = client.read(&mut byte).unwrap();
+            assert!(read > 0, "proxy closed before CONNECT response");
+            connect_response.push(byte[0]);
+        }
+        let connect_text = String::from_utf8_lossy(&connect_response);
+        assert!(connect_text.starts_with("HTTP/1.1 200"), "{connect_text}");
+
+        let ca = CertificateAuthority::ensure(&home).unwrap();
+        let mut roots = RootCertStore::empty();
+        for certificate in rustls_pemfile::certs(&mut ca.cert_pem().as_bytes()) {
+            roots.add(certificate.unwrap()).unwrap();
+        }
+        let client_config = ClientConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(client_config));
+
+        client.set_nonblocking(true).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let response = runtime.block_on(async move {
+            let tcp = tokio::net::TcpStream::from_std(client).unwrap();
+            let server_name = ServerName::try_from("origin.test".to_string()).unwrap();
+            let mut tls = connector.connect(server_name, tcp).await.unwrap();
+            tls.write_all(
+                b"GET /hello HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            tls.flush().await.unwrap();
+            let mut response = Vec::new();
+            tls.read_to_end(&mut response).await.unwrap();
+            String::from_utf8_lossy(&response).to_string()
+        });
+        assert!(response.contains("hello from tls"), "{response}");
+        origin_thread.join().unwrap();
+
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.forwarded, 1);
+        assert_eq!(snapshot.recent[0].host, "origin.test");
+        assert_eq!(snapshot.recent[0].status, Some(200));
+        assert_eq!(snapshot.recent[0].rule_id.as_deref(), Some("local-tls-origin"));
         let _ = fs::remove_dir_all(home);
     }
 }

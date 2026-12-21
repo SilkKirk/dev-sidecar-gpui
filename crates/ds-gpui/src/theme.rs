@@ -30,13 +30,12 @@ pub enum ButtonKind {
     Primary,
     Secondary,
     Danger,
-    Ghost,
 }
 
 pub fn hover_bg(kind: ButtonKind) -> u32 {
     match kind {
         ButtonKind::Primary => ACCENT_HOVER,
-        ButtonKind::Secondary | ButtonKind::Ghost => PANEL_HOVER,
+        ButtonKind::Secondary => PANEL_HOVER,
         ButtonKind::Danger => 0x552831,
     }
 }
@@ -46,7 +45,6 @@ pub fn button(label: impl Into<SharedString>, kind: ButtonKind) -> Div {
         ButtonKind::Primary => (ACCENT, INK, ACCENT),
         ButtonKind::Secondary => (PANEL_ALT, TEXT, BORDER),
         ButtonKind::Danger => (DANGER_SOFT, DANGER, 0x63303a),
-        ButtonKind::Ghost => (PANEL, TEXT_SOFT, BORDER),
     };
     div()
         .px_4()
@@ -232,16 +230,6 @@ pub fn format_uptime(seconds: u64) -> String {
         format!("{hours:02}:{minutes:02}:{secs:02}")
     } else {
         format!("{minutes:02}:{secs:02}")
-    }
-}
-
-pub fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        text.to_string()
-    } else {
-        let mut shortened: String = text.chars().take(max_chars).collect();
-        shortened.push('…');
-        shortened
     }
 }
 
