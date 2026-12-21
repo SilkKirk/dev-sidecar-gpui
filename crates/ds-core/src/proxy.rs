@@ -1233,8 +1233,8 @@ where
         return Err((written, format!("向客户端写入响应头失败: {error}")));
     }
     written = written.saturating_add(head.len() as u64);
-    let prefix_take = usize::try_from(body_len.min(body_prefix.len() as u64))
-        .unwrap_or(body_prefix.len());
+    let prefix_take =
+        usize::try_from(body_len.min(body_prefix.len() as u64)).unwrap_or(body_prefix.len());
     if prefix_take > 0 {
         if let Err(error) = stream.write_all(&body_prefix[..prefix_take]).await {
             return Err((written, format!("向客户端写入响应体失败: {error}")));
@@ -1248,9 +1248,7 @@ where
             Ok(0) => {
                 return Err((
                     written,
-                    format!(
-                        "上游响应体在 Content-Length 完成前关闭，仍缺 {remaining} 字节"
-                    ),
+                    format!("上游响应体在 Content-Length 完成前关闭，仍缺 {remaining} 字节"),
                 ));
             }
             Ok(read) => read,
@@ -3280,23 +3278,18 @@ mod tests {
 
     #[test]
     fn forwarded_keep_alive_requires_single_fixed_content_length_without_transfer_encoding() {
-        let response = |headers: &str| {
-            format!("HTTP/1.1 200 OK\r\n{headers}Connection: close\r\n\r\nbody")
-        };
+        let response =
+            |headers: &str| format!("HTTP/1.1 200 OK\r\n{headers}Connection: close\r\n\r\nbody");
         assert_eq!(
             fixed_response_body_length(response("Content-Length: 4\r\n").as_bytes()),
             Some(4)
         );
         assert_eq!(
-            fixed_response_body_length(
-                b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
-            ),
+            fixed_response_body_length(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"),
             Some(0)
         );
         assert_eq!(
-            fixed_response_body_length(
-                b"HTTP/1.1 304 Not Modified\r\nContent-Length: 999\r\n\r\n"
-            ),
+            fixed_response_body_length(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 999\r\n\r\n"),
             Some(0)
         );
         for invalid in [
@@ -3374,10 +3367,7 @@ mod tests {
                     sni: None,
                     insecure: false,
                     request_headers: BTreeMap::new(),
-                    response_headers: BTreeMap::from([(
-                        "X-Rewritten".into(),
-                        Some("yes".into()),
-                    )]),
+                    response_headers: BTreeMap::from([("X-Rewritten".into(), Some("yes".into()))]),
                 },
             ),
             rule(
@@ -3410,15 +3400,33 @@ mod tests {
             .unwrap();
         client.flush().unwrap();
         let (first_head, first_body) = read_response(&mut client);
-        assert!(first_head.starts_with("HTTP/1.1 200 OK\r\n"), "{first_head}");
-        assert!(first_head.contains("\r\nConnection: keep-alive\r\n"), "{first_head}");
-        assert!(first_head.contains("\r\nX-Rewritten: yes\r\n"), "{first_head}");
+        assert!(
+            first_head.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{first_head}"
+        );
+        assert!(
+            first_head.contains("\r\nConnection: keep-alive\r\n"),
+            "{first_head}"
+        );
+        assert!(
+            first_head.contains("\r\nX-Rewritten: yes\r\n"),
+            "{first_head}"
+        );
         assert_eq!(first_head.matches("Connection:").count(), 1);
-        assert!(first_head.contains("\r\nContent-Length: 11\r\n"), "{first_head}");
+        assert!(
+            first_head.contains("\r\nContent-Length: 11\r\n"),
+            "{first_head}"
+        );
         assert_eq!(first_body, b"hello world");
         let upstream_request = origin_thread.join().unwrap();
-        assert!(upstream_request.contains("\r\nConnection: close\r\n"), "{upstream_request}");
-        assert!(!upstream_request.contains("keep-alive"), "{upstream_request}");
+        assert!(
+            upstream_request.contains("\r\nConnection: close\r\n"),
+            "{upstream_request}"
+        );
+        assert!(
+            !upstream_request.contains("keep-alive"),
+            "{upstream_request}"
+        );
 
         client
             .write_all(
@@ -3427,8 +3435,14 @@ mod tests {
             .unwrap();
         client.flush().unwrap();
         let (second_head, second_body) = read_response(&mut client);
-        assert!(second_head.starts_with("HTTP/1.1 200 OK\r\n"), "{second_head}");
-        assert!(second_head.contains("\r\nConnection: keep-alive\r\n"), "{second_head}");
+        assert!(
+            second_head.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{second_head}"
+        );
+        assert!(
+            second_head.contains("\r\nConnection: keep-alive\r\n"),
+            "{second_head}"
+        );
         assert_eq!(second_body, b"local");
 
         let _ = client.shutdown(std::net::Shutdown::Write);
@@ -3443,9 +3457,11 @@ mod tests {
         assert_eq!(snapshot.total, 2);
         assert_eq!(snapshot.forwarded, 1);
         assert_eq!(snapshot.mocked, 1);
-        assert!(snapshot.recent.iter().any(|record| {
-            record.outcome == Outcome::Forwarded && record.status == Some(200)
-        }));
+        assert!(
+            snapshot.recent.iter().any(|record| {
+                record.outcome == Outcome::Forwarded && record.status == Some(200)
+            })
+        );
         let _ = fs::remove_dir_all(home);
     }
 }
