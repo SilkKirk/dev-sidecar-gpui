@@ -2316,6 +2316,17 @@ impl DevSidecarApp {
             );
         }
 
+        if let Some(observed_source) = &status.observed_source
+            && status.applied_source.as_deref() != Some(observed_source.as_str())
+        {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(format!("当前配置中的包源（只读）：{observed_source}")),
+            );
+        }
+
         if let Some(applied_proxy) = &status.applied_proxy
             && matches!(
                 &status.state,

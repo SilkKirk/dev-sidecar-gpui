@@ -59,6 +59,8 @@ pub struct ToolchainStatus {
     pub state: ToolchainState,
     pub applied_proxy: Option<String>,
     pub applied_source: Option<String>,
+    /// Sanitized package source observed in the current file, even when not applied by this app.
+    pub observed_source: Option<String>,
     pub config_exists: bool,
 }
 
@@ -185,20 +187,27 @@ impl ToolchainManager {
     pub fn inspect(&self, tool: Tool) -> ToolchainStatus {
         let config_path = self.config_path(tool).to_path_buf();
         let config_exists = config_path.exists();
+        let current = read_config(&config_path);
+        let observed_source = current
+            .as_ref()
+            .ok()
+            .and_then(|text| observe_package_source(tool, text.as_deref()));
         let (state, applied_proxy, applied_source) = match self.load_state(tool) {
             Err(error) => (ToolchainState::Invalid(format!("{error:#}")), None, None),
             Ok(None) => (ToolchainState::NotApplied, None, None),
-            Ok(Some(saved)) => match read_config(&config_path) {
+            Ok(Some(saved)) => match &current {
                 Err(error) => (ToolchainState::Invalid(format!("{error:#}")), None, None),
                 Ok(current) => {
-                    let current_hash = current.as_deref().map(|text| sha256_hex(text.as_bytes()));
+                    let current_hash = current
+                        .as_deref()
+                        .map(|text| sha256_hex(text.as_bytes()));
                     if current_hash.as_deref() == Some(saved.applied_sha256.as_str()) {
                         (
                             ToolchainState::Applied,
                             saved.proxy_url,
                             saved.package_source,
                         )
-                    } else if snapshots_equal(&current, &saved.original) {
+                    } else if snapshots_equal(current, &saved.original) {
                         // The user already put the file back (or apply was a no-op).
                         (ToolchainState::NotApplied, None, None)
                     } else {
@@ -217,6 +226,7 @@ impl ToolchainManager {
             state,
             applied_proxy,
             applied_source,
+            observed_source,
             config_exists,
         }
     }
@@ -581,6 +591,99 @@ fn normalize_package_source_url(source_url: &str) -> Result<String> {
         bail!("包源地址不能包含查询串或片段");
     }
     Ok(trimmed.to_string())
+}
+
+fn observe_package_source(tool: Tool, current: Option<&str>) -> Option<String> {
+    let text = current?;
+    let raw = match tool {
+        Tool::Git => return None,
+        Tool::Npm => npmrc_registry(text)?,
+        Tool::Pip => pip_global_index_url(text)?,
+    };
+    display_package_source(raw)
+}
+
+fn npmrc_registry(original: &str) -> Option<&str> {
+    original.lines().find_map(|line| {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') || trimmed.starts_with(';') {
+            return None;
+        }
+        let (key, value) = line.split_once('=')?;
+        key.trim()
+            .eq_ignore_ascii_case("registry")
+            .then(|| unquote_setting(value))
+            .filter(|value| !value.is_empty())
+    })
+}
+
+fn pip_global_index_url(original: &str) -> Option<&str> {
+    let mut section = String::new();
+    for line in original.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            continue;
+        }
+        if section != "global" || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        let content = line.trim_start();
+        let Some(delimiter) = content.find(['=', ':']) else {
+            continue;
+        };
+        let key = content[..delimiter].trim();
+        if !key.eq_ignore_ascii_case("index-url") && !key.eq_ignore_ascii_case("index_url") {
+            continue;
+        }
+        let value = unquote_setting(&content[delimiter + 1..]);
+        if !value.is_empty() {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn unquote_setting(value: &str) -> &str {
+    let value = value.trim();
+    if value.len() >= 2 {
+        let bytes = value.as_bytes();
+        if (bytes[0] == b'"' && bytes[value.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[value.len() - 1] == b'\'')
+        {
+            return value[1..value.len() - 1].trim();
+        }
+    }
+    value
+}
+
+fn display_package_source(raw: &str) -> Option<String> {
+    let raw = unquote_setting(raw);
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return None;
+    }
+    let parsed = Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let mut shown = format!("{}://{host}", parsed.scheme());
+    if let Some(port) = parsed.port() {
+        shown.push_str(&format!(":{port}"));
+    }
+    shown.push_str(parsed.path());
+    let hidden = !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some();
+    if hidden {
+        shown.push_str("（已隐藏凭据/参数）");
+    }
+    Some(shown)
 }
 
 fn read_config(path: &Path) -> Result<Option<String>> {
@@ -1340,6 +1443,93 @@ mod tests {
         );
         manager.restore(Tool::Npm).unwrap();
         assert!(!path.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn inspect_observes_sanitized_npm_and_pip_sources_without_writing() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let npm_path = manager.config_path(Tool::Npm).to_path_buf();
+        let npm_original = "registry = \"https://user:secret@registry.example/pkg?token=abc#frag\"\nfund=false\n";
+        write_file(&npm_path, npm_original);
+        let status = manager.inspect(Tool::Npm);
+        assert_eq!(status.state, ToolchainState::NotApplied);
+        let observed = status.observed_source.unwrap();
+        assert_eq!(observed, "https://registry.example/pkg（已隐藏凭据/参数）");
+        assert!(!observed.contains("secret"));
+        assert!(!observed.contains("token"));
+        assert!(!observed.contains("frag"));
+        assert!(!observed.contains("user:"));
+        assert_eq!(fs::read_to_string(&npm_path).unwrap(), npm_original);
+
+        let pip_path = manager.config_path(Tool::Pip).to_path_buf();
+        let pip_original = "[install]\nproxy = http://install.proxy:9\n\n[global]\nindex_url = https://mirror.example/simple/\ntimeout = 15\n";
+        write_file(&pip_path, pip_original);
+        let status = manager.inspect(Tool::Pip);
+        assert_eq!(status.state, ToolchainState::NotApplied);
+        assert_eq!(
+            status.observed_source.as_deref(),
+            Some("https://mirror.example/simple/")
+        );
+        assert_eq!(fs::read_to_string(&pip_path).unwrap(), pip_original);
+
+        write_file(&npm_path, "registry=http://registry.example/npm/\n");
+        assert_eq!(
+            manager.inspect(Tool::Npm).observed_source.as_deref(),
+            Some("http://registry.example/npm/")
+        );
+        write_file(&npm_path, "registry=${NPM_REGISTRY}\n");
+        assert_eq!(manager.inspect(Tool::Npm).observed_source, None);
+        let git_path = manager.config_path(Tool::Git).to_path_buf();
+        write_file(&git_path, "[http]\n\tproxy = http://old.proxy:8080\n");
+        assert_eq!(manager.inspect(Tool::Git).observed_source, None);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn observed_source_tracks_explicit_switch_proxy_clear_and_full_restore() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::Npm).to_path_buf();
+        let original = "registry = https://old.example/npm/\nfund=false\n";
+        write_file(&path, original);
+        assert_eq!(
+            manager.inspect(Tool::Npm).observed_source.as_deref(),
+            Some("https://old.example/npm/")
+        );
+        manager.apply(Tool::Npm, "http://127.0.0.1:45714").unwrap();
+        manager
+            .set_package_source(Tool::Npm, "https://registry.npmmirror.com/")
+            .unwrap();
+        let status = manager.inspect(Tool::Npm);
+        assert_eq!(status.state, ToolchainState::Applied);
+        assert_eq!(
+            status.observed_source.as_deref(),
+            status.applied_source.as_deref()
+        );
+        assert_eq!(
+            status.observed_source.as_deref(),
+            Some("https://registry.npmmirror.com/")
+        );
+
+        assert!(manager.clear_proxy(Tool::Npm).unwrap());
+        let after_clear = manager.inspect(Tool::Npm);
+        assert_eq!(after_clear.state, ToolchainState::Applied);
+        assert_eq!(after_clear.applied_proxy, None);
+        assert_eq!(
+            after_clear.observed_source.as_deref(),
+            Some("https://registry.npmmirror.com/")
+        );
+        assert_eq!(after_clear.observed_source, after_clear.applied_source);
+
+        manager.restore(Tool::Npm).unwrap();
+        let restored = manager.inspect(Tool::Npm);
+        assert_eq!(restored.state, ToolchainState::NotApplied);
+        assert_eq!(
+            restored.observed_source.as_deref(),
+            Some("https://old.example/npm/")
+        );
         let _ = fs::remove_dir_all(root);
     }
 }
