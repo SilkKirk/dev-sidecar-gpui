@@ -1,8 +1,8 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     net::SocketAddr,
     path::Path,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 
@@ -70,6 +70,66 @@ struct ProxyOptions {
     max_header_bytes: usize,
 }
 
+const UPSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const UPSTREAM_IDLE_MAX_PER_KEY: usize = 4;
+const UPSTREAM_IDLE_MAX_TOTAL: usize = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct UpstreamKey {
+    scheme: String,
+    host: String,
+    port: u16,
+    sni: Option<String>,
+    insecure: bool,
+}
+
+struct IdleUpstream {
+    stream: Box<dyn IoStream>,
+    idle_since: Instant,
+}
+
+#[derive(Default)]
+struct UpstreamPool {
+    idle: Mutex<HashMap<UpstreamKey, Vec<IdleUpstream>>>,
+}
+
+impl UpstreamPool {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn take(&self, key: &UpstreamKey, now: Instant) -> Option<Box<dyn IoStream>> {
+        let mut idle = self.idle.lock().unwrap_or_else(|error| error.into_inner());
+        Self::prune_locked(&mut idle, now);
+        idle.get_mut(key)?.pop().map(|entry| entry.stream)
+    }
+
+    fn put(&self, key: UpstreamKey, stream: Box<dyn IoStream>, now: Instant) {
+        let mut idle = self.idle.lock().unwrap_or_else(|error| error.into_inner());
+        Self::prune_locked(&mut idle, now);
+        if idle.values().map(|entries| entries.len()).sum::<usize>() >= UPSTREAM_IDLE_MAX_TOTAL {
+            return;
+        }
+        let entries = idle.entry(key).or_default();
+        if entries.len() >= UPSTREAM_IDLE_MAX_PER_KEY {
+            entries.remove(0);
+        }
+        entries.push(IdleUpstream {
+            stream,
+            idle_since: now,
+        });
+    }
+
+    fn prune_locked(idle: &mut HashMap<UpstreamKey, Vec<IdleUpstream>>, now: Instant) {
+        idle.retain(|_, entries| {
+            entries.retain(|entry| {
+                now.saturating_duration_since(entry.idle_since) <= UPSTREAM_IDLE_TIMEOUT
+            });
+            !entries.is_empty()
+        });
+    }
+}
+
 struct ProxyRuntime {
     rules: Arc<RwLock<Arc<RuleSet>>>,
     stats: Arc<Stats>,
@@ -77,6 +137,7 @@ struct ProxyRuntime {
     options: ProxyOptions,
     secure_client: TlsConnector,
     insecure_client: TlsConnector,
+    upstream_pool: UpstreamPool,
 }
 
 trait IoStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -126,6 +187,7 @@ impl RunningProxy {
             options,
             secure_client,
             insecure_client,
+            upstream_pool: UpstreamPool::new(),
         });
 
         let runtime = Builder::new_multi_thread()
@@ -464,6 +526,154 @@ async fn handle_connect(
     Ok(())
 }
 
+fn upstream_pool_key(
+    scheme: &str,
+    host: &str,
+    port: u16,
+    sni: Option<&str>,
+    insecure: bool,
+) -> UpstreamKey {
+    if scheme == "https" {
+        UpstreamKey {
+            scheme: "https".to_string(),
+            host: host.to_string(),
+            port,
+            sni: Some(sni.unwrap_or(host).to_string()),
+            insecure,
+        }
+    } else {
+        UpstreamKey {
+            scheme: scheme.to_string(),
+            host: host.to_string(),
+            port,
+            sni: None,
+            insecure: false,
+        }
+    }
+}
+
+async fn open_upstream_connection(
+    state: &ProxyRuntime,
+    scheme: &str,
+    upstream_host: &str,
+    upstream_port: u16,
+    upstream_sni: Option<&str>,
+    insecure_upstream: bool,
+    timeout_duration: Duration,
+) -> std::result::Result<Box<dyn IoStream>, (String, u16, &'static str)> {
+    let tcp = match timeout(
+        timeout_duration,
+        TcpStream::connect((upstream_host, upstream_port)),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(error)) => {
+            return Err((
+                format!("无法连接上游 {upstream_host}:{upstream_port}: {error}"),
+                502,
+                "Bad Gateway",
+            ));
+        }
+        Err(_) => {
+            return Err((
+                format!("连接上游 {upstream_host}:{upstream_port} 超时"),
+                504,
+                "Gateway Timeout",
+            ));
+        }
+    };
+    if scheme == "https" {
+        let connector = if insecure_upstream {
+            &state.insecure_client
+        } else {
+            &state.secure_client
+        };
+        let server_name_text = upstream_sni.unwrap_or(upstream_host);
+        let server_name = match ServerName::try_from(server_name_text.to_string()) {
+            Ok(name) => name,
+            Err(error) => {
+                return Err((
+                    format!("无效的上游 TLS 主机名 `{server_name_text}`: {error}"),
+                    502,
+                    "Bad Gateway",
+                ));
+            }
+        };
+        let tls_stream = match timeout(timeout_duration, connector.connect(server_name, tcp)).await {
+            Ok(Ok(tls)) => tls,
+            Ok(Err(error)) => {
+                return Err((
+                    format!("连接上游 TLS `{server_name_text}` 失败: {error}"),
+                    502,
+                    "Bad Gateway",
+                ));
+            }
+            Err(_) => {
+                return Err((
+                    format!("上游 TLS 握手超时: {server_name_text}"),
+                    504,
+                    "Gateway Timeout",
+                ));
+            }
+        };
+        Ok(Box::new(tls_stream))
+    } else {
+        Ok(Box::new(tcp))
+    }
+}
+
+async fn send_upstream_request(
+    upstream: &mut Box<dyn IoStream>,
+    outbound: &[u8],
+    pending_upgrade_bytes: &[u8],
+    timeout_duration: Duration,
+    upstream_host: &str,
+    upstream_port: u16,
+    first: &mut [u8],
+) -> std::result::Result<usize, (String, u16, &'static str)> {
+    if let Err(error) = upstream.write_all(outbound).await {
+        return Err((
+            format!("向上游发送请求失败: {error}"),
+            502,
+            "Bad Gateway",
+        ));
+    }
+    if let Err(error) = upstream.flush().await {
+        return Err((format!("刷新上游连接失败: {error}"), 502, "Bad Gateway"));
+    }
+    if !pending_upgrade_bytes.is_empty() {
+        if let Err(error) = upstream.write_all(pending_upgrade_bytes).await {
+            return Err((
+                format!("发送 WebSocket 升级初始数据失败: {error}"),
+                502,
+                "Bad Gateway",
+            ));
+        }
+        if let Err(error) = upstream.flush().await {
+            return Err((
+                format!("刷新 WebSocket 升级初始数据失败: {error}"),
+                502,
+                "Bad Gateway",
+            ));
+        }
+    }
+    match timeout(timeout_duration, upstream.read(first)).await {
+        Ok(Ok(0)) => Err(("上游返回了空响应".to_string(), 502, "Bad Gateway")),
+        Ok(Ok(read)) => Ok(read),
+        Ok(Err(error)) => Err((
+            format!("读取上游响应失败: {error}"),
+            502,
+            "Bad Gateway",
+        )),
+        Err(_) => Err((
+            format!("等待上游响应超时: {upstream_host}:{upstream_port}"),
+            504,
+            "Gateway Timeout",
+        )),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_http_exchange<S>(
     stream: &mut S,
@@ -719,6 +929,15 @@ where
         (body, Vec::new())
     };
 
+    let timeout_duration = Duration::from_millis(state.options.timeout_ms);
+    let try_upstream_reuse = allow_local_keep_alive && !websocket_upgrade;
+    let upstream_key = upstream_pool_key(
+        &target.scheme,
+        &upstream_host,
+        upstream_port,
+        upstream_sni.as_deref(),
+        insecure_upstream,
+    );
     let outbound = build_upstream_request(
         head,
         &target,
@@ -727,233 +946,80 @@ where
         &body,
         &request_header_edits,
         websocket_upgrade,
+        try_upstream_reuse,
     );
-    let timeout_duration = Duration::from_millis(state.options.timeout_ms);
-    let tcp = match timeout(
-        timeout_duration,
-        TcpStream::connect((upstream_host.as_str(), upstream_port)),
-    )
-    .await
-    {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(error)) => {
-            return upstream_failure(
-                stream,
-                state,
-                &method,
-                &target.host,
-                &log_path,
-                &action_label,
-                rule_id,
-                started,
-                format!("无法连接上游 {upstream_host}:{upstream_port}: {error}"),
-                502,
-                "Bad Gateway",
-            )
-            .await;
-        }
-        Err(_) => {
-            return upstream_failure(
-                stream,
-                state,
-                &method,
-                &target.host,
-                &log_path,
-                &action_label,
-                rule_id,
-                started,
-                format!("连接上游 {upstream_host}:{upstream_port} 超时"),
-                504,
-                "Gateway Timeout",
-            )
-            .await;
-        }
-    };
-
-    let mut upstream: Box<dyn IoStream> = if target.scheme == "https" {
-        let connector = if insecure_upstream {
-            &state.insecure_client
-        } else {
-            &state.secure_client
-        };
-        let server_name_text = upstream_sni.as_deref().unwrap_or(&upstream_host);
-        let server_name = match ServerName::try_from(server_name_text.to_string()) {
-            Ok(name) => name,
-            Err(error) => {
-                return upstream_failure(
-                    stream,
-                    state,
-                    &method,
-                    &target.host,
-                    &log_path,
-                    &action_label,
-                    rule_id,
-                    started,
-                    format!("无效的上游 TLS 主机名 `{server_name_text}`: {error}"),
-                    502,
-                    "Bad Gateway",
-                )
-                .await;
-            }
-        };
-        let tls_stream = match timeout(timeout_duration, connector.connect(server_name, tcp)).await
-        {
-            Ok(Ok(tls)) => tls,
-            Ok(Err(error)) => {
-                return upstream_failure(
-                    stream,
-                    state,
-                    &method,
-                    &target.host,
-                    &log_path,
-                    &action_label,
-                    rule_id,
-                    started,
-                    format!("连接上游 TLS `{server_name_text}` 失败: {error}"),
-                    502,
-                    "Bad Gateway",
-                )
-                .await;
-            }
-            Err(_) => {
-                return upstream_failure(
-                    stream,
-                    state,
-                    &method,
-                    &target.host,
-                    &log_path,
-                    &action_label,
-                    rule_id,
-                    started,
-                    format!("上游 TLS 握手超时: {server_name_text}"),
-                    504,
-                    "Gateway Timeout",
-                )
-                .await;
-            }
-        };
-        Box::new(tls_stream)
+    let mut pooled = if try_upstream_reuse {
+        state.upstream_pool.take(&upstream_key, Instant::now())
     } else {
-        Box::new(tcp)
+        None
     };
-
-    if let Err(error) = upstream.write_all(&outbound).await {
-        return upstream_failure(
-            stream,
-            state,
-            &method,
-            &target.host,
-            &log_path,
-            &action_label,
-            rule_id,
-            started,
-            format!("向上游发送请求失败: {error}"),
-            502,
-            "Bad Gateway",
-        )
-        .await;
-    }
-    if let Err(error) = upstream.flush().await {
-        return upstream_failure(
-            stream,
-            state,
-            &method,
-            &target.host,
-            &log_path,
-            &action_label,
-            rule_id,
-            started,
-            format!("刷新上游连接失败: {error}"),
-            502,
-            "Bad Gateway",
-        )
-        .await;
-    }
-    if !pending_upgrade_bytes.is_empty() {
-        if let Err(error) = upstream.write_all(&pending_upgrade_bytes).await {
-            return upstream_failure(
-                stream,
-                state,
-                &method,
-                &target.host,
-                &log_path,
-                &action_label,
-                rule_id,
-                started,
-                format!("发送 WebSocket 升级初始数据失败: {error}"),
-                502,
-                "Bad Gateway",
-            )
-            .await;
-        }
-        if let Err(error) = upstream.flush().await {
-            return upstream_failure(
-                stream,
-                state,
-                &method,
-                &target.host,
-                &log_path,
-                &action_label,
-                rule_id,
-                started,
-                format!("刷新 WebSocket 升级初始数据失败: {error}"),
-                502,
-                "Bad Gateway",
-            )
-            .await;
-        }
-    }
-
     let mut first = vec![0u8; 16 * 1024];
-    let first_len = match timeout(timeout_duration, upstream.read(&mut first)).await {
-        Ok(Ok(0)) => {
-            return upstream_failure(
-                stream,
+    let (mut upstream, first_len) = loop {
+        let from_pool = pooled.is_some();
+        let mut candidate = match pooled.take() {
+            Some(stream) => stream,
+            None => match open_upstream_connection(
                 state,
-                &method,
-                &target.host,
-                &log_path,
-                &action_label,
-                rule_id,
-                started,
-                "上游返回了空响应".to_string(),
-                502,
-                "Bad Gateway",
+                &target.scheme,
+                &upstream_host,
+                upstream_port,
+                upstream_sni.as_deref(),
+                insecure_upstream,
+                timeout_duration,
             )
-            .await;
-        }
-        Ok(Ok(read)) => read,
-        Ok(Err(error)) => {
-            return upstream_failure(
-                stream,
-                state,
-                &method,
-                &target.host,
-                &log_path,
-                &action_label,
-                rule_id,
-                started,
-                format!("读取上游响应失败: {error}"),
-                502,
-                "Bad Gateway",
-            )
-            .await;
-        }
-        Err(_) => {
-            return upstream_failure(
-                stream,
-                state,
-                &method,
-                &target.host,
-                &log_path,
-                &action_label,
-                rule_id,
-                started,
-                format!("等待上游响应超时: {upstream_host}:{upstream_port}"),
-                504,
-                "Gateway Timeout",
-            )
-            .await;
+            .await
+            {
+                Ok(stream) => stream,
+                Err((message, status, reason)) => {
+                    return upstream_failure(
+                        stream,
+                        state,
+                        &method,
+                        &target.host,
+                        &log_path,
+                        &action_label,
+                        rule_id,
+                        started,
+                        message,
+                        status,
+                        reason,
+                    )
+                    .await;
+                }
+            },
+        };
+        match send_upstream_request(
+            &mut candidate,
+            &outbound,
+            &pending_upgrade_bytes,
+            timeout_duration,
+            &upstream_host,
+            upstream_port,
+            &mut first,
+        )
+        .await
+        {
+            Ok(first_len) => break (candidate, first_len),
+            Err((message, status, reason)) => {
+                drop(candidate);
+                if from_pool {
+                    continue;
+                }
+                return upstream_failure(
+                    stream,
+                    state,
+                    &method,
+                    &target.host,
+                    &log_path,
+                    &action_label,
+                    rule_id,
+                    started,
+                    message,
+                    status,
+                    reason,
+                )
+                .await;
+            }
         }
     };
     let upstream_status = parse_status_code(&first[..first_len]);
@@ -962,8 +1028,8 @@ where
     // When the client is eligible and the complete upstream head is already in the first read,
     // keep the client connection alive by framing the response ourselves: forward exactly
     // Content-Length bytes, relay upstream chunked framing through its terminal trailer, or
-    // convert a close-delimited body to chunked framing up to upstream EOF. The upstream
-    // connection is still dropped after each forwarded response.
+    // convert a close-delimited body to chunked framing up to upstream EOF. A clean fixed-length
+    // response from a persistent HTTP/1.1 upstream may return that connection to the idle pool.
     if allow_local_keep_alive
         && !websocket_upgrade
         && let Some(head_end) = header_end(&first[..first_len])
@@ -1004,15 +1070,25 @@ where
             }
             ForwardedResponseReuse::Chunked => {
                 write_chunked_response_body(stream, &mut upstream, &head, body_prefix).await
+                    .map(|written| (written, false))
             }
             ForwardedResponseReuse::CloseDelimited => {
                 write_reframed_chunked_response_body(stream, &mut upstream, &head, body_prefix)
                     .await
+                    .map(|written| (written, false))
             }
         };
         match relay {
-            Ok(written_bytes) => {
+            Ok((written_bytes, upstream_clean)) => {
                 let _ = stream.flush().await;
+                if upstream_clean
+                    && try_upstream_reuse
+                    && response_allows_upstream_keep_alive(raw_head)
+                {
+                    state
+                        .upstream_pool
+                        .put(upstream_key.clone(), upstream, Instant::now());
+                }
                 *keep_alive = true;
                 record_traffic(
                     &state.stats,
@@ -1306,6 +1382,44 @@ fn reusable_forwarded_response(raw_head: &[u8]) -> Option<ForwardedResponseReuse
     None
 }
 
+fn response_allows_upstream_keep_alive(raw_head: &[u8]) -> bool {
+    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut response = httparse::Response::new(&mut headers);
+    if !matches!(response.parse(raw_head), Ok(httparse::Status::Complete(_)))
+        || response.version != Some(1)
+    {
+        return false;
+    }
+    let Some(status) = response.code else {
+        return false;
+    };
+    if !(200..=599).contains(&status) {
+        return false;
+    }
+    for header in response
+        .headers
+        .iter()
+        .filter(|header| !header.name.is_empty())
+    {
+        if !header.name.eq_ignore_ascii_case("connection")
+            && !header.name.eq_ignore_ascii_case("proxy-connection")
+        {
+            continue;
+        }
+        let Ok(value) = std::str::from_utf8(header.value) else {
+            return false;
+        };
+        if value
+            .split(',')
+            .map(|token| token.trim())
+            .any(|token| !token.is_empty() && !token.eq_ignore_ascii_case("keep-alive"))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn rewrite_keep_alive_response_head(
     raw_head: &[u8],
     user_edits: &BTreeMap<String, Option<String>>,
@@ -1570,11 +1684,12 @@ async fn write_fixed_response_body<S>(
     head: &[u8],
     body_prefix: &[u8],
     body_len: u64,
-) -> std::result::Result<u64, (u64, String)>
+) -> std::result::Result<(u64, bool), (u64, String)>
 where
     S: AsyncWrite + Unpin,
 {
     let mut written = 0u64;
+    let mut clean = (body_prefix.len() as u64) <= body_len;
     if let Err(error) = stream.write_all(head).await {
         return Err((written, format!("向客户端写入响应头失败: {error}")));
     }
@@ -1603,13 +1718,16 @@ where
             }
         };
         let take = usize::try_from((read as u64).min(remaining)).unwrap_or(read);
+        if take < read {
+            clean = false;
+        }
         if let Err(error) = stream.write_all(&buffer[..take]).await {
             return Err((written, format!("向客户端写入响应体失败: {error}")));
         }
         written = written.saturating_add(take as u64);
         remaining -= take as u64;
     }
-    Ok(written)
+    Ok((written, clean))
 }
 
 async fn relay_response_or_upgrade<S>(
@@ -1735,6 +1853,7 @@ fn build_upstream_request(
     body: &BufferedRequestBody,
     header_edits: &BTreeMap<String, Option<String>>,
     websocket_upgrade: bool,
+    upstream_keep_alive: bool,
 ) -> Vec<u8> {
     let host_header = host_header_value(upstream_host, upstream_port, &target.scheme);
     let body_bytes = &body.bytes;
@@ -1768,6 +1887,8 @@ fn build_upstream_request(
     }
     let connection = if websocket_upgrade {
         "Upgrade"
+    } else if upstream_keep_alive {
+        "keep-alive"
     } else {
         "close"
     };
@@ -2566,6 +2687,27 @@ mod tests {
             decoded.extend_from_slice(&raw[position..data_end]);
             position = data_end + 2;
         }
+    }
+
+    fn read_fixed_response(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let head_text = String::from_utf8(head).unwrap();
+        let length = head_text
+            .split("\r\n")
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap();
+        let mut body = vec![0u8; length];
+        stream.read_exact(&mut body).unwrap();
+        (head_text, body)
     }
 
     #[test]
@@ -3847,11 +3989,11 @@ mod tests {
         assert_eq!(first_body, b"hello world");
         let upstream_request = origin_thread.join().unwrap();
         assert!(
-            upstream_request.contains("\r\nConnection: close\r\n"),
+            upstream_request.contains("\r\nConnection: keep-alive\r\n"),
             "{upstream_request}"
         );
         assert!(
-            !upstream_request.contains("keep-alive"),
+            !upstream_request.contains("\r\nConnection: close\r\n"),
             "{upstream_request}"
         );
 
@@ -4102,11 +4244,11 @@ mod tests {
         );
         let upstream_request = origin_thread.join().unwrap();
         assert!(
-            upstream_request.contains("\r\nConnection: close\r\n"),
+            upstream_request.contains("\r\nConnection: keep-alive\r\n"),
             "{upstream_request}"
         );
         assert!(
-            !upstream_request.contains("keep-alive"),
+            !upstream_request.contains("\r\nConnection: close\r\n"),
             "{upstream_request}"
         );
 
@@ -4388,11 +4530,11 @@ mod tests {
         );
         let upstream_request = origin_thread.join().unwrap();
         assert!(
-            upstream_request.contains("\r\nConnection: close\r\n"),
+            upstream_request.contains("\r\nConnection: keep-alive\r\n"),
             "{upstream_request}"
         );
         assert!(
-            !upstream_request.contains("keep-alive"),
+            !upstream_request.contains("\r\nConnection: close\r\n"),
             "{upstream_request}"
         );
 
@@ -4431,6 +4573,322 @@ mod tests {
             forwarded.bytes,
             (first_head.len() + first_wire_body.len()) as u64
         );
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn upstream_response_keep_alive_requires_http11_and_only_keep_alive_connection_tokens() {
+        for valid in [
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n".as_slice(),
+            b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nConnection: Keep-Alive\r\nProxy-Connection: keep-alive\r\n\r\n"
+                .as_slice(),
+        ] {
+            assert!(response_allows_upstream_keep_alive(valid), "{valid:?}");
+        }
+        for invalid in [
+            "HTTP/1.0 200 OK\r\nContent-Length: 4\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nProxy-Connection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nConnection: keep-alive, Upgrade\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nConnection: keep-alive, close\r\n\r\n",
+            "HTTP/1.1 101 Switching Protocols\r\n\r\n",
+            "HTTP/1.1 100 Continue\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n",
+        ] {
+            assert!(
+                !response_allows_upstream_keep_alive(invalid.as_bytes()),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn upstream_pool_enforces_expiry_key_isolation_and_bounds() {
+        body_test_runtime().block_on(async {
+            fn boxed_duplex() -> Box<dyn IoStream> {
+                let (client, _peer) = tokio::io::duplex(8);
+                Box::new(client)
+            }
+            fn key(host: &str) -> UpstreamKey {
+                UpstreamKey {
+                    scheme: "http".into(),
+                    host: host.into(),
+                    port: 80,
+                    sni: None,
+                    insecure: false,
+                }
+            }
+            assert_ne!(
+                upstream_pool_key("https", "origin.test", 443, Some("a.test"), false),
+                upstream_pool_key("https", "origin.test", 443, Some("b.test"), false)
+            );
+            assert_ne!(
+                upstream_pool_key("https", "origin.test", 443, None, false),
+                upstream_pool_key("https", "origin.test", 443, None, true)
+            );
+            assert_eq!(
+                upstream_pool_key("http", "origin.test", 80, Some("ignored.test"), true),
+                upstream_pool_key("http", "origin.test", 80, None, false)
+            );
+
+            let pool = UpstreamPool::new();
+            let now = Instant::now();
+            pool.put(key("a"), boxed_duplex(), now);
+            assert!(pool.take(&key("b"), now).is_none());
+            assert!(pool.take(&key("a"), now + Duration::from_secs(1)).is_some());
+            assert!(pool.take(&key("a"), now + Duration::from_secs(1)).is_none());
+
+            pool.put(key("expired"), boxed_duplex(), now);
+            assert!(
+                pool.take(
+                    &key("expired"),
+                    now + UPSTREAM_IDLE_TIMEOUT + Duration::from_millis(1)
+                )
+                .is_none()
+            );
+
+            for _ in 0..UPSTREAM_IDLE_MAX_PER_KEY + 2 {
+                pool.put(key("capped"), boxed_duplex(), now);
+            }
+            let mut capped = 0usize;
+            while pool.take(&key("capped"), now).is_some() {
+                capped += 1;
+            }
+            assert_eq!(capped, UPSTREAM_IDLE_MAX_PER_KEY);
+
+            for i in 0..UPSTREAM_IDLE_MAX_TOTAL {
+                pool.put(key(&format!("host-{i}")), boxed_duplex(), now);
+            }
+            pool.put(key("overflow"), boxed_duplex(), now);
+            let mut total = 0usize;
+            for i in 0..UPSTREAM_IDLE_MAX_TOTAL {
+                if pool.take(&key(&format!("host-{i}")), now).is_some() {
+                    total += 1;
+                }
+            }
+            assert_eq!(total, UPSTREAM_IDLE_MAX_TOTAL);
+            assert!(pool.take(&key("overflow"), now).is_none());
+        });
+    }
+
+    #[test]
+    fn upstream_pool_reuses_persistent_fixed_length_connection() {
+        let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_thread = thread::spawn(move || {
+            let (mut socket, _) = origin.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let mut requests = Vec::new();
+            for (index, body) in ["first", "second"].into_iter().enumerate() {
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = socket.read(&mut buffer).unwrap();
+                    assert!(read > 0, "origin closed before request {index}");
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                requests.push(String::from_utf8(request).unwrap());
+                let connection = if index == 0 {
+                    ""
+                } else {
+                    "Connection: close\r\n"
+                };
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{connection}\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap();
+                socket.flush().unwrap();
+            }
+            requests
+        });
+
+        let config = test_config(vec![rule(
+            "upstream-reuse",
+            "origin.test",
+            ".*",
+            Action::RewriteHost {
+                host: "127.0.0.1".into(),
+                port: Some(origin_port),
+                sni: None,
+                insecure: false,
+                request_headers: BTreeMap::new(),
+                response_headers: BTreeMap::new(),
+            },
+        )]);
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        let mut client = std::net::TcpStream::connect(proxy.local_addr()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+
+        client
+            .write_all(
+                b"GET http://origin.test/one HTTP/1.1\r\nHost: origin.test\r\nConnection: keep-alive\r\n\r\n",
+            )
+            .unwrap();
+        client.flush().unwrap();
+        let (first_head, first_body) = read_fixed_response(&mut client);
+        assert_eq!(
+            first_head.matches("Connection: keep-alive").count(),
+            1,
+            "{first_head}"
+        );
+        assert_eq!(first_body, b"first");
+
+        client
+            .write_all(
+                b"GET http://origin.test/two HTTP/1.1\r\nHost: origin.test\r\nConnection: keep-alive\r\n\r\n",
+            )
+            .unwrap();
+        client.flush().unwrap();
+        let (second_head, second_body) = read_fixed_response(&mut client);
+        assert_eq!(
+            second_head.matches("Connection: keep-alive").count(),
+            1,
+            "{second_head}"
+        );
+        assert_eq!(second_body, b"second");
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        let mut tail = Vec::new();
+        client.read_to_end(&mut tail).unwrap();
+        assert!(tail.is_empty());
+
+        let requests = origin_thread.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert!(
+                request.contains("\r\nConnection: keep-alive\r\n"),
+                "{request}"
+            );
+            assert!(
+                !request.contains("\r\nConnection: close\r\n"),
+                "{request}"
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 2);
+        assert_eq!(snapshot.forwarded, 2);
+        assert_eq!(snapshot.failed, 0);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn upstream_pool_retries_stale_idle_connection_once() {
+        let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_thread = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (index, body) in ["first", "second"].into_iter().enumerate() {
+                let (mut socket, _) = origin.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(8)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = socket.read(&mut buffer).unwrap();
+                    assert!(read > 0, "origin closed before request {index}");
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                requests.push(String::from_utf8(request).unwrap());
+                let connection = if index == 0 {
+                    ""
+                } else {
+                    "Connection: close\r\n"
+                };
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{connection}\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap();
+                socket.flush().unwrap();
+            }
+            requests
+        });
+
+        let config = test_config(vec![rule(
+            "upstream-stale-retry",
+            "origin.test",
+            ".*",
+            Action::RewriteHost {
+                host: "127.0.0.1".into(),
+                port: Some(origin_port),
+                sni: None,
+                insecure: false,
+                request_headers: BTreeMap::new(),
+                response_headers: BTreeMap::new(),
+            },
+        )]);
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        let mut client = std::net::TcpStream::connect(proxy.local_addr()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+
+        client
+            .write_all(
+                b"GET http://origin.test/one HTTP/1.1\r\nHost: origin.test\r\nConnection: keep-alive\r\n\r\n",
+            )
+            .unwrap();
+        client.flush().unwrap();
+        let (_, first_body) = read_fixed_response(&mut client);
+        assert_eq!(first_body, b"first");
+
+        client
+            .write_all(
+                b"GET http://origin.test/two HTTP/1.1\r\nHost: origin.test\r\nConnection: keep-alive\r\n\r\n",
+            )
+            .unwrap();
+        client.flush().unwrap();
+        let (_, second_body) = read_fixed_response(&mut client);
+        assert_eq!(second_body, b"second");
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        let mut tail = Vec::new();
+        client.read_to_end(&mut tail).unwrap();
+        assert!(tail.is_empty());
+
+        let requests = origin_thread.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert!(
+                request.contains("\r\nConnection: keep-alive\r\n"),
+                "{request}"
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 2);
+        assert_eq!(snapshot.forwarded, 2);
+        assert_eq!(snapshot.failed, 0);
         let _ = fs::remove_dir_all(home);
     }
 }
