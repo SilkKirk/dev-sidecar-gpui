@@ -8,7 +8,7 @@
 
 > 这是一个可编译、可运行、可持续演进的**原生重写基线（MVP）**，不是对上游所有插件和平台能力的逐行等价移植。完整的迁移对照与边界见[迁移说明](docs/MIGRATION.md)。
 >
-> 下面描述的是 `main` 分支的最新源码；已发布的 `v0.3.1` 已包含“开发工具”代理配置、网络诊断（含地区 DoH 回退）、chunked 请求体与 `rewrite_host` 头改写支持，但不包含 `main` 上后续新增的 WebSocket 升级穿透与 npm / pip 包源预设切换。
+> 下面描述的是 `main` 分支的最新源码；已发布的 `v0.3.1` 已包含“开发工具”代理配置、网络诊断（含地区 DoH 回退）、chunked 请求体与 `rewrite_host` 头改写支持，但不包含 `main` 上后续新增的 WebSocket 升级穿透、npm / pip 包源预设切换与规则安全审计。
 
 ## 为什么是 Rust + GPUI
 
@@ -23,7 +23,7 @@
 
 ## 已实现的能力
 
-- **规则引擎**：精确、通配（`*.example.com`）和正则主机匹配；路径正则；按配置顺序首个命中的启用规则生效；规则可在界面中开关并即时热更新。
+- **规则引擎与安全审计**：精确、通配（`*.example.com`）和正则主机匹配；路径正则；按配置顺序首个命中的启用规则生效；规则可在界面中开关并即时热更新。“代理规则”页只读提示全主机非 `pass` 规则的宽泛 TLS 拦截风险、`rewrite_host.insecure = true` 的上游校验关闭，以及被更靠前同范围规则遮蔽的不可达规则。
 - **本地代理**：单端口同时处理普通 HTTP 代理请求与 HTTPS `CONNECT`；上游超时、错误映射与响应流式转发。
 - **有界 chunked 请求体**：普通 HTTP 或按需解密的 HTTPS 转发请求支持 `Transfer-Encoding: chunked`（含分块扩展与 trailers），解码后受 `max_request_body_bytes` 限制并向上游改发准确的 `Content-Length`；支持转发请求的 `Expect: 100-continue`。
 - **`rewrite_host` 请求/响应头改写**：可选静态映射设置新值或删除已有头值，支持覆盖用户代理、补充自定义头或移除敏感请求头；头名/值经过 token 与 CR/LF 注入校验，Host、Content-Length、Transfer-Encoding、Connection 等帧/逐跳头不可修改，响应正文继续流式转发。
@@ -48,7 +48,7 @@
 应用采用深色三栏工作台：左侧导航，顶部显示运行状态和启动/停止按钮，右侧是可滚动的页面内容。
 
 - **总览**：运行状态、监听地址、已启用规则数、请求计数、最近 5 条流量和核心能力说明。
-- **代理规则**：查看每条规则的 host/path、动作详情和启用状态，点击开关即时生效。
+- **代理规则**：查看每条规则的 host/path、动作详情和启用状态，点击开关即时生效；存在全主机拦截、不安全上游或规则遮蔽时显示只读审计面板与对应规则 ID。
 - **流量日志**：按时间倒序展示方法、主机、路径、动作、状态码、耗时和流量，可清空列表或打开日志目录。
 - **证书中心**：根证书状态与指纹、证书/私钥路径、安装/重新生成/打开目录，以及“可能被解密的 HTTPS 主机模式”列表。
 - **系统与设置**：系统代理状态与设置/恢复按钮，监听端口步进器，HTTPS 解密、上游证书校验、自动系统代理开关，绕过列表。
@@ -225,6 +225,7 @@ GPUI 依赖通过 crates.io 的 `gpui = "0.3.0"` 与 `gpui_platform = "0.3.0"` �
 
 - 默认配置可解析并通过校验；非法端口、重复规则 ID 被拒绝；
 - 主机通配/正则、路径匹配、规则顺序、停用规则；
+- 规则审计：默认规则零误报；通配全主机与常见全匹配正则仅对启用的非 `pass` 动作报警；`pass`/停用/限定子域不误报；`rewrite_host.insecure` 报警；仅更晚且同 host、同路径范围的启用重复规则被标为遮蔽，停用前项、不同路径或仅近似正则不误报，运行时仍由首条规则命中。
 - CA 生成、持久化重载、指纹稳定性、叶证书缓存与重置；
 - 统计计数与 JSONL 落盘；
 - 通过真实本地监听端口验证 HTTP 重定向、Mock、上游主机改写和流量记录；
@@ -240,6 +241,7 @@ CI 日志是测试结果的权威来源。
 
 ### 构建验证记录
 
+- **2026-12-21 · main 规则安全审计迁移（未发布）**：源码提交 `7727d15016ca9c9598645518b9f547be4a7626cc` 的 GitHub Actions run [`50808588826`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50808588826) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **54 passed / 0 failed**，本轮新增 4 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（归档 123,456 字节，SHA-256 `c991311ca33f7754a37985b481cc3f33498ad978a18dd9f164521d7c10451c94`）已回写到提交 `3fb3f379d6ef5e979b39ab3a5b6258f9fc108756`；同轮 `cargo-lock` 产物（归档 SHA-256 `adc4c8ef018755bf9fff61f24a671a1003da55f733d57d979cb87cf278cd14d3`）规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。单元测试确认内置默认规则零误报，全主机通配/常见全匹配正则只在启用的非 `pass` 动作上报警，`rewrite_host.insecure` 被提示，仅可证明同范围的更晚启用规则被标为遮蔽且匹配行为不变；未在本机运行新界面，仅验证 CI 编译测试。
 - **2026-12-21 · main npm/pip 包源预设迁移（未发布）**：源码提交 `99f8775b1d4376391581867fb726304d23760ed0` 的 GitHub Actions run [`50806318812`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50806318812) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **50 passed / 0 failed**，本轮新增 4 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。首轮 run `50805785611` 仅因旧快照迁移结构体字段未读取被 Clippy `-D warnings` 拒绝，随后在迁移时显式校验 v1 版本修复。该成功运行生成的 `formatted-source`（归档 120,626 字节，SHA-256 `58faf12cf8c6841b7c331efc6817708ec62655c1d7d7981be2585feed749e252`）已回写到提交 `4b963812457e5309316a478c27a234895e72fc36`；同轮 `cargo-lock` 产物（归档 SHA-256 `8fb26b942097fbef47c815e30f08e0775dd94e8926f6e496fc1ba732c29ee05f`）规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。临时配置测试覆盖 npm/pip 包源与代理任意顺序共用快照、重复切换、缺失文件创建/恢复、v1 快照迁移及非法 URL 拒绝，均不访问真实用户配置或公网镜像；功能仍在 `main` 开发中，不在已发布的 `v0.3.1` 下载包内，未在本机运行新界面或实测真实 npm/pip 下载。
 - **2026-12-21 · main WebSocket 升级穿透迁移（未发布）**：源码提交 `832400063cabe4a8bd2fa1a8fd711390d4eaff43` 的 GitHub Actions run [`50803322944`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50803322944) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **46 passed / 0 failed**，其中新增 WebSocket 识别/101 回显/非 101 回退测试 3 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（归档 118,224 字节，SHA-256 `f0deec28dc8f2dc6906e16b45f2b973dd23204e94b9e48ac774eec2b4732df38`）已回写到提交 `35c96d7be299252dde69680a94d24671ce782a9c`；同轮 `cargo-lock` 产物（归档 SHA-256 `949c4ea2f23b8357349877992eee18e4531de8f3a65dcc9b59ed86b4e2817b18`）规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。真实本地回环 HTTP 上游验证了升级请求头重建、101 后初始缓冲与双向帧回显、单条 101/Forwarded 统计，以及上游 403 时按普通响应关闭；功能仍在 `main` 开发中，不在已发布的 `v0.3.1` 下载包内，未在本机运行 exe 或对真实 WebSocket 站点实测。
 - **2026-12-21 · v0.3.1**：构建源码提交 `1779ee328112ea1c89ce8fd9b8b09771e0b42763`（标签 `v0.3.1`）的 GitHub Actions run [`50799252499`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50799252499) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **43 passed / 0 failed**，新增 DoH 解析器顺序/固定查询测试 1 项；其他目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。父提交 `846e67d88cf5351cb29fac200b638696543c08a8` 将工作区版本升至 `0.3.1` 并同步地区 DoH 文档，其 run [`50798408052`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50798408052) 全绿；其 `cargo-lock` 产物仅更新 `ds-core`、`ds-gpui` 版本字段并回写为当前构建提交。修复源码提交 `ec8ac678b12cd3d9c8238cbd2ef7f6885dc2b12c` 的 run `50797573132` 也全绿（43 项测试）。Release `v0.3.1` 附件由本次成功运行的 `dev-sidecar-gpui-windows-x64` 产物（Actions 归档 6,860,635 字节，SHA-256 `7f2af010252c6c4655523dbd20fc9b3668feac041ae8be9a3f7e4ef070d3bded`）解压后原样上传并重命名为 `dev-sidecar-gpui-windows-x64.exe`：**17,394,688 字节**，`MZ=0x5A4D`、PE 签名有效、optional-header magic `0x20B`、`subsystem=2`，SHA-256 **`84730dbb832d62e738cf4b75efe8dc128939c0391194a3a1fad81950c433a8f0`**。GitHub Release API 报告附件状态 `uploaded`、大小与 `sha256` 摘要一致；同轮 `formatted-source`（归档 116,702 字节，SHA-256 `e805dd85fe2c134c8a5e9ba1ea1e261b7aa0a908f53179cb09a9ec92224b0d89`）规范化换行后与仓库源码一致，`cargo-lock` 产物规范化换行后与仓库 `Cargo.lock` 一致。修复依据为 v0.3.0 用户实机截图暴露的 Google/Cloudflare DoH 不可达；开发机已直接探测阿里云 `dns.alidns.com`、`doh.pub`、`doh.360.cn` 三个 HTTPS JSON 端点均返回 HTTP 200 与有效响应，TLS 证书分别由 GlobalSign、TrustAsia、WoTrus 签发。用户随后下载并实机运行 v0.3.1 确认修复生效：界面显示 `Rust core v0.3.1`，网络诊断五层全部通过——系统 DNS 2042 ms（`57.155.223.240`）、阿里云公共 DNS DoH 205 ms（`20.205.243.166`）、TCP 2/2 可达（最快 `20.205.243.166` 74 ms；另一地址 106 ms）、TLS 123 ms、GitHub HTTP 200 65 ms，总耗时 2686 ms、整体可达。

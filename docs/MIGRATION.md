@@ -57,6 +57,7 @@
 | WebSocket 升级穿透（HTTP/1.1 Upgrade） | ✅ 已实现（按需 MITM 与转发路径） | 仅标准无请求体 `GET` + `Connection: Upgrade` + 唯一 `Upgrade: websocket`；上游受控升级头，`101` 后双向原始字节，非 101 按普通响应；不解析帧或限制长连接 |
 | 分块请求体（`Transfer-Encoding: chunked`） | ✅ 已实现（有界缓冲） | 支持分块扩展与 trailers；解码后的正文受 `max_request_body_bytes` 限制，向上游改发准确 `Content-Length`；其他传输编码与 TE+CL 冲突明确拒绝 |
 | `rewrite_host` 请求/响应头编辑 | ✅ 已实现（静态键值） | `request_headers` / `response_headers` 可设置或删除头；拒绝 Host、Content-Length、Transfer-Encoding、Connection、Expect、Content-Encoding 等受保护头；响应正文仍流式转发 |
+| 规则安全审计（只读） | ✅ 已实现（规则生态第一增量） | 提示明确全主机模式触发宽泛 TLS 拦截、`rewrite_host.insecure` 与可证明的同范围后项遮蔽；不修改规则，不做完整正则重叠/语言包含分析 |
 | 上游连接池与 keep-alive | ❌ 未实现 | 转发请求强制 `Connection: close`，以吞吐换实现简洁 |
 
 ## 有意为之的设计差异
@@ -77,7 +78,7 @@
 3. **多平台系统代理**：macOS `networksetup`/SCNetworkConfiguration，Linux GNOME/KDE 与 `http_proxy` 环境变量；抽象为平台 trait。
 4. **传输层增强（前三个增量已完成）**：`Transfer-Encoding: chunked` 请求体、`Expect: 100-continue`、`rewrite_host` 静态请求/响应头编辑与按需 MITM WebSocket `101` 双向隧道已实现；普通 HTTP keep-alive、连接池、请求/响应流式复用、HTTP/2/3 Extended CONNECT、WebSocket 帧级检查/空闲超时、跨更多动作的动态/模板头改写仍待后续。
 5. **桌面产品化**：托盘、开机自启、退出确认与系统代理恢复保护、应用图标、代码签名安装包、自动更新（签名校验）。
-6. **规则生态**：导入上游 JSON5 规则的安全转换器（拒绝脚本/SNI 等高风险动作），以及配置校验报告。
+6. **规则生态（第一增量已完成）**：已实现“代理规则”页的只读安全审计，对宽泛全主机 TLS 拦截、`rewrite_host.insecure` 与明确遮蔽给出建议；导入上游 JSON5 规则的安全转换器（拒绝脚本/SNI 等高风险动作）、复杂选择器的重叠/可达性分析、自动修复或规则模板仍待后续。
 
 ## 非目标与声明
 
