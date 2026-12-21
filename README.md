@@ -8,7 +8,7 @@
 
 > 这是一个可编译、可运行、可持续演进的**原生重写基线（MVP）**，不是对上游所有插件和平台能力的逐行等价移植。完整的迁移对照与边界见[迁移说明](docs/MIGRATION.md)。
 >
-> 下面描述的是 `main` 分支的最新源码；当前已发布的 `v0.2.0` 已包含“开发工具”代理配置页面，但不包含 `main` 上后续新增的“网络诊断”、chunked 请求体与 `rewrite_host` 头改写支持。
+> 下面描述的是 `main` 分支的最新源码；已发布的 `v0.3.0` 已包含“开发工具”、网络诊断、chunked 请求体与 `rewrite_host` 头改写支持。
 
 ## 为什么是 Rust + GPUI
 
@@ -90,13 +90,13 @@
 
 ## 下载已发布版本
 
-最新版本：[**DevSidecar GPUI v0.2.0 · Windows x64（开发工具代理配置）**](https://github.com/SilkKirk/dev-sidecar-gpui/releases/tag/v0.2.0)。
+最新版本：[**DevSidecar GPUI v0.3.0 · Windows x64（网络诊断 / chunked / 头改写）**](https://github.com/SilkKirk/dev-sidecar-gpui/releases/tag/v0.3.0)。
 
-直接下载：[`dev-sidecar-gpui-windows-x64.exe`](https://github.com/SilkKirk/dev-sidecar-gpui/releases/download/v0.2.0/dev-sidecar-gpui-windows-x64.exe)（**16,996,864 字节**，无需安装 Rust 或 Node.js，也无需 GitHub 登录）。
+直接下载：[`dev-sidecar-gpui-windows-x64.exe`](https://github.com/SilkKirk/dev-sidecar-gpui/releases/download/v0.3.0/dev-sidecar-gpui-windows-x64.exe)（**17,394,688 字节**，无需安装 Rust 或 Node.js，也无需 GitHub 登录）。
 
-`v0.2.0` 新增 **开发工具** 页，可显式把 Git、npm、pip 的用户级代理配置指向本地边车并安全恢复，同时保留 `v0.1.1` 的无黑窗 GUI 子系统。`v0.1.1` 与存在控制台窗口的 `v0.1.0` 仍保留用于追溯，Windows 用户请下载 `v0.2.0`。
+`v0.3.0` 在 `v0.2.0` 的开发工具代理配置之上，新增 **网络诊断** 页、有界 **chunked 请求体 / `Expect: 100-continue`** 和 `rewrite_host` 静态头改写，并保留无黑窗的 Windows GUI 子系统。`v0.2.0`、`v0.1.1` 与存在控制台窗口的 `v0.1.0` 仍保留用于追溯，Windows 用户请下载 `v0.3.0`。
 
-`v0.2.0` SHA-256：`f2f0bd98488b783d6ba2aea609a82fe196de5092328a1342f5033b832ca92002`。
+`v0.3.0` SHA-256：`c9f2bfa8d13b43354f443e000cbe0fd7666b5fae3a4310a5f463d921b9b1a658`。
 
 > 仓库为公开仓库，Release 附件可直接下载。可执行文件未做代码签名，Windows SmartScreen 可能提示未知发布者；请核对下文 SHA-256。
 
@@ -236,6 +236,7 @@ CI 日志是测试结果的权威来源。
 
 ### 构建验证记录
 
+- **2026-12-21 · v0.3.0**：构建源码提交 `cfe28e3839a723738b601e57c34104d634f7381a`（标签 `v0.3.0`）的 GitHub Actions run [`50793695119`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50793695119) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **42 passed / 0 failed**；其他目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。父提交 `eb67715abd2b3464d647d9a1bb266d132f037fc4` 将工作区版本升至 `0.3.0`，其 run [`50793026944`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50793026944) 全绿；由此生成的 `cargo-lock` 产物仅将 `ds-core`、`ds-gpui` 的版本字段更新为 `0.3.0`，已回写为当前构建提交。Release `v0.3.0` 附件由本次成功运行的 `dev-sidecar-gpui-windows-x64` 产物（Actions 归档 6,860,696 字节，SHA-256 `da3ad2d26aaccca8b9caaee9bed12a679ad9b0add8c07c7c6d11790e6fc0af6d`）解压后原样上传并重命名为 `dev-sidecar-gpui-windows-x64.exe`：**17,394,688 字节**，`MZ=0x5A4D`、PE 签名有效、optional-header magic `0x20B`、`subsystem=2`，SHA-256 **`c9f2bfa8d13b43354f443e000cbe0fd7666b5fae3a4310a5f463d921b9b1a658`**。GitHub Release API 报告附件状态 `uploaded`、大小与 `sha256` 摘要一致；同轮 `formatted-source`（归档 116,415 字节，SHA-256 `238886f23175bc96e1a17d98ab56b64b88bb3bffa203698d9a5f5b22ed5013b8`）规范化换行后与仓库源码一致，`cargo-lock` 产物规范化换行后与仓库 `Cargo.lock` 一致。用户随后下载并实际运行了 `v0.3.0`：界面显示 `Rust core v0.3.0`，网络诊断得到“整体可达”；系统 DNS（16 ms）、TCP 候选（1/1，最快 89 ms）、TLS（119 ms）与 GitHub HTTP（64 ms）通过，但内置 DoH 的 Google 超时（3000 ms）且 Cloudflare 被重置（3107 ms 阶段失败）。这证明新增页面已可运行，同时暴露当前内置 DoH 端点在部分网络不可用，后续需补充可达的备用解析器。
 - **2026-12-21 · main rewrite_host 头改写迁移（未发布）**：源码提交 `6adc7ad0bc38c4e82b88af9994a025f8e95d417a` 的 GitHub Actions run [`50791224183`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50791224183) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` 42 passed / 0 failed，其中新增头改写校验/回环测试 4 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（归档 116,217 字节，SHA-256 `a43b54b3d4be19f949dd9fd583ffbd6e63e483f9000e0bfce7415cc9cc445efa`）已回写到提交 `7583c1458af9465ee5c9f5b727100da0fa4a5620`；同轮 `cargo-lock` 产物规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。该功能仍在 `main` 开发中，不在已发布的 `v0.2.0` 下载包内；未在本机运行可执行文件或通过真实外部站点验证头改写。
 - **2026-12-21 · main chunked 请求体迁移（未发布）**：源码提交 `992007244766f37e1dc0a0abb69e8f48afab11ee` 的 GitHub Actions run [`50787875209`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50787875209) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` 38 passed / 0 failed，其中新增 chunked/Expect 测试 5 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（归档 113,327 字节，SHA-256 `7742a74c78304d9658f69dca95cf70fc604755c28b544d051010742c90484cfa`）已回写到提交 `8cd9178200b3e1b8eb2fb4dae7eeb11249c8b9fc`；同轮 `cargo-lock` 产物规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。该功能仍在 `main` 开发中，不在已发布的 `v0.2.0` 下载包内；未在本机运行可执行文件或对真实外部站点进行 chunked 上传。
 - **2026-12-21 · main 网络诊断迁移（未发布）**：UI 源码提交 `7dcdb24f839c7ec9ea002e93dead49c462612814` 的 GitHub Actions run [`50783818276`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50783818276) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` 33 passed / 0 failed，其中新增网络诊断测试 9 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（归档 110,404 字节，SHA-256 `298dad03ff85a119c456a5f3a209a88a9a23774c0182c39a61af300678534415`）已回写为提交 `03907dc2ced7b76fb0e72977ecad7db8552e8572`；同轮 `cargo-lock` 产物规范化换行后与仓库 `Cargo.lock` 一致，无需提交锁文件变更。本功能尚在 `main` 开发中，不在已发布的 `v0.2.0` 下载包内；未在本机运行对应可执行文件或发起真实网络诊断。
