@@ -471,9 +471,8 @@ impl RuleSet {
             }
 
             if let Action::Redirect { to, .. } = &rule.action
-                && Url::parse(to).is_ok_and(|url| {
-                    !url.username().is_empty() || url.password().is_some()
-                })
+                && Url::parse(to)
+                    .is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
             {
                 findings.push(RuleAuditFinding {
                     rule_id: rule.id.clone(),
@@ -1211,8 +1210,13 @@ mod tests {
             ]),
             BTreeMap::new(),
         );
-        let set = RuleSet::compile(&[sample_rule("credential-headers", "origin.test", ".*", action)])
-            .unwrap();
+        let set = RuleSet::compile(&[sample_rule(
+            "credential-headers",
+            "origin.test",
+            ".*",
+            action,
+        )])
+        .unwrap();
         let findings = set.audit();
         assert_eq!(findings.len(), 1, "{findings:?}");
         let finding = &findings[0];
@@ -1220,7 +1224,11 @@ mod tests {
         assert!(finding.kind.is_security());
         assert_eq!(finding.kind.label(), "静态敏感请求头");
         for expected in ["Authorization", "Cookie", "X-API-Key", "X-Auth-Token"] {
-            assert!(finding.message.contains(expected), "{expected}: {}", finding.message);
+            assert!(
+                finding.message.contains(expected),
+                "{expected}: {}",
+                finding.message
+            );
         }
         assert!(!finding.message.contains("X-Trace"));
         assert!(!finding.message.contains("X-Removed"));
@@ -1233,17 +1241,19 @@ mod tests {
             "Bearer ",
             "trace-safe",
         ] {
-            assert!(!finding.message.contains(secret), "{secret}: {}", finding.message);
+            assert!(
+                !finding.message.contains(secret),
+                "{secret}: {}",
+                finding.message
+            );
         }
 
         let safe = rewrite_action(
-            header_edits(&[
-                ("X-Trace", Some("trace-safe")),
-                ("Authorization", None),
-            ]),
+            header_edits(&[("X-Trace", Some("trace-safe")), ("Authorization", None)]),
             BTreeMap::new(),
         );
-        let set = RuleSet::compile(&[sample_rule("safe-headers", "origin.test", ".*", safe)]).unwrap();
+        let set =
+            RuleSet::compile(&[sample_rule("safe-headers", "origin.test", ".*", safe)]).unwrap();
         assert!(set.audit().is_empty());
     }
 
@@ -1254,9 +1264,13 @@ mod tests {
             status: 302,
             headers: BTreeMap::new(),
         };
-        let set =
-            RuleSet::compile(&[sample_rule("credential-redirect", "origin.test", ".*", action)])
-                .unwrap();
+        let set = RuleSet::compile(&[sample_rule(
+            "credential-redirect",
+            "origin.test",
+            ".*",
+            action,
+        )])
+        .unwrap();
         let findings = set.audit();
         assert_eq!(findings.len(), 1, "{findings:?}");
         let finding = &findings[0];
@@ -1273,8 +1287,8 @@ mod tests {
             status: 302,
             headers: BTreeMap::new(),
         };
-        let set = RuleSet::compile(&[sample_rule("safe-redirect", "origin.test", ".*", safe)])
-            .unwrap();
+        let set =
+            RuleSet::compile(&[sample_rule("safe-redirect", "origin.test", ".*", safe)]).unwrap();
         assert!(set.audit().is_empty());
     }
 }

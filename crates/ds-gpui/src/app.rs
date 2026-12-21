@@ -1281,9 +1281,7 @@ impl DevSidecarApp {
                         RuleAuditKind::CatchAllInterception
                         | RuleAuditKind::InsecureUpstream
                         | RuleAuditKind::SensitiveRequestHeader
-                        | RuleAuditKind::RedirectCredentials => {
-                            (DANGER, DANGER_SOFT)
-                        }
+                        | RuleAuditKind::RedirectCredentials => (DANGER, DANGER_SOFT),
                     };
                     panel = panel.child(
                         div()
