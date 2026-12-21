@@ -56,7 +56,7 @@ DevSidecar GPUI 是用 **Rust + GPUI 0.3.0** 编写的本地开发者代理桌�
 ├─ crates/
 │  ├─ ds-core/                       # 无 GPUI 依赖的代理核心
 │  │  ├─ resources/default-config.json
-│  │  └─ src/{config,rules,proxy,ca,stats,system_proxy,lib}.rs
+│  │  └─ src/{config,rules,proxy,ca,stats,system_proxy,toolchain,lib}.rs
 │  └─ ds-gpui/                       # 原生 GPUI 桌面应用
 │     └─ src/{main,app,theme}.rs
 ├─ docs/{CONFIGURATION,MIGRATION,SECURITY}.md
@@ -85,6 +85,7 @@ DevSidecar GPUI 是用 **Rust + GPUI 0.3.0** 编写的本地开发者代理桌�
 | 根 CA、叶证书、rustls 配置 | `crates/ds-core/src/ca.rs` |
 | 流量计数、最近记录、JSONL 日志 | `crates/ds-core/src/stats.rs` |
 | Windows 用户级系统代理 | `crates/ds-core/src/system_proxy.rs` |
+| Git / npm / pip 用户级代理配置与快照恢复 | `crates/ds-core/src/toolchain.rs` |
 | 窗口入口与最小尺寸 | `crates/ds-gpui/src/main.rs` |
 | 页面、状态、交互、文案 | `crates/ds-gpui/src/app.rs` |
 | 颜色、按钮、标签、卡片、格式工具 | `crates/ds-gpui/src/theme.rs` |
@@ -238,6 +239,16 @@ cargo build --release -p ds-gpui
   `0.0.0.0` 对客户端映射为 `127.0.0.1`。不要加入 PAC 脚本、服务安装或 UAC 提权。
 - 新增平台支持时保持“先记录归属，再修改；恢复失败可见”的原则，并加平台条件编译测试。
 
+### 6.7 开发工具配置（`toolchain.rs`）
+
+- 只管理用户级 Git（`http.proxy`、`https.proxy`）、npm（`proxy`、`https-proxy`）和 pip（`[global] proxy`）的**本地 HTTP 代理**配置。应用必须由用户显式点击触发，不得在启动代理时自动写入；不得修改项目级配置、系统环境变量、注册表或工具信任库。
+- 安全底线：不得关闭 `http.sslVerify`、`strict-ssl` 或任何 TLS 校验，不得自动安装根 CA，不得新增默认软件源/镜像。代理地址必须是带端口的 `http://` 地址，不接受内嵌凭据、路径、查询串、片段或控制字符。
+- Git 只能通过 `Command` 的参数数组调用 `git config --file`，不得拼接 shell；Windows 上的辅助进程使用 `CREATE_NO_WINDOW`。npm/pip 直接编辑文本时必须保留无关键、注释、其他段和既有换行；不得替换整个文件为模板。
+- 每次应用前记录原文快照。恢复只能写回原文（原文件不存在时删除新建文件），且仅在当前内容与本应用写入的内容完全一致或已经等于原文时执行；文件被外部修改时必须报告冲突并拒绝覆盖。损坏或版本/路径不匹配的快照必须显示为异常，不能当作未应用覆盖。
+- 快照位于 `<数据目录>/toolchain/<tool>.json`，可能含原有代理地址的凭据：不得输出原文、写入日志或提交仓库；Unix 上快照文件强制 0600。应用失败或快照保存失败必须回滚目标文件并报告错误。
+- 正常停止代理或退出应用时，只自动恢复状态仍为 `Applied` 的工具配置并报告失败；外部修改或失败留下的配置由 UI 可见地提示。修改端口后不得认为旧端口自动更新，必须重新应用。
+- 测试只能使用临时目录和临时配置路径（Git 用 `git config --file` 指向临时文件），绝不能读取或改写测试机真实的 `~/.gitconfig`、`~/.npmrc`、pip 配置或快照。
+
 ## 7. GPUI 界面规范
 
 - `gpui` 与 `gpui_platform` 必须保持相同版本（当前 `0.3.0`），由 `Cargo.lock` 锁定。
@@ -262,7 +273,7 @@ cargo build --release -p ds-gpui
   为不存在或失败的启动提供可读错误。
 - UI 文案使用中文、简短、面向结果；不要通过文案承诺未实现的上游功能。
 
-当前六个页面：总览、代理规则、流量日志、证书中心、系统与设置、关于与迁移。
+当前七个页面：总览、代理规则、流量日志、证书中心、系统与设置、开发工具、关于与迁移。
 “已实现/未迁移”列表必须与 `docs/MIGRATION.md` 及真实代码一致。
 
 ## 8. 测试规范
@@ -279,7 +290,7 @@ cargo build --release -p ds-gpui
 - 网络集成测试必须设置读超时和整体超时，失败时能退出而不是拖满 job 时限。
 - 代理测试至少覆盖：重定向/Mock/上游改写、HTTPS MITM 端到端、CA 持久化与重置、规则非法正则、
   停用规则、配置默认值与错误校验、统计与日志格式。
-- 当前基线（v0.1.1）为 16 项 `ds-core` 测试全部通过。新增测试后更新相关文档中的基线数字，
+- 当前 `main` 基线（工具链迁移后）为 24 项 `ds-core` 测试全部通过（`v0.1.1` 发布基线为 16 项）。新增测试后更新相关文档中的基线数字，
   但不得把历史记录中的旧 run ID/旧哈希伪造成当前结果。
 - **CI 是测试结果的唯一权威**；不得在本地伪造“已运行”输出。
 

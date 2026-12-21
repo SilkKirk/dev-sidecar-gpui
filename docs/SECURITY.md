@@ -55,6 +55,18 @@ Windows 上应用通过 HKCU `Internet Settings` 写入 `ProxyEnable`、`ProxySe
 
 本项目不修改 WinHTTP 机器级代理，也不接管其他代理软件（如 Clash）的设置；与其他代理同时使用时请自行避免冲突。
 
+## 开发工具代理配置与快照
+
+“开发工具”页对 Git、npm、pip 的改动是显式的用户级配置写入，不是代理启动时的隐式副作用：
+
+- 只在用户点击应用且本地代理正在运行时写入对应工具的默认用户级配置文件（Git、npm、pip），不会写项目文件、系统环境变量或 Windows 注册表，也不会修改工具信任库。
+- 不会关闭 `http.sslVerify`、`strict-ssl` 或其他 TLS 证书校验，不会新增公共软件源/镜像。若命中本应用的 HTTPS 拦截规则，工具需要自行信任 `ca/root-ca.crt`，否则会报证书错误；默认未命中规则的工具流量仍只走 CONNECT 隧道。
+- 应用前的配置原文保存在 `%USERPROFILE%\.dev-sidecar\toolchain\*.json`（或 `DEVSIDECAR_HOME` 指定的数据目录）。这些快照可能包含原有代理地址中的用户名、密码或令牌。它们与根证书私钥同属本机敏感数据：不要提交到仓库、粘贴到 issue 或分享整个数据目录。
+- 恢复需要当前配置文件仍与本应用写入的内容完全一致；若文件在应用后被外部修改，恢复和应用会拒绝覆盖并提示检查。该保护用于避免冲掉用户新增的凭据或其他工具写入的设置。
+- 正常停止代理或退出应用时会尝试还原仍归本应用管理的工具配置，失败会在界面提示。异常退出（崩溃、强制结束）可能留下指向 `127.0.0.1:31181` 的 Git/npm/pip 配置；重新打开应用后在“开发工具”页恢复，或手工删除对应文件中的 `http.proxy`/`https.proxy`、`proxy`/`https-proxy`、`[global] proxy`。应用不会在未确认文件归属时自动覆盖它们。
+
+当前只跟随默认用户配置路径（非 Windows 的 pip 位置会读取 `XDG_CONFIG_HOME`），不读取 `GIT_CONFIG_GLOBAL`、`NPM_CONFIG_USERCONFIG`、`PIP_CONFIG_FILE` 等环境变量指定的替代文件；若你通过这些变量使用其他配置，应手工配置代理，不要依赖本页的状态判断。
+
 ## 配置与规则的安全边界
 
 - 只加载本地 `config.json5`；不自动从 URL 拉取规则，也不执行脚本。
@@ -70,4 +82,3 @@ Windows 上应用通过 HKCU `Internet Settings` 写入 `ProxyEnable`、`ProxySe
 ## 构建供应链
 
 源码在本机编写，依赖解析与编译在 GitHub Actions 的 GitHub 托管 `windows-latest` runner 上完成。依赖来自 crates.io；GPUI 使用 crates.io 发布的 `0.3.0`。release 可执行文件当前**没有代码签名**，Windows SmartScreen 可能提示未知发布者；请只使用本仓库 Actions 产物，并核对下载来源。
-
