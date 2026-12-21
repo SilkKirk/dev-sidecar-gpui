@@ -75,6 +75,19 @@
 - `default_timeout_ms` 仍约束 TCP 连接、TLS 握手与首次读取上游响应；升级为 101 后隧道是长连接，不再受该读超时或 `max_request_body_bytes` 限制。停止代理/退出应用会关闭运行时与连接（短 grace period），不保证发送 WebSocket Close 帧。隧道期间不解析业务流量，也不写请求/响应内容日志；隧道结束时只记录一条 `TrafficRecord`，状态为 101、结果 `Forwarded`，字节数包含已写的握手/缓冲与双向隧道字节。
 - 不支持 HTTP/2 Extended CONNECT、非 HTTP/1.1 的升级、`h2c` 等其他 Upgrade 协议，也不对 WebSocket 消息做内容过滤、空闲超时或重连。
 
+### 本地响应的客户端 keep-alive
+
+没有新增配置字段。普通 HTTP 代理连接以及按需 MITM 的 TLS 内层连接现在可以在**成功的本地 Redirect / Block / Mock 响应之后**顺序处理下一个请求；这是客户端到本应用的复用，不是到上游的连接池。只有同时满足以下条件才复用，否则响应仍带 `Connection: close`：
+
+- 请求行版本为 HTTP/1.1，方法为 `GET`；
+- 不含 `Content-Length`、`Transfer-Encoding`、`Expect` 或 `Upgrade` 头；
+- 任一 `Connection` / `Proxy-Connection` 头按逗号拆分后的 token 都不为 `close`（不区分大小写）；只要任一 token 为 `close` 就关闭；
+- 本次读取请求头时客户端还没有附带后续字节（`rest` 为空）。若已收到流水线数据，不尝试复用，避免丢失或错配这些字节。
+
+满足条件时，成功写出的本地响应使用 `Connection: keep-alive` 并仍带准确 `Content-Length`。代理随后在同一连接上等待下一个请求头，每一轮都重新受 `max_header_bytes` 限制、重新匹配规则并单独记录一条流量；两次请求之间的空闲读超时是 `default_timeout_ms`。客户端 EOF、空闲超时、后续请求头格式错误或读取失败都会安静关闭该连接（单条请求本身的错误仍按普通流程处理）。
+
+以下路径不复用并关闭连接：任何转发响应（`rewrite_host`、`pass` 或未命中规则的直连转发，上游请求仍固定 `Connection: close`）、参数/请求体错误、上游失败、`HEAD`/`POST` 等非 GET 方法、HTTP/1.0、带 Upgrade 的请求以及客户端显式 `Connection: close`。WebSocket `101` 仍使用上节的双向隧道，不受此顺序 keep-alive 限制。当前不支持 HTTP 流水线、客户端响应复用以外的普通 HTTP keep-alive、上游连接池或请求/响应全双工复用；一个连接上若先有本地响应再收到转发请求，转发完成后仍会关闭。
+
 ### `system_proxy`
 
 | 字段 | 默认值 | 说明 |

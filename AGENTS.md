@@ -201,9 +201,10 @@ cargo build --release -p ds-gpui
 - 规则在运行中通过 `RwLock<Arc<RuleSet>>` 原子热替换；端口和服务级 TLS 选项需要重启生效。
 - 对命中 `intercept` 的 CONNECT 才用本地 CA 的 `server_config(host)` 做 TLS 终止；
   未命中只建立上游 TCP 隧道。默认只对 CA 签发覆盖匹配主机的叶证书并内存缓存。
-- 当前传输模型是有意简化的 **HTTP/1.1、每客户端连接一个请求**：
+- 当前转发模型是有意简化的 **HTTP/1.1、普通转发每客户端连接一个请求**：
   上游请求强制 `Connection: close`，移除逐跳头；响应首块读取后流式 `copy` 到客户端，
-  **不得把大响应整体读入内存**。禁止悄悄扩大成未经验证的 HTTP/2/长连接实现。
+  **不得把大响应整体读入内存**。禁止悄悄扩大成未经验证的 HTTP/2/上游连接池。仅有两个受控例外：下条本地响应顺序 keep-alive 与 WebSocket `101` 原始双工隧道。
+- 本地成功 Redirect/Block/Mock 的客户端 keep-alive 只在 HTTP/1.1 `GET`、无 `Content-Length`/`Transfer-Encoding`/`Expect`/`Upgrade`、无 `Connection`/`Proxy-Connection` 的 `close` token、且首轮 `rest` 为空时允许；响应必须保持准确 `Content-Length` 与 `Connection: keep-alive`。等待下一请求只能用 `default_timeout_ms` 限制的空闲读，每轮重新执行头限制、规则匹配和独立统计；EOF/超时/畸形后续请求安静关闭。转发响应、错误、HTTP/1.0、其他方法、带体帧头、升级或已缓冲后续字节必须 `Connection: close`，不得支持客户端流水线或把未消费请求体当作下一请求。修改 write_simple_response 默认仍须 close，只有本地成功路径显式选择复用。
 - 请求体上限 `max_request_body_bytes`、请求头上限 `max_header_bytes`、超时 `default_timeout_ms`
   必须对所有新路径生效。当前支持单个 `Transfer-Encoding: chunked` 请求体：必须流式解析分块（含扩展）、
   解码后的正文严格受上限约束并整块缓冲，trailer 有界读取但不转发；上游移除 `Transfer-Encoding`、
@@ -310,7 +311,7 @@ cargo build --release -p ds-gpui
 - 网络集成测试必须设置读超时和整体超时，失败时能退出而不是拖满 job 时限。
 - 代理测试至少覆盖：重定向/Mock/上游改写、HTTPS MITM 端到端、CA 持久化与重置、规则非法正则、
   停用规则、配置默认值与错误校验、统计与日志格式。
-- 当前 `main` 基线（规则安全审计后）为 54 项 `ds-core` 测试全部通过（`v0.2.0` 发布基线为 24 项）。新增测试后更新相关文档中的基线数字，
+- 当前 `main` 基线（本地响应 keep-alive 后）为 56 项 `ds-core` 测试全部通过（`v0.2.0` 发布基线为 24 项）。新增测试后更新相关文档中的基线数字，
   但不得把历史记录中的旧 run ID/旧哈希伪造成当前结果。
 - **CI 是测试结果的唯一权威**；不得在本地伪造“已运行”输出。
 

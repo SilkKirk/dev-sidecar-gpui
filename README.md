@@ -8,7 +8,7 @@
 
 > 这是一个可编译、可运行、可持续演进的**原生重写基线（MVP）**，不是对上游所有插件和平台能力的逐行等价移植。完整的迁移对照与边界见[迁移说明](docs/MIGRATION.md)。
 >
-> 下面描述的是 `main` 分支的最新源码；已发布的 `v0.3.1` 已包含“开发工具”代理配置、网络诊断（含地区 DoH 回退）、chunked 请求体与 `rewrite_host` 头改写支持，但不包含 `main` 上后续新增的 WebSocket 升级穿透、npm / pip 包源预设切换与规则安全审计。
+> 下面描述的是 `main` 分支的最新源码；已发布的 `v0.3.1` 已包含“开发工具”代理配置、网络诊断（含地区 DoH 回退）、chunked 请求体与 `rewrite_host` 头改写支持，但不包含 `main` 上后续新增的 WebSocket 升级穿透、npm / pip 包源预设切换、规则安全审计与本地响应客户端 keep-alive 复用。
 
 ## 为什么是 Rust + GPUI
 
@@ -24,7 +24,7 @@
 ## 已实现的能力
 
 - **规则引擎与安全审计**：精确、通配（`*.example.com`）和正则主机匹配；路径正则；按配置顺序首个命中的启用规则生效；规则可在界面中开关并即时热更新。“代理规则”页只读提示全主机非 `pass` 规则的宽泛 TLS 拦截风险、`rewrite_host.insecure = true` 的上游校验关闭，以及被更靠前同范围规则遮蔽的不可达规则。
-- **本地代理**：单端口同时处理普通 HTTP 代理请求与 HTTPS `CONNECT`；上游超时、错误映射与响应流式转发。
+- **本地代理**：单端口同时处理普通 HTTP 代理请求与 HTTPS `CONNECT`；上游超时、错误映射与响应流式转发。成功的本地 Redirect/Block/Mock 对无请求体、无 Upgrade、未要求关闭的 HTTP/1.1 `GET` 可顺序复用同一客户端连接，并由空闲读超时约束；转发响应与错误仍关闭连接。
 - **有界 chunked 请求体**：普通 HTTP 或按需解密的 HTTPS 转发请求支持 `Transfer-Encoding: chunked`（含分块扩展与 trailers），解码后受 `max_request_body_bytes` 限制并向上游改发准确的 `Content-Length`；支持转发请求的 `Expect: 100-continue`。
 - **`rewrite_host` 请求/响应头改写**：可选静态映射设置新值或删除已有头值，支持覆盖用户代理、补充自定义头或移除敏感请求头；头名/值经过 token 与 CR/LF 注入校验，Host、Content-Length、Transfer-Encoding、Connection 等帧/逐跳头不可修改，响应正文继续流式转发。
 - **WebSocket 升级穿透**：对转发路径以及按需解密的 HTTPS 请求，标准 `GET` + `Connection: Upgrade` + `Upgrade: websocket` 握手会以受控升级头发往上游；收到 `101 Switching Protocols` 后切为双向原始字节隧道，透传 WebSocket 帧、扩展协商与长连接通信。非 101 仍按普通一次性 HTTP 响应返回。
@@ -41,7 +41,7 @@
 
 ### 尚未迁移
 
-上游的自动 DNS 优选与路由、远程配置同步、脚本注入、npm 镜像环境变量自动化、xget/free-eye 等扩展插件、P2P 共享、ECH、macOS/Linux 自动系统代理、托盘、自启动和自动更新尚未实现。普通 HTTP 转发仍是 HTTP/1.1、每连接一个请求，请求体整块缓冲而非流式转发，未实现上游 keep-alive/连接池、响应解压或 HTTP/2/HTTP/3；升级后的 WebSocket 连接可双向持续通信，但握手仍限定 HTTP/1.1 `Upgrade`，不支持 HTTP/2 Extended CONNECT。`Transfer-Encoding` 仅支持 `chunked`，其他传输编码会被明确拒绝。头改写仅支持 `rewrite_host` 的静态键值，不含模板、脚本或动态变量。详见[迁移说明](docs/MIGRATION.md)。
+上游的自动 DNS 优选与路由、远程配置同步、脚本注入、npm 镜像环境变量自动化、xget/free-eye 等扩展插件、P2P 共享、ECH、macOS/Linux 自动系统代理、托盘、自启动和自动更新尚未实现。普通 HTTP 转发仍是 HTTP/1.1、转发请求每个客户端连接一个、上游强制关闭，请求体整块缓冲而非流式转发，未实现到上游的 keep-alive/连接池、响应解压或 HTTP/2/HTTP/3；只有本地 Redirect/Block/Mock 的成功 GET 响应可在客户端侧顺序复用（不支持流水线）。升级后的 WebSocket 连接可双向持续通信，但握手仍限定 HTTP/1.1 `Upgrade`，不支持 HTTP/2 Extended CONNECT。`Transfer-Encoding` 仅支持 `chunked`，其他传输编码会被明确拒绝。头改写仅支持 `rewrite_host` 的静态键值，不含模板、脚本或动态变量。详见[迁移说明](docs/MIGRATION.md)。
 
 ## 界面
 
@@ -236,11 +236,13 @@ GPUI 依赖通过 crates.io 的 `gpui = "0.3.0"` 与 `gpui_platform = "0.3.0"` �
 - `rewrite_host` 头改写：旧配置默认空编辑与显示详情、请求/响应头设置与删除、受保护帧/逐跳头拒绝、非法头名/头值注入/大小写重复拒绝；真实本地上游验证客户端请求头在到达上游前被覆盖/新增/删除，响应头对客户端生效且正文与 `Content-Length` 保持完整。
 - npm / pip 包源：仓库未跟踪文件应用包源、与代理任意先后组合且恢复首次原文、重复切换仅保留一个目标键、旧 v1 代理快照兼容迁移、非法/HTTP/内嵌凭据/查询串/换行 URL 拒绝、Git 不支持包源；所有测试只写临时配置。
 - WebSocket 升级：仅识别无请求体帧的标准 GET 握手（Connection token、唯一 Upgrade: websocket）；真实本地 HTTP 上游完成 101 握手与双向帧回显，验证初始缓冲字节不丢失、后续双向数据、受控 `Connection: Upgrade`/`Upgrade: websocket`、Sec-WebSocket-* 保留、统计 status=101；非 101（403）按普通响应返回且不进入隧道。
+- 本地响应 keep-alive：仅 HTTP/1.1 无请求体/Upgrade 且未要求关闭的顺序 GET 符合复用条件；真实本地客户端在同一 TCP 连接上先收到 Mock 200，再发送 Redirect 请求收到 302，两条记录分别计数；HTTP/1.0、非 GET、Content-Length/Transfer-Encoding/Expect/Upgrade、Connection/Proxy-Connection close 与已缓冲额外字节均拒绝复用。
 
 CI 日志是测试结果的权威来源。
 
 ### 构建验证记录
 
+- **2026-12-21 · main 本地响应客户端 keep-alive 迁移（未发布）**：源码提交 `31566c141fefe1fed863f9815668a536c455d745` 的 GitHub Actions run [`50811160269`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50811160269) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **56 passed / 0 failed**，本轮新增 2 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（归档 124,740 字节，SHA-256 `4819f0258634c361f759ef6b4bfd95d4a3d45f3348db887783e47026ee6583b0`）已回写到提交 `13ceb00dd02c8935c0464a2e303be6120873bdcd`；同轮 `cargo-lock` 产物（归档 SHA-256 `c286ba23fa2200fa6186bb50886e100ffe678b8219cec1434b10947ef623e88a`）规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。回环客户端在同一 TCP 连接上先收到 Mock 200 再发送 Redirect 请求收到 302，两个 TrafficRecord 分别计数；条件测试覆盖 HTTP/1.0、非 GET、请求体帧头、Upgrade、Connection/Proxy-Connection close 与已缓冲额外字节均禁止复用。未在本机运行 exe 或真实浏览器实测；功能仍在 `main` 开发中，不在已发布的 `v0.3.1` 下载包内。
 - **2026-12-21 · main 规则安全审计迁移（未发布）**：源码提交 `7727d15016ca9c9598645518b9f547be4a7626cc` 的 GitHub Actions run [`50808588826`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50808588826) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **54 passed / 0 failed**，本轮新增 4 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（归档 123,456 字节，SHA-256 `c991311ca33f7754a37985b481cc3f33498ad978a18dd9f164521d7c10451c94`）已回写到提交 `3fb3f379d6ef5e979b39ab3a5b6258f9fc108756`；同轮 `cargo-lock` 产物（归档 SHA-256 `adc4c8ef018755bf9fff61f24a671a1003da55f733d57d979cb87cf278cd14d3`）规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。单元测试确认内置默认规则零误报，全主机通配/常见全匹配正则只在启用的非 `pass` 动作上报警，`rewrite_host.insecure` 被提示，仅可证明同范围的更晚启用规则被标为遮蔽且匹配行为不变；未在本机运行新界面，仅验证 CI 编译测试。
 - **2026-12-21 · main npm/pip 包源预设迁移（未发布）**：源码提交 `99f8775b1d4376391581867fb726304d23760ed0` 的 GitHub Actions run [`50806318812`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50806318812) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **50 passed / 0 failed**，本轮新增 4 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。首轮 run `50805785611` 仅因旧快照迁移结构体字段未读取被 Clippy `-D warnings` 拒绝，随后在迁移时显式校验 v1 版本修复。该成功运行生成的 `formatted-source`（归档 120,626 字节，SHA-256 `58faf12cf8c6841b7c331efc6817708ec62655c1d7d7981be2585feed749e252`）已回写到提交 `4b963812457e5309316a478c27a234895e72fc36`；同轮 `cargo-lock` 产物（归档 SHA-256 `8fb26b942097fbef47c815e30f08e0775dd94e8926f6e496fc1ba732c29ee05f`）规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。临时配置测试覆盖 npm/pip 包源与代理任意顺序共用快照、重复切换、缺失文件创建/恢复、v1 快照迁移及非法 URL 拒绝，均不访问真实用户配置或公网镜像；功能仍在 `main` 开发中，不在已发布的 `v0.3.1` 下载包内，未在本机运行新界面或实测真实 npm/pip 下载。
 - **2026-12-21 · main WebSocket 升级穿透迁移（未发布）**：源码提交 `832400063cabe4a8bd2fa1a8fd711390d4eaff43` 的 GitHub Actions run [`50803322944`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50803322944) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **46 passed / 0 failed**，其中新增 WebSocket 识别/101 回显/非 101 回退测试 3 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（归档 118,224 字节，SHA-256 `f0deec28dc8f2dc6906e16b45f2b973dd23204e94b9e48ac774eec2b4732df38`）已回写到提交 `35c96d7be299252dde69680a94d24671ce782a9c`；同轮 `cargo-lock` 产物（归档 SHA-256 `949c4ea2f23b8357349877992eee18e4531de8f3a65dcc9b59ed86b4e2817b18`）规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。真实本地回环 HTTP 上游验证了升级请求头重建、101 后初始缓冲与双向帧回显、单条 101/Forwarded 统计，以及上游 403 时按普通响应关闭；功能仍在 `main` 开发中，不在已发布的 `v0.3.1` 下载包内，未在本机运行 exe 或对真实 WebSocket 站点实测。
