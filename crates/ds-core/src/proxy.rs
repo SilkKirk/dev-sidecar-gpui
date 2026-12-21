@@ -4105,19 +4105,16 @@ mod tests {
     #[test]
     fn chunked_response_relay_marks_extra_bytes_after_terminal_as_not_reusable() {
         body_test_runtime().block_on(async {
-            let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
+            let head =
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
             let wire = b"5\r\nhello\r\n0\r\n\r\nEXTRA";
             let (upstream_writer, mut upstream_reader) = tokio::io::duplex(8);
             drop(upstream_writer);
             let (mut client_writer, mut client_reader) = tokio::io::duplex(4096);
-            let (written, clean) = write_chunked_response_body(
-                &mut client_writer,
-                &mut upstream_reader,
-                head,
-                wire,
-            )
-            .await
-            .unwrap();
+            let (written, clean) =
+                write_chunked_response_body(&mut client_writer, &mut upstream_reader, head, wire)
+                    .await
+                    .unwrap();
             assert!(!clean);
             drop(client_writer);
             let mut output = Vec::new();
