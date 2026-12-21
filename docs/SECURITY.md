@@ -122,7 +122,16 @@ Windows 上应用通过 HKCU `Internet Settings` 写入 `ProxyEnable`、`ProxySe
 - close-delimited 转发响应仅在以下严格条件下重分帧复用：首次上游读取已包含完整的 HTTP/1.1 200–599 响应头且非 `204`/`205`/`304`、无任何 `Content-Length` 或 `Transfer-Encoding`。HTTP/1.0、任何 TE（包括 `identity`）、存在 CL、204/205/304 等无正文状态带无长度头、响应头跨首读分块、1xx/101、WebSocket 请求等仍走原有关闭路径。代理重写响应头为单个 `Connection: keep-alive` 与 `Transfer-Encoding: chunked`，移除 `Proxy-Connection` 与上游 `Trailer` 声明；用户静态响应头编辑仍应用，但受保护校验禁止编辑帧、传输编码、连接与升级头。代理按首读正文前缀及后续每次上游读取（最多 16 KiB）生成 `<十六进制长度>\r\n<原始字节>\r\n` 分块，不修改、解压或检查正文内容；上游正常 EOF 后写入 `0\r\n\r\n` 并复用客户端连接。若上游读取或客户端写出错误，记录 Failed 并关闭客户端且不写终止块，客户端可由缺少终止块识别截断。close-delimited 的干净 EOF 按协议视为完整正文结尾，代理无法区分网络层干净提前 FIN 与服务端正常关闭；需要完整性校验的下载仍应依赖上层摘要/签名。
 - 每次复用都重新应用请求头上限、空闲超时和规则匹配，并为新请求单独写统计；不共享上一请求的规则匹配结果、认证状态或正文。首个响应已由准确的 `Content-Length`、chunked 终止块与空 trailer 行，或重分帧写入的 chunked 终止块定界，且连接上发送的后续字节只能作为新的 HTTP 请求处理。当前不支持 HTTP 流水线：只要首轮已读到后续字节就关闭连接；客户端在响应之后发送的任意字节可能被当作下一请求并因格式错误而关闭。
 - 两请求间等待受 `default_timeout_ms` 约束，避免空闲连接无限占用；EOF、超时、畸形后续请求都会关闭。该机制不转发、不缓存正文，也不降低上游证书校验或扩大 TLS 拦截范围。
-- 上游请求仍固定 `Connection: close`，每转发请求独立上游连接；定长、chunked 或 close-delimited 重分帧转发复用成功后代理主动丢弃上游连接，不把它放回连接池。chunked 路径不解码或检查响应正文内容，只验证分块边界；close-delimited 路径只重新分帧、不改变载荷字节；上游失败、协议错误、HTTP/1.0、非 GET、Upgrade 或不符合定长/chunked/close-delimited 条件的转发都会关闭客户端；没有上游连接池、跨请求上游复用或混合分帧的复用通道。WebSocket `101` 之后的双工隧道由独立章节约束，不进入此顺序循环。
+- 上游请求默认发送 `Connection: close`；仅符合客户端复用条件的非 WebSocket 转发 GET 发送 `Connection: keep-alive`。只有 HTTP/1.1、Connection/Proxy-Connection token 仅 keep-alive 或缺失、无 TE、定长正文完整且无多余字节的响应才允许按下一节放回有界空闲池；chunked、close-delimited 重分帧或其他路径完成后仍丢弃上游连接。chunked 路径不解码或检查响应正文内容，只验证分块边界；close-delimited 路径只重新分帧、不改变载荷字节；上游失败、协议错误、HTTP/1.0、非 GET、Upgrade 或不符合定长/chunked/close-delimited 条件的转发都会关闭客户端。WebSocket `101` 之后的双工隧道由独立章节约束，不进入此顺序循环。
+
+## 上游连接 keep-alive 池的安全边界
+
+- 仅对满足客户端复用请求条件、非 WebSocket 的 HTTP/1.1 `GET` 启用上游 keep-alive；请求仍不得带 `Content-Length`/`Transfer-Encoding`/`Expect`/`Upgrade`、不得带 `Connection`/`Proxy-Connection: close`，且首轮请求头后不得已有缓冲的后续字节。其他方法、带请求体/`Expect`/`Upgrade`、HTTP/1.0 客户端、显式 close 或无法确认无后续数据的请求仍发送 `Connection: close`，不复用上游连接。
+- 放回池必须同时满足：请求满足上一条件；上游响应为 HTTP/1.1、状态 200–599、无任何 `Transfer-Encoding`、具有定长正文 framing（`204`/`205`/`304` 按零正文，其他状态恰有一个仅含 ASCII 数字的非空 `Content-Length`）；`Connection`/`Proxy-Connection` 头（若有）按逗号拆分后的非空 token 仅允许 `keep-alive`，缺失连接头按 HTTP/1.1 默认持久，出现 `close`、`Upgrade`、未知 token 或无法解析的值都不放回。只有实际写入客户端的字节严格等于声明长度、首读前缀与后续读取均未观察到超量字节时才放回；截断、读写错误或多余字节都会失败关闭或至少丢弃该上游连接，不把不干净连接放回。
+- 池 key 含 `scheme`、上游 host、port、有效 TLS SNI 与 `insecure`；HTTP 忽略 SNI/insecure。不同 key、不同上游证书校验配置之间绝不共享连接，避免跨源或跨 TLS 身份复用。空闲池最多 16 条连接（每 key 4 条），空闲超过 30 秒的条目在存取时清理；无后台探测、连接预建或健康检查，停止代理/退出应用时 runtime 关闭并丢弃全池。
+- 从池中取出的陈旧连接若在写请求、flush 或首次读取响应时失败（含空响应/超时），丢弃并仅对同一无请求体 GET 重试一次新建连接；新连接失败仍按 502/504 失败路径返回。不会对带请求体或非幂等请求自动重试；重试不额外写 `TrafficRecord`。
+- 上游复用沿用 HTTP/1.1 持久连接语义：恶意或被攻陷的同源上游仍可在其连接上发送不合规的额外数据/响应，代理可能在下一次同 key 请求时读到；因此池绝不跨 key，并继续执行每请求的头校验、长度核对和超时。未实现 HTTP/2、TLS 0-RTT、连接预建、后台健康检查或跨请求流水线。
+- `default_timeout_ms` 仍约束建连、TLS 握手与首次读取上游响应；池的 30 秒空闲超时是独立常量，不改变其他代理安全默认值。上游复用路径不写请求/响应头或正文日志，只记录实际写给客户端的字节数。
 
 ## 规则安全审计的边界
 

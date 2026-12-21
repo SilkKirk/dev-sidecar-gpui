@@ -202,13 +202,14 @@ cargo build --release -p ds-gpui
 - 规则在运行中通过 `RwLock<Arc<RuleSet>>` 原子热替换；端口和服务级 TLS 选项需要重启生效。
 - 对命中 `intercept` 的 CONNECT 才用本地 CA 的 `server_config(host)` 做 TLS 终止；
   未命中只建立上游 TCP 隧道。默认只对 CA 签发覆盖匹配主机的叶证书并内存缓存。
-- 当前转发模型是有意简化的 **HTTP/1.1、每个转发请求独立上游连接**：
-  上游请求强制 `Connection: close`，移除逐跳头；响应首块读取后流式 `copy` 到客户端，
-  **不得把大响应整体读入内存**。禁止悄悄扩大成未经验证的 HTTP/2/上游连接池。仅有两个受控例外：客户端顺序 keep-alive（本地响应、单一定长、单 `Transfer-Encoding: chunked` 与 close-delimited 重分帧转发响应）与 WebSocket `101` 原始双工隧道。
+- 当前转发模型是有意简化的 **HTTP/1.1，默认每个转发请求独立上游连接并强制 `Connection: close`**：
+  移除逐跳头；响应首块读取后流式 `copy` 到客户端，
+  **不得把大响应整体读入内存**。禁止悄悄扩大成未经验证的 HTTP/2 或广谱上游连接池。仅有的受控例外：客户端顺序 keep-alive（本地响应、单一定长、单 `Transfer-Encoding: chunked` 与 close-delimited 重分帧转发响应）、WebSocket `101` 原始双工隧道，以及被严格限定的上游 keep-alive 空闲池（见本节后续条目）。
 - 本地成功 Redirect/Block/Mock 的客户端 keep-alive 只在 HTTP/1.1 `GET`、无 `Content-Length`/`Transfer-Encoding`/`Expect`/`Upgrade`、无 `Connection`/`Proxy-Connection` 的 `close` token、且首轮 `rest` 为空时允许；响应必须保持准确 `Content-Length` 与 `Connection: keep-alive`。等待下一请求只能用 `default_timeout_ms` 限制的空闲读，每轮重新执行头限制、规则匹配和独立统计；EOF/超时/畸形后续请求安静关闭。转发响应、错误、HTTP/1.0、其他方法、带体帧头、升级或已缓冲后续字节必须 `Connection: close`，不得支持客户端流水线或把未消费请求体当作下一请求。修改 write_simple_response 默认仍须 close，只有本地成功路径显式选择复用。
-- 定长转发客户端 keep-alive 仅在请求满足上一条件且非 WebSocket、上游首读已完整含响应头、状态 200–599、无任何 TE、（204/205/304 视零正文）或恰有一个纯 ASCII 数字 Content-Length 时启用；缺失/重复/非法长度、chunked、头跨读或 1xx 立即走原 close-delimited 流式路径。复用必须克隆用户 response_headers 后强制单个 Connection: keep-alive、移除 Proxy-Connection，绝不修改 Content-Length；仅复制精确声明长度，先写首读前缀、后续流式，超量忽略，提前 EOF/读错记 Failed 并关闭客户端。上游仍每请求新连接、固定 Connection: close 并在复用完成后丢弃，不得池化；不写入头/正文日志，仅记录实际写给客户端字节。
-- chunked 转发客户端 keep-alive 仅在请求满足上一条件且非 WebSocket、上游首读已完整含 HTTP/1.1 响应头、状态 200–599 且非 204/205/304、恰有一个 `Transfer-Encoding` 头且其值忽略大小写与首尾空白后等于 `chunked`、无任何 Content-Length 时启用；多 TE、`gzip, chunked` 等组合/未知编码、CL+TE、HTTP/1.0、头跨读、1xx/101 立即走原 close 路径。复用必须克隆用户 response_headers 后强制单个 Connection: keep-alive、移除 Proxy-Connection，保留 Transfer-Encoding 与原始分块帧；不得整体缓冲响应体，不得重写、解压或跳过 trailer。继电器必须按增量流式解析并原样写给客户端：十六进制长度（含扩展）、数据块后 CRLF、零长度块后的 trailer 行与空行；长度行/trailer 单行上限 8 KiB、trailer 总量上限 64 KiB。提前 EOF、读写错误、非法/溢出长度、缺失 CRLF 或超限须记 Failed 并关闭客户端，错误文本不得回显分块行或正文；终止块之后的额外上游字节忽略。上游仍每请求新连接、固定 Connection: close 并在复用完成后丢弃，不得池化；不写入头/正文日志，仅记录实际写给客户端字节。
-- close-delimited 转发客户端 keep-alive 仅在请求满足上一条件且非 WebSocket、上游首读已完整含 HTTP/1.1 响应头、状态 200–599 且非 204/205/304、无任何 Content-Length 或 Transfer-Encoding 时启用；HTTP/1.0、任何 TE（含 identity）、任一 CL、头跨读、1xx/101 立即走原 close 路径。复用必须克隆用户 response_headers 后强制单个 Connection: keep-alive、移除 Proxy-Connection、写入 Transfer-Encoding: chunked 并移除 Trailer，不得整体缓冲响应体或改写正文。继电器按首读前缀（若有）及后续每次上游读取（最多 16 KiB）各编码为十六进制长度 chunk 原样流式写给客户端；仅在干净 EOF 后写 `0\r\n\r\n` 并允许复用；上游读错或写客户端出错须记 Failed、关闭客户端且绝不写终止块，错误文本不得回显正文。上游仍每请求新连接、固定 Connection: close 并在复用完成后丢弃，不得池化；不写入头/正文日志，仅记录实际写给客户端字节（含生成的分块帧与终止块）。
+- 定长转发客户端 keep-alive 仅在请求满足上一条件且非 WebSocket、上游首读已完整含响应头、状态 200–599、无任何 TE、（204/205/304 视零正文）或恰有一个纯 ASCII 数字 Content-Length 时启用；缺失/重复/非法长度、chunked、头跨读或 1xx 立即走原 close-delimited 流式路径。复用必须克隆用户 response_headers 后强制单个 Connection: keep-alive、移除 Proxy-Connection，绝不修改 Content-Length；仅复制精确声明长度，先写首读前缀、后续流式，超量忽略，提前 EOF/读错记 Failed 并关闭客户端。默认上游请求仍发送 Connection: close 并在完成后丢弃；仅当本次转发满足上一条件且非 WebSocket 时按后文上游池条目使用 keep-alive，并在完整定长且无多余字节满足条件时放回空闲池，否则/其他响应不得池化；不写入头/正文日志，仅记录实际写给客户端字节。
+- chunked 转发客户端 keep-alive 仅在请求满足上一条件且非 WebSocket、上游首读已完整含 HTTP/1.1 响应头、状态 200–599 且非 204/205/304、恰有一个 `Transfer-Encoding` 头且其值忽略大小写与首尾空白后等于 `chunked`、无任何 Content-Length 时启用；多 TE、`gzip, chunked` 等组合/未知编码、CL+TE、HTTP/1.0、头跨读、1xx/101 立即走原 close 路径。复用必须克隆用户 response_headers 后强制单个 Connection: keep-alive、移除 Proxy-Connection，保留 Transfer-Encoding 与原始分块帧；不得整体缓冲响应体，不得重写、解压或跳过 trailer。继电器必须按增量流式解析并原样写给客户端：十六进制长度（含扩展）、数据块后 CRLF、零长度块后的 trailer 行与空行；长度行/trailer 单行上限 8 KiB、trailer 总量上限 64 KiB。提前 EOF、读写错误、非法/溢出长度、缺失 CRLF 或超限须记 Failed 并关闭客户端，错误文本不得回显分块行或正文；终止块之后的额外上游字节忽略。上游请求在符合上一条件的 GET 上使用 Connection: keep-alive，但 chunked 响应完成后仍丢弃上游连接、不得放回池；其他请求仍使用 Connection: close，不得池化；不写入头/正文日志，仅记录实际写给客户端字节。
+- close-delimited 转发客户端 keep-alive 仅在请求满足上一条件且非 WebSocket、上游首读已完整含 HTTP/1.1 响应头、状态 200–599 且非 204/205/304、无任何 Content-Length 或 Transfer-Encoding 时启用；HTTP/1.0、任何 TE（含 identity）、任一 CL、头跨读、1xx/101 立即走原 close 路径。复用必须克隆用户 response_headers 后强制单个 Connection: keep-alive、移除 Proxy-Connection、写入 Transfer-Encoding: chunked 并移除 Trailer，不得整体缓冲响应体或改写正文。继电器按首读前缀（若有）及后续每次上游读取（最多 16 KiB）各编码为十六进制长度 chunk 原样流式写给客户端；仅在干净 EOF 后写 `0\r\n\r\n` 并允许复用；上游读错或写客户端出错须记 Failed、关闭客户端且绝不写终止块，错误文本不得回显正文。上游请求在符合上一条件的 GET 上使用 Connection: keep-alive，但 close-delimited 响应依赖 EOF，完成后丢弃上游连接、不得放回池；其他请求仍使用 Connection: close，不得池化；不写入头/正文日志，仅记录实际写给客户端字节（含生成的分块帧与终止块）。
+- 上游 keep-alive 空闲池仅限符合客户端复用请求条件、非 WebSocket 的 HTTP/1.1 GET：此类请求向上游发送 Connection: keep-alive；只有上游首读完整 HTTP/1.1 响应头、状态 200–599、无任何 TE、定长正文完整读取且无多余字节、Connection/Proxy-Connection 非空 token 仅 keep-alive（缺失允许）时才可放回池。池 key 必须含 scheme/上游 host/port/有效 SNI/insecure（HTTP 忽略 SNI/insecure）；上限为 30 秒空闲、每 key 4 条、总量 16 条，无后台清理线程/预建/健康检查；停止代理时丢弃全池。池中陈旧连接写请求、flush 或首读失败须丢弃并仅对同一无请求体 GET 重试一次**新**连接，新连接失败按原 502/504 记录 Failed；重试不得重复计数。chunked/close-delimited/错误/额外字节/其他请求不得放回池；不得扩大到 HTTP/2、非幂等重试或未验证连接池。不写头/正文日志，仅记录实际写给客户端字节。
 - 请求体上限 `max_request_body_bytes`、请求头上限 `max_header_bytes`、超时 `default_timeout_ms`
   必须对所有新路径生效。当前支持单个 `Transfer-Encoding: chunked` 请求体：必须流式解析分块（含扩展）、
   解码后的正文严格受上限约束并整块缓冲，trailer 有界读取但不转发；上游移除 `Transfer-Encoding`、
@@ -317,7 +318,7 @@ cargo build --release -p ds-gpui
 - 网络集成测试必须设置读超时和整体超时，失败时能退出而不是拖满 job 时限。
 - 代理测试至少覆盖：重定向/Mock/上游改写、HTTPS MITM 端到端、CA 持久化与重置、规则非法正则、
   停用规则、配置默认值与错误校验、统计与日志格式。
-- 当前 `main` 基线（close-delimited 转发响应重分帧客户端 keep-alive 后）为 79 项 `ds-core` 测试全部通过（`v0.4.0` 发布基线为 71 项；`v0.2.0` 发布基线为 24 项）。新增测试后更新相关文档中的基线数字，
+- 当前 `main` 基线（上游 keep-alive 连接池后）为 83 项 `ds-core` 测试全部通过（`v0.4.0` 发布基线为 71 项；`v0.2.0` 发布基线为 24 项）。新增测试后更新相关文档中的基线数字，
   但不得把历史记录中的旧 run ID/旧哈希伪造成当前结果。
 - **CI 是测试结果的唯一权威**；不得在本地伪造“已运行”输出。
 
