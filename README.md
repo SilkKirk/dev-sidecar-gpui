@@ -8,7 +8,7 @@
 
 > 这是一个可编译、可运行、可持续演进的**原生重写基线（MVP）**，不是对上游所有插件和平台能力的逐行等价移植。完整的迁移对照与边界见[迁移说明](docs/MIGRATION.md)。
 >
-> 下面描述的是 `main` 分支的最新源码；已发布的 `v0.3.1` 已包含“开发工具”代理配置、网络诊断（含地区 DoH 回退）、chunked 请求体与 `rewrite_host` 头改写支持，但不包含 `main` 上后续新增的 WebSocket 升级穿透、npm / pip 包源预设切换、规则安全审计、本地响应客户端 keep-alive 复用、本地动作静态响应头与包源持久化生命周期改进。
+> 下面描述的是 `main` 分支的最新源码；已发布的 `v0.3.1` 已包含“开发工具”代理配置、网络诊断（含地区 DoH 回退）、chunked 请求体与 `rewrite_host` 头改写支持，但不包含 `main` 上后续新增的 WebSocket 升级穿透、npm / pip 包源预设切换、规则安全审计、本地响应客户端 keep-alive 复用、本地动作静态响应头、包源持久化生命周期与当前包源只读展示。
 
 ## 为什么是 Rust + GPUI
 
@@ -35,7 +35,7 @@
 - **系统代理**：Windows 当前用户 Internet Settings 的设置/恢复与 WinINet 刷新；启动时可选自动设置，停止与退出时尝试恢复。
 - **流量可观测性**：累计计数、最近 300 条请求、耗时/状态/字节数；`logs/traffic.jsonl` 持久化日志，不记录查询串、请求头和请求体。
 - **开发工具代理配置**：在“开发工具”页显式把 Git、npm、pip 的用户级配置指向本地代理；保存原文快照，可手动恢复，停止代理或退出应用时只自动清除本地代理键。不关闭 TLS 校验，不写环境变量；包源切换是另一组显式按钮（见下条）。
-- **npm / pip 包源预设**：在“开发工具”页为 npm 选择官方 registry 或 npmmirror 镜像，为 pip 选择官方 PyPI 或清华镜像；只接受 HTTPS，显式点击切换。包源作为显式持久设置，停止代理或退出应用后仍保留，直到点击“恢复应用前配置”才与代理快照一起整体还原。不写环境变量或工具信任库。
+- **npm / pip 包源预设**：在“开发工具”页为 npm 选择官方 registry 或 npmmirror 镜像，为 pip 选择官方 PyPI 或清华镜像；只接受 HTTPS，显式点击切换。包源作为显式持久设置，停止代理或退出应用后仍保留，直到点击“恢复应用前配置”才与代理快照一起整体还原。卡片还只读显示当前文件中的包源（即使不是本应用应用），并隐藏其中内嵌凭据、查询串和片段。不写环境变量或工具信任库。
 - **GitHub 分层网络诊断**：在“网络诊断”页按需检查系统 DNS、DoH A 记录、候选 IP 的 TCP 连接延迟、TLS 握手与 HTTP 响应；只读、固定目标、不自动改 DNS 或路由，也不写入流量日志。
 - **原生桌面界面**：总览、代理规则、流量日志、证书中心、系统与设置、开发工具、网络诊断、关于与迁移八个页面。
 - **CI 交付**：GitHub Actions 上完成 `cargo fmt`、`clippy -D warnings`、`cargo test --workspace`、release 构建，并上传 Windows 可执行文件与解析后的 `Cargo.lock`。
@@ -237,6 +237,7 @@ GPUI 依赖通过 crates.io 的 `gpui = "0.3.0"` 与 `gpui_platform = "0.3.0"` �
 - chunked 请求体：碎片化分块与扩展/trailers 解码、超限/非法长度/缺 CRLF/提前 EOF 拒绝、TE+Content-Length 冲突与未知编码拒绝、`Expect: 100-continue` 中间响应；通过真实本地 HTTP 上游验证正文解码、`Content-Length: 9` 重写、移除 `Transfer-Encoding`/`Expect` 与转发统计。
 - `rewrite_host` 头改写：旧配置默认空编辑与显示详情、请求/响应头设置与删除、受保护帧/逐跳头拒绝、非法头名/头值注入/大小写重复拒绝；真实本地上游验证客户端请求头在到达上游前被覆盖/新增/删除，响应头对客户端生效且正文与 `Content-Length` 保持完整。
 - npm / pip 包源与代理独立清理：仓库未跟踪文件应用包源、与代理任意先后组合且恢复首次原文、重复切换仅保留一个目标键、旧 v1 代理快照兼容迁移、非法/HTTP/内嵌凭据/查询串/换行 URL 拒绝、Git 不支持包源；停止/退出调用的 `clear_proxy` 在无包源时还原原文，在组合状态只移除本地代理键并保留显式包源与原文快照，后续全量恢复仍还原首次原文，外部修改时拒绝清理，仅包源状态重复清理无操作；所有测试只写临时配置。
+- 当前包源只读观察：已有 npm `.npmrc` registry（带引号/空格）与 pip `[global]` 的 `index-url`/`index_url` 可在未应用状态读取，观察过程不改文件；内嵌用户名/密码、查询串、片段被替换为脱敏提示，非 HTTP(S) 或无法解析的环境变量占位值不展示，Git 不展示；应用/切换/清除代理/全量恢复后 observed_source 同步反映实际值，并保留原文中的自定义源。
 - WebSocket 升级：仅识别无请求体帧的标准 GET 握手（Connection token、唯一 Upgrade: websocket）；真实本地 HTTP 上游完成 101 握手与双向帧回显，验证初始缓冲字节不丢失、后续双向数据、受控 `Connection: Upgrade`/`Upgrade: websocket`、Sec-WebSocket-* 保留、统计 status=101；非 101（403）按普通响应返回且不进入隧道。
 - 本地响应 keep-alive：仅 HTTP/1.1 无请求体/Upgrade 且未要求关闭的顺序 GET 符合复用条件；真实本地客户端在同一 TCP 连接上先收到 Mock 200，再发送 Redirect 请求收到 302，两条记录分别计数；HTTP/1.0、非 GET、Content-Length/Transfer-Encoding/Expect/Upgrade、Connection/Proxy-Connection close 与已缓冲额外字节均拒绝复用。
 
@@ -244,6 +245,7 @@ CI 日志是测试结果的权威来源。
 
 ### 构建验证记录
 
+- **2026-12-21 · main 当前包源只读展示（未发布）**：源码提交 `8a3590f1be25ce652b8c8388aaaae317de9154e4` 的 GitHub Actions run [`50823219394`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50823219394) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **67 passed / 0 failed**，本轮新增 2 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（归档 129,233 字节，SHA-256 `78d1281ecb6574de4a74e5e67399e1c00ef4aa25e86177fdf2db836577260549`）已回写到提交 `47a039ea4826979ca33c4a8c1971d2755d900a2a`；同轮 `cargo-lock` 产物（归档 SHA-256 `4b3632cd015d7ca62c701b3ef413dee077dbd848257f6e94218a8b4679fa54ec`）规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。测试验证未应用 npm/pip 自定义源可只读观察且不改文件，带引号 npm registry、pip `index_url`、HTTP 自定义源可识别；内嵌用户名/密码/查询串/片段被脱敏且不泄露原值，环境变量占位与非 HTTP(S) 不展示，Git 不展示；应用/切换/清除代理/全量恢复后观察值同步实际文件。未在本机运行 exe 或核查真实用户配置文件，界面脱敏展示需实机确认；功能仍在 `main` 开发中，不在已发布的 `v0.3.1` 下载包内。
 - **2026-12-21 · main 包源持久化与代理独立清理（未发布）**：源码提交 `e89e80842da292ff7ed4a1c8371e700df414c678` 的 GitHub Actions run [`50820594519`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50820594519) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **65 passed / 0 failed**，本轮新增 3 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（归档 128,072 字节，SHA-256 `269d6a101624a36a5ca9a9861b8e270c0d2ea6955640bf587937efffa7f287f1`）规范化后与仓库源码一致，无需格式回写提交；同轮 `cargo-lock` 产物（归档 SHA-256 `3b46f2522bfb1177371529b3ce2acdcca76e76c85ba895888ccc5c71d33882f7`）规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。核心测试验证：无包源时代理清理精确还原原文并删除快照；代理+包源组合清理后只保留显式包源和原快照，状态为 Applied 且 applied_proxy 为空，手动全量恢复仍回首次原文；外部修改时清理拒绝覆盖，仅包源状态清理无操作。UI 自动停止/退出改用代理独立清理，显式包源作为持久设置保留。未在本机运行 exe 或实际停止/退出应用，生命周期行为需实机确认；功能仍在 `main` 开发中，不在已发布的 `v0.3.1` 下载包内。
 - **2026-12-21 · main Redirect/Block 静态响应头迁移（未发布）**：源码提交 `9c1aac076894c8dd307ba755efe8300ec9edaa72` 的 GitHub Actions run [`50817405697`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50817405697) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **62 passed / 0 failed**，本轮新增 3 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（归档 127,039 字节，SHA-256 `b30dd33d005ec0b7cfd578dce831c6adb299accc79161738dddee9fe136102f9`）已回写到提交 `cc6fd7a4a80d6c03e427639c45d978a80a27a6ef`；同轮 `cargo-lock` 产物（归档 SHA-256 `3147fa2441f730229e8dcb491d04cd7d6971322dc18c228d0a83cadce3716051`）规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。回环验证 Redirect 带查询串仍生成唯一 `Location` 并追加 Cache-Control/X-Local，Block 追加 Retry-After/X-Local 且正文长度准确；单元测试覆盖缺省空映射旧配置、详情计数、拒绝 Content-Type/Location/帧/逐跳/编码/升级/握手头及非法名值/大小写重复。期间修复了共享校验宏导入与测试路径正则未覆盖查询串的问题，均由真实 CI 日志确认。功能仍在 `main` 开发中，不在已发布的 `v0.3.1` 下载包内，未在本机运行 exe 或浏览器。
 - **2026-12-21 · main Mock 静态响应头迁移（未发布）**：源码提交 `3938aa4c052c41c8f142be696e0cd0b057b2ea93` 的 GitHub Actions run [`50814014437`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50814014437) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **59 passed / 0 failed**，本轮新增 3 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（归档 125,894 字节，SHA-256 `c15fad9f0bc655f019a7e3d7195bb650c124204d8fe2fcccebd4fc3557c9ee15`）已回写到提交 `041e0c1deedef3c56400b1a2e17ea856b6f24f11`；同轮 `cargo-lock` 产物（归档 SHA-256 `edd0e247d749c712a702fd71e326ae23fd2da7513ad28efad97c79ffaf2523c9`）规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。回环本地响应验证 CORS/Cache-Control/X-Mock 等静态头各发送一次，Content-Type、由实际正文生成的 Content-Length 与 Connection: close 帧边界保持唯一；校验测试覆盖缺省空映射旧 JSON、Content-Type/帧/逐跳/编码/升级/WebSocket 握手受保护头及非法名值、CR/LF 注入、大小写重复拒绝。功能仍在 `main` 开发中，不在已发布的 `v0.3.1` 下载包内，未在本机运行 exe 或验证真实浏览器/CORS 行为。

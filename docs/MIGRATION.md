@@ -41,7 +41,7 @@
 | 原生桌面 UI | ✅ 已实现 | 八个页面；无 Vue/WebView |
 | Windows 当前用户系统代理 | ✅ 已实现 | 启动自动/手动设置，停止/退出恢复 |
 | Git / npm / pip 本地代理配置 | ✅ 已实现（工具链迁移第一增量） | 显式应用、状态检查与快照恢复；代理动作只写用户级代理键，不关闭 TLS 校验、不写环境变量或包源（包源有独立显式预设） |
-| npm / pip HTTPS 包源预设切换 | ✅ 已实现（工具链迁移第二增量） | 官方/npmmirror（npm）、官方/清华（pip）；显式按钮、HTTPS-only、与代理共用原文快照；仅管理 `registry`/`[global] index-url`，不清理其他范围或 extra 源；代理停止/退出只清除代理，显式包源持久保留至手动整体恢复 |
+| npm / pip HTTPS 包源预设切换 | ✅ 已实现（工具链迁移第二增量） | 官方/npmmirror（npm）、官方/清华（pip）；显式按钮、HTTPS-only、与代理共用原文快照；仅管理 `registry`/`[global] index-url`，不清理其他范围或 extra 源；代理停止/退出只清除代理，显式包源持久保留至手动整体恢复；开发工具卡片只读脱敏展示当前文件实际源（区别于已应用快照） |
 | DoH 解析、候选 IP 延迟测速、GitHub 分层诊断 | ✅ 已实现（只读诊断） | 固定 `github.com:443`，手动触发；系统 DNS + DoH A 记录（AliDNS / DNSPod / 360 地区优先，Google / Cloudflare 国际回退）+ 最多 4 个候选 TCP 延迟 + TLS + HTTP；结果仅存内存 |
 | GitHub Actions 格式化/检查/测试/构建 | ✅ 已实现 | 本地不安装 Rust |
 | 自动 DNS 优选与上游路由切换 | ❌ 未迁移 | 诊断只展示本次观测；不会自动改写系统 DNS、应用规则或选择上游 IP |
