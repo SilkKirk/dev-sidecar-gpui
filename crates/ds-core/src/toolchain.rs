@@ -137,7 +137,7 @@ enum SettingValue {
     PackageSource(String),
 }
 
-/// Manages the user-level proxy settings of Git, npm and pip.
+/// Manages user-level proxy settings for Git, npm and pip, plus npm/pip package sources.
 #[derive(Debug, Clone)]
 pub struct ToolchainManager {
     state_dir: PathBuf,
@@ -674,8 +674,8 @@ fn set_npmrc_values(original: &str, entries: &[(&str, &str)]) -> String {
             })
         };
         if let Some(index) = managed {
-            // Keep one canonical entry and drop later duplicates so the last value
-            // cannot silently undo the proxy we write.
+            // Keep one canonical entry and drop later duplicates so a duplicate
+            // cannot silently override the proxy or package source we write.
             if !seen[index] {
                 output.push_str(entries[index].0);
                 output.push('=');
