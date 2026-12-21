@@ -119,6 +119,7 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --release -p ds-gpui
+校验 PE Subsystem 为 Windows GUI（2，不得出现控制台窗口）
 上传 target/release/dev-sidecar-gpui.exe
 上传 Cargo.lock
 ```
@@ -241,6 +242,10 @@ cargo build --release -p ds-gpui
 
 - `gpui` 与 `gpui_platform` 必须保持相同版本（当前 `0.3.0`），由 `Cargo.lock` 锁定。
   GPUI 是 pre-1.0，升级前必须查对应版本的真实 API/示例，并单独提交升级，不混在业务改动中。
+- `crates/ds-gpui/src/main.rs` 必须保留 Windows release 的
+  `#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]`。
+  发布 exe 必须采用 Windows GUI 子系统，不能因启动、代理启动或日志输出出现黑色控制台窗口；
+  CI 会在 release 构建后读取 PE 头校验 `Subsystem == 2`。调试输出只属于 debug 构建。
 - 主题常量、按钮、开关、标签、卡片和格式函数集中在 `theme.rs`；新 UI 不得散落任意十六进制颜色。
 - 页面由 `Page` 枚举驱动；新增/删除页面时同步更新 `code/title/subtitle`、侧栏导航项、顶栏标题和
   `render` 的 `match` 分支，确保用户能到达新页面。
@@ -274,7 +279,7 @@ cargo build --release -p ds-gpui
 - 网络集成测试必须设置读超时和整体超时，失败时能退出而不是拖满 job 时限。
 - 代理测试至少覆盖：重定向/Mock/上游改写、HTTPS MITM 端到端、CA 持久化与重置、规则非法正则、
   停用规则、配置默认值与错误校验、统计与日志格式。
-- 当前基线（v0.1.0）为 16 项 `ds-core` 测试全部通过。新增测试后更新相关文档中的基线数字，
+- 当前基线（v0.1.1）为 16 项 `ds-core` 测试全部通过。新增测试后更新相关文档中的基线数字，
   但不得把历史记录中的旧 run ID/旧哈希伪造成当前结果。
 - **CI 是测试结果的唯一权威**；不得在本地伪造“已运行”输出。
 

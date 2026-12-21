@@ -50,6 +50,36 @@ jobs:
         run: cargo test --workspace
       - name: Build release executable
         run: cargo build --release -p ds-gpui
+      - name: Verify Windows GUI subsystem (no console window)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $path = Join-Path $env:GITHUB_WORKSPACE 'target\release\dev-sidecar-gpui.exe'
+          $stream = [System.IO.File]::OpenRead($path)
+          $reader = [System.IO.BinaryReader]::new($stream)
+          try {
+            $stream.Position = 0x3C
+            $peOffset = $reader.ReadInt32()
+            $stream.Position = $peOffset
+            if ($reader.ReadUInt32() -ne 0x00004550) {
+              throw 'Invalid PE signature (expected PE\0\0).'
+            }
+            $stream.Position = $peOffset + 24
+            $magic = $reader.ReadUInt16()
+            if ($magic -ne 0x10B -and $magic -ne 0x20B) {
+              throw ("Unexpected optional header magic: 0x{0:X}" -f $magic)
+            }
+            $stream.Position = $peOffset + 24 + 68
+            $subsystem = $reader.ReadUInt16()
+            Write-Host ("PE subsystem = {0} (expected 2 = Windows GUI); optional-header magic = 0x{1:X}" -f $subsystem, $magic)
+            if ($subsystem -ne 2) {
+              throw "Release executable uses subsystem $subsystem. Add or fix windows_subsystem = `"windows`" in the ds-gpui entry point."
+            }
+          }
+          finally {
+            $reader.Dispose()
+            $stream.Dispose()
+          }
       - name: Upload Windows executable
         uses: actions/upload-artifact@v4
         with:

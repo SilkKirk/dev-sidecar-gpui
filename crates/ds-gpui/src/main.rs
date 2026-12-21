@@ -1,3 +1,8 @@
+// The release executable is a desktop application. Building it for the
+// Windows GUI subsystem prevents Windows from attaching a console window
+// when the user launches the exe from Explorer or a terminal.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod theme;
 

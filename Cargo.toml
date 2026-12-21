@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/ds-core", "crates/ds-gpui"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MPL-2.0"
 repository = "https://github.com/SilkKirk/dev-sidecar-gpui"
@@ -19,4 +19,3 @@ json5 = "0.4"
 strip = true
 lto = "thin"
 codegen-units = 4
-
