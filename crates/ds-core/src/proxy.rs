@@ -606,13 +606,17 @@ where
                 status,
                 content_type,
                 body,
+                headers,
             } => {
-                let headers = vec![("Content-Type", content_type.clone())];
+                let mut response_headers = vec![("Content-Type", content_type.clone())];
+                for (name, value) in headers {
+                    response_headers.push((name.as_str(), value.clone()));
+                }
                 let written = write_simple_response_with_connection(
                     stream,
                     *status,
                     reason_phrase(*status),
-                    &headers,
+                    &response_headers,
                     body.as_bytes(),
                     allow_local_keep_alive,
                 )
@@ -1994,10 +1998,11 @@ mod tests {
                 "mock",
                 "collector.test",
                 "^/github/collect(\\?.*)?$",
-                Action::Mock {
-                    status: 204,
-                    content_type: "text/plain".into(),
-                    body: String::new(),
+            Action::Mock {
+                status: 204,
+                content_type: "text/plain".into(),
+                body: String::new(),
+                headers: BTreeMap::new(),
                 },
             ),
             rule(
@@ -2846,10 +2851,11 @@ mod tests {
                 "local-mock",
                 "mock.test",
                 "^/one$",
-                Action::Mock {
-                    status: 200,
-                    content_type: "text/plain".into(),
-                    body: "one".into(),
+            Action::Mock {
+                status: 200,
+                content_type: "text/plain".into(),
+                body: "one".into(),
+                headers: BTreeMap::new(),
                 },
             ),
             rule(
@@ -2939,6 +2945,62 @@ mod tests {
                 .iter()
                 .any(|record| record.status == Some(302))
         );
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn mock_sends_static_headers_once_without_overriding_framing() {
+        let config = test_config(vec![rule(
+            "cors-json-mock",
+            "api.test",
+            "^/status$",
+            Action::Mock {
+                status: 200,
+                content_type: "application/json".into(),
+                body: "{\"ok\":true}".into(),
+                headers: BTreeMap::from([
+                    ("Access-Control-Allow-Origin".into(), "*".into()),
+                    ("Cache-Control".into(), "no-store".into()),
+                    ("X-Mock".into(), "yes".into()),
+                ]),
+            },
+        )]);
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        let response = raw_http(
+            proxy.local_addr(),
+            "GET http://api.test/status HTTP/1.1\r\nHost: api.test\r\nConnection: close\r\n\r\n",
+        );
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(
+            response.contains("\r\nContent-Type: application/json\r\n"),
+            "{response}"
+        );
+        assert!(response.contains("\r\nContent-Length: 11\r\n"), "{response}");
+        assert!(response.contains("\r\nConnection: close\r\n"), "{response}");
+        assert!(
+            response.contains("\r\nAccess-Control-Allow-Origin: *\r\n"),
+            "{response}"
+        );
+        assert!(
+            response.contains("\r\nCache-Control: no-store\r\n"),
+            "{response}"
+        );
+        assert!(response.contains("\r\nX-Mock: yes\r\n"), "{response}");
+        assert_eq!(response.matches("Access-Control-Allow-Origin:").count(), 1);
+        assert_eq!(response.matches("Content-Type:").count(), 1);
+        assert_eq!(response.matches("Content-Length:").count(), 1);
+        assert!(response.ends_with("\r\n\r\n{\"ok\":true}"), "{response}");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.mocked, 1);
+        assert_eq!(snapshot.recent[0].status, Some(200));
         let _ = fs::remove_dir_all(home);
     }
 }

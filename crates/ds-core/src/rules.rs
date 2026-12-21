@@ -96,6 +96,9 @@ pub enum Action {
         content_type: String,
         #[serde(default)]
         body: String,
+        /// Static response headers sent after Content-Type; framing headers are reserved.
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
     },
     /// Explicitly tunnel/forward without modification.
     Pass,
@@ -182,7 +185,14 @@ impl Action {
                 status,
                 content_type,
                 body,
-            } => format!("{status} · {content_type} · {} 字节", body.len()),
+                headers,
+            } => {
+                let mut detail = format!("{status} · {content_type} · {} 字节", body.len());
+                if !headers.is_empty() {
+                    detail.push_str(&format!(" · 自定义响应头 {} 项", headers.len()));
+                }
+                detail
+            }
             Self::Pass => "原样转发".into(),
         }
     }
@@ -291,6 +301,23 @@ impl RuleSet {
                     "response_headers",
                 )
                 .with_context(|| format!("规则 `{}` 的 response_headers 无效", rule.id))?;
+            }
+            if let Action::Mock { headers, .. } = &rule.action {
+                if let Some((name, _)) = headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                {
+                    anyhow::bail!(
+                        "规则 `{}` 的 mock.headers 不允许设置受保护头 `{name}`；请使用 mock.content_type",
+                        rule.id
+                    );
+                }
+                let edits = headers
+                    .iter()
+                    .map(|(name, value)| (name.clone(), Some(value.clone())))
+                    .collect::<BTreeMap<_, _>>();
+                validate_header_edits(&edits, PROTECTED_RESPONSE_HEADERS, "mock.headers")
+                    .with_context(|| format!("规则 `{}` 的 mock.headers 无效", rule.id))?;
             }
             compiled.push(CompiledRule {
                 rule: rule.clone(),
@@ -752,6 +779,7 @@ mod tests {
                 status: 200,
                 content_type: "text/plain".into(),
                 body: "ok".into(),
+                headers: BTreeMap::new(),
             },
         )])
         .unwrap();
@@ -821,5 +849,101 @@ mod tests {
             set.match_request("other.test", "/").unwrap().id,
             "catch-all-path"
         );
+    }
+
+    #[test]
+    fn mock_static_headers_default_empty_and_show_in_detail() {
+        let old_config = r#"{
+            "id": "old-mock",
+            "name": "旧 Mock",
+            "host": "mock.test",
+            "path": "^/old$",
+            "action": { "type": "mock", "status": 200, "body": "ok" }
+        }"#;
+        let old: Rule = serde_json::from_str(old_config).unwrap();
+        let Action::Mock { headers, .. } = &old.action else {
+            panic!("expected mock action");
+        };
+        assert!(headers.is_empty());
+        assert!(!old.action.detail().contains("自定义响应头"));
+
+        let headers = BTreeMap::from([
+            ("Access-Control-Allow-Origin".into(), "*".into()),
+            ("Cache-Control".into(), "no-store".into()),
+        ]);
+        let rule = sample_rule(
+            "cors-mock",
+            "mock.test",
+            "^/api$",
+            Action::Mock {
+                status: 200,
+                content_type: "application/json".into(),
+                body: "{\"ok\":true}".into(),
+                headers,
+            },
+        );
+        let set = RuleSet::compile(&[rule]).unwrap();
+        let detail = set.match_request("mock.test", "/api").unwrap().action.detail();
+        assert!(detail.contains("200 · application/json · 11 字节"), "{detail}");
+        assert!(detail.contains("自定义响应头 2 项"), "{detail}");
+    }
+
+    #[test]
+    fn mock_static_headers_reject_protected_headers_injection_and_case_duplicates() {
+        let make_headers = |entries: &[(&str, &str)]| {
+            entries
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let compile_error = |headers: BTreeMap<String, String>| {
+            let action = Action::Mock {
+                status: 200,
+                content_type: "text/plain".into(),
+                body: "ok".into(),
+                headers,
+            };
+            format!(
+                "{:#}",
+                RuleSet::compile(&[sample_rule("bad-mock", "mock.test", ".*", action)]).unwrap_err()
+            )
+        };
+        for protected in [
+            "Content-Length",
+            "Transfer-Encoding",
+            "Connection",
+            "Proxy-Connection",
+            "Keep-Alive",
+            "TE",
+            "Trailer",
+            "Upgrade",
+            "HTTP2-Settings",
+            "Content-Encoding",
+            "Proxy-Authenticate",
+            "Sec-WebSocket-Accept",
+        ] {
+            let error = compile_error(make_headers(&[(protected, "value")]));
+            assert!(error.contains("受保护头"), "{protected}: {error}");
+            assert!(error.contains("bad-mock"), "{protected}: {error}");
+        }
+        let content_type = compile_error(make_headers(&[("content-type", "text/html")]));
+        assert!(content_type.contains("mock.content_type"), "{content_type}");
+        for (headers, expected) in [
+            (make_headers(&[("X-Test\r\nInjected", "x")]), "不是有效的 HTTP token"),
+            (
+                make_headers(&[("X-Test", "ok\r\nX-Inject: yes")]),
+                "可见 ASCII",
+            ),
+            (make_headers(&[("X-Test", "中文")]), "可见 ASCII"),
+            (make_headers(&[("", "x")]), "不是有效的 HTTP token"),
+            (
+                make_headers(&[("X-Test", "a"), ("x-test", "b")]),
+                "大小写重复",
+            ),
+        ] {
+            let error = compile_error(headers);
+            assert!(error.contains(expected), "{error}");
+            assert!(error.contains("bad-mock"), "{error}");
+        }
     }
 }
