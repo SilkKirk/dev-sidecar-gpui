@@ -700,6 +700,7 @@ fn dns_error_name(code: u16) -> &'static str {
     }
 }
 
+#[derive(Debug)]
 struct HttpResponse {
     status: u16,
     body: Vec<u8>,
