@@ -101,6 +101,38 @@ pub enum Action {
     Pass,
 }
 
+/// Stable categories for read-only rule configuration warnings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleAuditKind {
+    /// An enabled non-Pass rule can match every host and therefore trigger TLS interception broadly.
+    CatchAllInterception,
+    /// A `rewrite_host` action explicitly disables upstream certificate verification.
+    InsecureUpstream,
+    /// A later enabled rule has the same match scope as an earlier enabled rule and cannot win.
+    Shadowed,
+}
+
+impl RuleAuditKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CatchAllInterception => "全主机拦截",
+            Self::InsecureUpstream => "关闭上游校验",
+            Self::Shadowed => "规则被遮蔽",
+        }
+    }
+
+    pub fn is_security(self) -> bool {
+        !matches!(self, Self::Shadowed)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleAuditFinding {
+    pub rule_id: String,
+    pub kind: RuleAuditKind,
+    pub message: String,
+}
+
 impl Action {
     pub fn label(&self) -> &'static str {
         match self {
@@ -305,6 +337,80 @@ impl RuleSet {
         }
         patterns
     }
+
+    /// Read-only configuration audit over enabled rules in evaluation order.
+    ///
+    /// This is deliberately conservative: it reports broad interception patterns,
+    /// explicitly disabled upstream verification, and rules proven unreachable by an
+    /// earlier enabled rule with the same host pattern and path scope. It does not
+    /// execute traffic, rewrite rules, or attempt general regex inclusion proofs.
+    pub fn audit(&self) -> Vec<RuleAuditFinding> {
+        let mut findings = Vec::new();
+        for (index, compiled) in self.rules.iter().enumerate() {
+            let rule = &compiled.rule;
+            if !rule.enabled {
+                continue;
+            }
+
+            if rule.action.needs_interception() && is_catch_all_host_pattern(&rule.host) {
+                findings.push(RuleAuditFinding {
+                    rule_id: rule.id.clone(),
+                    kind: RuleAuditKind::CatchAllInterception,
+                    message: format!(
+                        "host `{}` 会匹配任意主机，而启用动作“{}”需要 TLS 拦截；运行代理后所有 HTTPS 主机都可能被本地 CA 解密。请收窄 host，或停用/改为直连放行。",
+                        rule.host.trim(),
+                        rule.action.label()
+                    ),
+                });
+            }
+
+            if matches!(
+                &rule.action,
+                Action::RewriteHost {
+                    insecure: true,
+                    ..
+                }
+            ) {
+                findings.push(RuleAuditFinding {
+                    rule_id: rule.id.clone(),
+                    kind: RuleAuditKind::InsecureUpstream,
+                    message: "rewrite_host.insecure = true 关闭了上游 TLS 证书校验；若该规则处理 HTTPS，上游连接无法发现证书异常并可能被篡改。建议仅临时排障，尽快恢复校验并收窄 host。".into(),
+                });
+            }
+
+            let host_pattern = rule.host.trim();
+            if let Some(earlier) = self.rules[..index].iter().find(|earlier| {
+                earlier.rule.enabled
+                    && earlier.rule.host.trim() == host_pattern
+                    && (earlier.rule.path == rule.path
+                        || (earlier.rule.is_host_only() && rule.is_host_only()))
+            }) {
+                findings.push(RuleAuditFinding {
+                    rule_id: rule.id.clone(),
+                    kind: RuleAuditKind::Shadowed,
+                    message: format!(
+                        "与更靠前的启用规则 `{}` 的 host 与 path 匹配范围相同；因首个同时命中的规则生效，本规则不会命中任何请求。可调整顺序、收窄前一条或停用其中之一。",
+                        earlier.rule.id
+                    ),
+                });
+            }
+        }
+        findings
+    }
+}
+
+fn is_catch_all_host_pattern(pattern: &str) -> bool {
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return false;
+    }
+    let is_glob_only = pattern.chars().all(|character| matches!(character, '*' | '?'))
+        && pattern.contains('*');
+    is_glob_only
+        || matches!(
+            pattern,
+            "^.*$" | "^.*" | "^.+$" | "^.+" | "^(.+)$" | "^(.*)$"
+        )
 }
 
 const PROTECTED_REQUEST_HEADERS: &[&str] = &[
@@ -591,5 +697,121 @@ mod tests {
             );
             assert!(error.contains(expected), "{error}");
         }
+    }
+
+    #[test]
+    fn audit_reports_no_findings_for_the_builtin_default_rules() {
+        let config: crate::config::Config =
+            serde_json::from_str(include_str!("../resources/default-config.json")).unwrap();
+        let set = RuleSet::compile(&config.rules).unwrap();
+        let findings = set.audit();
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn audit_flags_enabled_catch_all_interception_but_not_pass_or_disabled() {
+        for host in ["*", "**", "?*", "^.*$", "^.*", "^.+$", "^.+", "^(.+)$", "^(.*)$"] {
+            let rule = sample_rule(
+                "broad",
+                host,
+                "/only-a-narrow-path",
+                Action::Redirect {
+                    to: "https://mirror.example".into(),
+                    status: 302,
+                },
+            );
+            let set = RuleSet::compile(&[rule]).unwrap();
+            assert!(set.should_intercept("unrelated.example"), "{host}");
+            let findings = set.audit();
+            assert_eq!(findings.len(), 1, "{host}: {findings:?}");
+            assert_eq!(findings[0].rule_id, "broad");
+            assert_eq!(findings[0].kind, RuleAuditKind::CatchAllInterception);
+            assert!(findings[0].message.contains("所有 HTTPS 主机"));
+        }
+
+        let pass = RuleSet::compile(&[sample_rule("allow-all", "*", ".*", Action::Pass)]).unwrap();
+        assert!(pass.audit().is_empty());
+
+        let mut disabled = sample_rule(
+            "disabled-broad",
+            "*",
+            ".*",
+            Action::Block {
+                status: 403,
+                body: None,
+            },
+        );
+        disabled.enabled = false;
+        let set = RuleSet::compile(&[disabled]).unwrap();
+        assert!(!set.should_intercept("unrelated.example"));
+        assert!(set.audit().is_empty());
+
+        let scoped = RuleSet::compile(&[sample_rule(
+            "subdomains-only",
+            "*.example.com",
+            ".*",
+            Action::Mock {
+                status: 200,
+                content_type: "text/plain".into(),
+                body: "ok".into(),
+            },
+        )])
+        .unwrap();
+        assert!(scoped.audit().is_empty());
+    }
+
+    #[test]
+    fn audit_flags_insecure_upstream_rewrites() {
+        let mut action = rewrite_action(BTreeMap::new(), BTreeMap::new());
+        if let Action::RewriteHost { insecure, .. } = &mut action {
+            *insecure = true;
+        }
+        let set =
+            RuleSet::compile(&[sample_rule("skip-verify", "origin.test", ".*", action)]).unwrap();
+        let findings = set.audit();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule_id, "skip-verify");
+        assert_eq!(findings[0].kind, RuleAuditKind::InsecureUpstream);
+        assert!(findings[0].message.contains("关闭了上游 TLS 证书校验"));
+    }
+
+    #[test]
+    fn audit_flags_only_later_rules_provably_shadowed_by_an_enabled_rule() {
+        let redirect = || Action::Redirect {
+            to: "https://mirror.example".into(),
+            status: 302,
+        };
+        let mut disabled_duplicate =
+            sample_rule("disabled-duplicate", "example.com", "/api/.*", redirect());
+        disabled_duplicate.enabled = false;
+        let rules = vec![
+            sample_rule("first", "example.com", "/api/.*", Action::Pass),
+            sample_rule("duplicate", "example.com", "/api/.*", redirect()),
+            sample_rule("different-pattern", "example.com", "^/api/.*$", redirect()),
+            disabled_duplicate,
+            sample_rule("catch-all-path", "other.test", ".*", Action::Pass),
+            sample_rule("catch-all-path-duplicate", "other.test", "^.*$", redirect()),
+            {
+                let mut rule = sample_rule("disabled-first", "order.test", "/x", Action::Pass);
+                rule.enabled = false;
+                rule
+            },
+            sample_rule("enabled-second", "order.test", "/x", redirect()),
+        ];
+        let set = RuleSet::compile(&rules).unwrap();
+        let findings = set.audit();
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(findings.iter().all(|finding| finding.kind == RuleAuditKind::Shadowed));
+        assert_eq!(findings[0].rule_id, "duplicate");
+        assert!(findings[0].message.contains("`first`"));
+        assert_eq!(findings[1].rule_id, "catch-all-path-duplicate");
+        assert!(findings[1].message.contains("`catch-all-path`"));
+
+        assert_eq!(set.match_request("example.com", "/api/x").unwrap().id, "first");
+        assert_eq!(set.match_request("order.test", "/x").unwrap().id, "enabled-second");
+        assert_eq!(
+            set.match_request("other.test", "/").unwrap().id,
+            "catch-all-path"
+        );
     }
 }

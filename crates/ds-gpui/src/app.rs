@@ -11,8 +11,9 @@ use std::{
 use ds_core::{
     Action, CertificateAuthority, CheckStatus, Config, ConfigStore, DIAGNOSTIC_PORT,
     DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage, DiagnosticStageKind, DiagnosticsOptions,
-    Outcome, Rule, RuleSet, RunningProxy, Stats, StatsSnapshot, Tool, ToolchainManager,
-    ToolchainState, ToolchainStatus, default_home, run_github_diagnostics_blocking, system_proxy,
+    Outcome, Rule, RuleAuditKind, RuleSet, RunningProxy, Stats, StatsSnapshot, Tool,
+    ToolchainManager, ToolchainState, ToolchainStatus, default_home,
+    run_github_diagnostics_blocking, system_proxy,
 };
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement, Render, SharedString, Styled,
@@ -1208,6 +1209,89 @@ impl DevSidecarApp {
         ));
         if let Some(notice) = self.render_notice() {
             root = root.child(notice);
+        }
+        if let Ok(set) = RuleSet::compile(&rules) {
+            let findings = set.audit();
+            if !findings.is_empty() {
+                let security_count = findings
+                    .iter()
+                    .filter(|finding| finding.kind.is_security())
+                    .count();
+                let tone = if security_count > 0 {
+                    (DANGER, DANGER_SOFT)
+                } else {
+                    (WARN, WARN_SOFT)
+                };
+                let mut panel = div()
+                    .w_full()
+                    .rounded_xl()
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(tone.0))
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT))
+                                    .child("规则审计"),
+                            )
+                            .child(pill(
+                                format!(
+                                    "{} 条提示{}",
+                                    findings.len(),
+                                    if security_count > 0 {
+                                        format!(" · {security_count} 条安全风险")
+                                    } else {
+                                        String::new()
+                                    }
+                                ),
+                                tone.0,
+                                tone.1,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("只读检查，不会修改规则、启用状态或代理行为。提示仅帮助发现常见配置风险，不代表穷尽审计。"),
+                    );
+                for finding in &findings {
+                    let (finding_fg, finding_bg) = match finding.kind {
+                        RuleAuditKind::Shadowed => (MUTED, PANEL_ALT),
+                        RuleAuditKind::CatchAllInterception
+                        | RuleAuditKind::InsecureUpstream => (DANGER, DANGER_SOFT),
+                    };
+                    panel = panel.child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .child(pill(finding.kind.label(), finding_fg, finding_bg)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(rgb(TEXT_SOFT))
+                                    .child(format!("规则 `{}`：{}", finding.rule_id, finding.message)),
+                            ),
+                    );
+                }
+                root = root.child(panel);
+            }
         }
         for rule in rules {
             root = root.child(self.render_rule_card(rule, cx));
