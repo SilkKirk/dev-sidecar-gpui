@@ -182,10 +182,17 @@
 ### `redirect`
 
 ```json5
-action: { type: "redirect", to: "https://ghfast.top/https://github.com", status: 302 }
+action: {
+  type: "redirect",
+  to: "https://ghfast.top/https://github.com",
+  status: 302,
+  headers: { "Cache-Control": "no-store", "X-Mirror": "github-release" },
+}
 ```
 
 `to` 必须是 `http://` 或 `https://` 开头的 URL 前缀，`status` 必须在 300–399。响应 `Location = to.trim_end_matches('/') + path?query`。例如 `/o/r/releases/download/v1/a.zip?x=1` 会跳到 `https://ghfast.top/https://github.com/o/r/releases/download/v1/a.zip?x=1`。只适用于不需要先读取正文的 GET/HEAD 类下载；登录、上传等敏感请求不要配置到第三方镜像。
+
+`headers` 可选（默认空映射），在自动生成的 `Location` 与固定 `Content-Type: text/plain; charset=utf-8` 之后追加静态响应头。名称/值/大小写重复校验与[本地响应头安全边界](#mock)相同；除响应帧/逐跳/编码/升级/WebSocket 握手受保护头外，`Location` 与 `Content-Type` 由动作生成，禁止通过 `headers` 覆盖。`Content-Length` 仍按完整跳转说明正文长度生成。
 
 ### `rewrite_host`
 
@@ -210,7 +217,7 @@ action: {
 
 TCP 连接到改写后的 `host:port`，Host 头随之改写，出站 TLS 使用 `sni`（或 `host`）作为 ServerName。原规则 host 只用于匹配。
 
-`request_headers` 与 `response_headers` 是可选的静态映射，键为头名，值为字符串（设置/覆盖）或 `null`（删除）。头名按不区分大小写匹配，同一映射里不允许仅大小写不同的重复键；设置一个已存在的头会移除它的所有原值并追加一个新值，`null` 会移除所有同名头，未提及的头原样保留。只有 `rewrite_host` 支持头编辑；其他动作没有这些字段，也不支持模板、变量、正则或脚本。被头编辑命中的原始请求头不会再复制，因此可以覆盖 `User-Agent`，也可删除 `Authorization`/`Cookie` 等敏感头；这些静态值会随配置以明文保存，不要写入长期凭据。
+`request_headers` 与 `response_headers` 是可选的静态映射，键为头名，值为字符串（设置/覆盖）或 `null`（删除）。头名按不区分大小写匹配，同一映射里不允许仅大小写不同的重复键；设置一个已存在的头会移除它的所有原值并追加一个新值，`null` 会移除所有同名头，未提及的头原样保留。只有 `rewrite_host` 支持上游请求/响应头编辑；本地 `redirect`/`block`/`mock` 使用另一组只追加的 `headers` 字段（不能删除或编辑上游帧），任何形式都不支持模板、变量、正则或脚本。被头编辑命中的原始请求头不会再复制，因此可以覆盖 `User-Agent`，也可删除 `Authorization`/`Cookie` 等敏感头；这些静态值会随配置以明文保存，不要写入长期凭据。
 
 头名必须是合法 HTTP token，值只能是可见 ASCII（`0x20`–`0x7E`）或制表符，不能包含 CR/LF 或其他控制字符；否则规则校验失败并报告规则 ID。以下影响消息帧、连接语义、内容编码或代理协议的头禁止出现在请求或响应映射中，尝试设置/删除都会被拒绝：
 
@@ -222,10 +229,15 @@ TCP 连接到改写后的 `host:port`，Host 头随之改写，出站 TLS 使用
 ### `block`
 
 ```json5
-action: { type: "block", status: 403, body: "Blocked by dev-sidecar-gpui" }
+action: {
+  type: "block",
+  status: 403,
+  body: "Blocked by dev-sidecar-gpui",
+  headers: { "Retry-After": "60", "X-Mirror": "blocked" },
+}
 ```
 
-`body` 可选；默认返回一行说明。`status` 默认 403。
+`body` 可选；默认返回一行说明。`status` 默认 403。`headers` 可选（默认空映射），在固定 `Content-Type: text/plain; charset=utf-8` 之后追加静态响应头；与 Redirect/Mock 一样拒绝 `Content-Type` 及帧/逐跳/编码/升级/WebSocket 握手受保护头，`Content-Length` 仍由实际正文生成。
 
 ### `mock`
 
@@ -245,7 +257,7 @@ action: {
 
 不连接上游，直接返回 `status`、`content_type`、`body` 与可选静态 `headers`。`status` 默认 200，`content_type` 默认 `text/plain; charset=utf-8`，`headers` 默认空映射（旧配置无需修改）。自定义头适合补充 CORS、缓存策略或调试标记；值在配置中写死，不支持模板、变量、正则或脚本。
 
-`headers` 的名称必须是有效 HTTP token，值仅允许可见 ASCII/HTAB；按大小写不区分检查重复。以下头由本地响应生成器保留，不能出现在 `headers` 中：`Content-Type`（请使用单独的 `content_type` 字段）、`Content-Length`、`Transfer-Encoding`、`Connection`、`Proxy-Connection`、`Proxy-Authenticate`、`Keep-Alive`、`TE`、`Trailer`、`Upgrade`、`HTTP2-Settings`、`Content-Encoding` 及 `Sec-WebSocket-*`。`Content-Length` 始终由实际 `body` 字节数生成，`Connection` 由本地响应 keep-alive 条件决定，因此自定义头不能改变帧边界。`mock` 仍不读取请求体；若它是启用的全主机非 `pass` 规则，规则审计的宽泛 TLS 拦截提示同样适用。
+`redirect`、`block`、`mock` 的 `headers` 共用同一套校验：名称必须是有效 HTTP token，值仅允许可见 ASCII/HTAB；按大小写不区分检查重复。以下头由本地响应生成器保留，不能出现在 `headers` 中：`Content-Type`（Mock 请使用单独的 `content_type`；Redirect/Block 固定为 `text/plain; charset=utf-8`）、`Content-Length`、`Transfer-Encoding`、`Connection`、`Proxy-Connection`、`Proxy-Authenticate`、`Keep-Alive`、`TE`、`Trailer`、`Upgrade`、`HTTP2-Settings`、`Content-Encoding` 及 `Sec-WebSocket-*`；Redirect 还禁止 `Location`。`Content-Length` 始终由实际正文/跳转说明字节数生成，`Connection` 由本地响应 keep-alive 条件决定，Location（Redirect）由 `to` 自动生成，因此自定义头不能改变这些字段或帧边界。`mock` 仍不读取请求体；若它是启用的全主机非 `pass` 规则，规则审计的宽泛 TLS 拦截提示同样适用。
 
 ### `pass`
 

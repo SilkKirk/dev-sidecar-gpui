@@ -57,7 +57,7 @@
 | WebSocket 升级穿透（HTTP/1.1 Upgrade） | ✅ 已实现（按需 MITM 与转发路径） | 仅标准无请求体 `GET` + `Connection: Upgrade` + 唯一 `Upgrade: websocket`；上游受控升级头，`101` 后双向原始字节，非 101 按普通响应；不解析帧或限制长连接 |
 | 分块请求体（`Transfer-Encoding: chunked`） | ✅ 已实现（有界缓冲） | 支持分块扩展与 trailers；解码后的正文受 `max_request_body_bytes` 限制，向上游改发准确 `Content-Length`；其他传输编码与 TE+CL 冲突明确拒绝 |
 | `rewrite_host` 请求/响应头编辑 | ✅ 已实现（静态键值） | `request_headers` / `response_headers` 可设置或删除头；拒绝 Host、Content-Length、Transfer-Encoding、Connection、Expect、Content-Encoding 等受保护头；响应正文仍流式转发 |
-| `mock` 静态响应头 | ✅ 已实现（静态键值） | `mock.headers` 可补充 CORS/Cache-Control 等；拒绝 Content-Type、帧/逐跳/编码/升级/WebSocket 握手头；Content-Length 始终由实际正文生成 |
+| 本地动作静态响应头 | ✅ 已实现（静态键值） | `redirect`/`block`/`mock` 的 `headers` 可补充 CORS/Cache-Control/Retry-After 等；拒绝 Content-Type、帧/逐跳/编码/升级/WebSocket 握手头，Redirect 另禁 Location；Content-Length 始终由实际正文生成 |
 | 规则安全审计（只读） | ✅ 已实现（规则生态第一增量） | 提示明确全主机模式触发宽泛 TLS 拦截、`rewrite_host.insecure` 与可证明的同范围后项遮蔽；不修改规则，不做完整正则重叠/语言包含分析 |
 | 客户端本地响应顺序 keep-alive | ✅ 已实现（仅本地成功 GET） | Redirect/Block/Mock 成功响应可复用同一客户端连接；无流水线、带体/Upgrade/close/HTTP1.0 关闭，空闲超时约束 |
 | 上游连接池与 keep-alive | ❌ 未实现 | 转发请求仍强制 `Connection: close`，以吞吐换实现简洁；客户端本地响应复用不是上游连接池 |
@@ -71,7 +71,7 @@
 5. **HTTP/1.1 简化传输**：为了在无 Node 生态依赖的情况下获得可审计的核心，当前代理的普通转发请求每个客户端连接处理一个请求，并在上游请求中强制 `Connection: close`；不使用 HTTP/2 或上游连接池。大文件响应按块流式转发，不整体缓存在内存；请求体（包括 chunked 解码后）则按上限整块缓冲，以保证请求头上限、正文上限和上游 `Content-Length` 一致。两个受控例外：成功的本地 Redirect/Block/Mock 对符合严格条件的 HTTP/1.1 GET 可按顺序复用同一客户端连接，每轮重新匹配并受空闲超时限制（不支持流水线）；标准 WebSocket 升级在上游返回 `101` 后同一连接退出请求生命周期，转为双向原始字节隧道，以便长连接帧持续通行。
 6. **工具链集成必须显式且可恢复**：应用不会在启动代理时自动改动 Git、npm 或 pip 配置，也不会关闭 `http.sslVerify` / `strict-ssl` 或修改工具信任库。用户点击代理“应用”或 npm/pip 包源预设后才写入用户级键并保存原文快照；代理与包源共用第一份原文快照，可任意顺序更新并整体恢复。正常停止代理、退出应用或点击“恢复”时会尝试还原；若文件在应用后被外部修改，恢复与任何新的写入都会拒绝覆盖并提示检查。包源仅接受 HTTPS，不自动探测镜像，不清理作用域 registry、extra-index-url 或 trusted-host。
 7. **网络诊断只读且有固定边界**：只有用户点击按钮才向固定目标 `github.com:443` 与内置 DoH 服务发起请求；不接受任意主机/端口输入，不经过本地代理，不携带本地配置或流量内容，不写 `traffic.jsonl`，也不自动修改 DNS、系统代理或规则。所有 TLS 连接使用可信根校验证书，不提供“忽略证书错误”的诊断开关。
-8. **头编辑只做静态、经过校验的替换**：只有 `rewrite_host` 动作支持 `request_headers` / `response_headers`（写死 ASCII 文本或 `null` 删除），只有 `mock` 支持本地响应的 `headers`（写死文本）；不支持模板、变量、正则或脚本，不允许修改影响消息帧、连接语义、内容编码或升级握手的受保护头，Mock 另禁止用 `headers` 覆盖 `content_type`。用户配置删除/覆盖何种非受保护头由其自己负责，默认规则不携带任何头编辑。
+8. **头编辑只做静态、经过校验的替换**：只有 `rewrite_host` 动作支持 `request_headers` / `response_headers`（写死 ASCII 文本或 `null` 删除），本地 `redirect`/`block`/`mock` 支持只追加的静态 `headers`（写死文本）；不支持模板、变量、正则或脚本，不允许修改影响消息帧、连接语义、内容编码或升级握手的受保护头，本地动作另禁止用 `headers` 覆盖 `Content-Type`，Redirect 还禁止覆盖生成的 `Location`。用户配置删除/覆盖何种非受保护头由其自己负责，默认规则不携带任何头编辑。
 
 ## 建议的后续里程碑
 
