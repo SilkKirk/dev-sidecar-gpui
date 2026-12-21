@@ -188,6 +188,7 @@ cargo build --release -p ds-gpui
 - `redirect.to` 必须是 `http://` 或 `https://` 前缀，status 必须是 3xx；
   `Location = to.trim_end_matches('/') + path?query`。
 - `rewrite_host` 必须有非空 host，可覆盖 port、sni、insecure；`pass` 不触发 TLS 拦截。
+- `rewrite_host` 可选 `request_headers` / `response_headers` 是静态 `BTreeMap<String, Option<String>>`（`Some` 设置/覆盖、`None` 删除）。必须校验头名为 HTTP token、值仅可见 ASCII/HTAB、禁止大小写重复；必须拒绝修改 Host、Content-Length、Transfer-Encoding、Connection、Keep-Alive、TE、Trailer、Upgrade、Expect、Proxy-*、HTTP2-Settings、Content-Encoding 等帧/逐跳/编码头。不得加入模板、变量、正则或脚本求值，旧配置缺字段时默认为空映射。
 - 非法正则或动作应在保存/编译时给出规则 ID 和可读错误，运行中热更新失败必须回滚到旧状态。
 - 修改匹配语义时同步更新默认规则校验、文档和边界测试。
 
@@ -210,6 +211,7 @@ cargo build --release -p ds-gpui
   非十六进制长度、缺失 CRLF、提前 EOF 和超长长度行/trailer。下限/上限/大小检查不得用 `unwrap` 或可溢出的加法。
 - 客户端对将被转发的有正文请求发送 `Expect: 100-continue` 时，代理先回复 `HTTP/1.1 100 Continue`
   再读取；本地 Redirect/Block/Mock 直接返回最终响应，不读取请求体。上游已拿到缓冲正文，不得转发 `Expect`。
+- `rewrite_host` 的请求头编辑在剥离原逐跳头/`Expect`、重写 `Content-Length` 后应用（覆盖同名头时必须先过滤原值，新增值按校验后的静态文本输出）；响应头编辑必须先收齐受 `max_header_bytes` 限制的完整响应头，保留状态行和未修改头/正文帧边界，头处理失败映射为 502/Failed，正文继续流式 `copy`，不得整体缓存。直接/Pass 路径与空映射保持原行为。
 - 上游失败映射为 502/504 等可理解响应并记录 `Outcome::Failed`；成功转发记录 `Forwarded`；
   本地重定向、阻断、Mock 分别记录 `Redirected`、`Blocked`、`Mocked`，不得误计数。
 - 向客户端写完 EOF 与统计记录之间可能有调度竞态，测试必须轮询等待或使用同步点，不用脆弱的 sleep。
@@ -305,7 +307,7 @@ cargo build --release -p ds-gpui
 - 网络集成测试必须设置读超时和整体超时，失败时能退出而不是拖满 job 时限。
 - 代理测试至少覆盖：重定向/Mock/上游改写、HTTPS MITM 端到端、CA 持久化与重置、规则非法正则、
   停用规则、配置默认值与错误校验、统计与日志格式。
-- 当前 `main` 基线（chunked 请求体迁移后）为 38 项 `ds-core` 测试全部通过（`v0.2.0` 发布基线为 24 项）。新增测试后更新相关文档中的基线数字，
+- 当前 `main` 基线（头改写迁移后）为 42 项 `ds-core` 测试全部通过（`v0.2.0` 发布基线为 24 项）。新增测试后更新相关文档中的基线数字，
   但不得把历史记录中的旧 run ID/旧哈希伪造成当前结果。
 - **CI 是测试结果的唯一权威**；不得在本地伪造“已运行”输出。
 

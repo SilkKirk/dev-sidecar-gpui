@@ -54,6 +54,7 @@
 | 托盘、开机自启、自动更新、安装包签名 | ❌ 未迁移 | 当前产物为单个未签名 `.exe` |
 | HTTP/2、HTTP/3、WebSocket 升级穿透 MITM | ❌ 未实现 | CONNECT 隧道本身可承载任意上层协议 |
 | 分块请求体（`Transfer-Encoding: chunked`） | ✅ 已实现（有界缓冲） | 支持分块扩展与 trailers；解码后的正文受 `max_request_body_bytes` 限制，向上游改发准确 `Content-Length`；其他传输编码与 TE+CL 冲突明确拒绝 |
+| `rewrite_host` 请求/响应头编辑 | ✅ 已实现（静态键值） | `request_headers` / `response_headers` 可设置或删除头；拒绝 Host、Content-Length、Transfer-Encoding、Connection、Expect、Content-Encoding 等受保护头；响应正文仍流式转发 |
 | 上游连接池与 keep-alive | ❌ 未实现 | 转发请求强制 `Connection: close`，以吞吐换实现简洁 |
 
 ## 有意为之的设计差异
@@ -65,13 +66,14 @@
 5. **HTTP/1.1 简化传输**：为了在无 Node 生态依赖的情况下获得可审计的核心，当前代理每个客户端连接处理一个请求，并在上游请求中强制 `Connection: close`；不使用 HTTP/2 或连接池。大文件响应按块流式转发，不整体缓存在内存；请求体（包括 chunked 解码后）则按上限整块缓冲，以保证请求头上限、正文上限和上游 `Content-Length` 一致。
 6. **工具链集成必须显式且可恢复**：应用不会在启动代理时自动改动 Git、npm 或 pip 配置，也不会关闭 `http.sslVerify` / `strict-ssl` 或修改工具信任库。用户点击“应用”后才写入用户级代理键并保存原文快照；正常停止代理、退出应用或点击“恢复”时会尝试还原。若文件在应用后被外部修改，恢复会拒绝覆盖并提示检查。
 7. **网络诊断只读且有固定边界**：只有用户点击按钮才向固定目标 `github.com:443` 与内置 DoH 服务发起请求；不接受任意主机/端口输入，不经过本地代理，不携带本地配置或流量内容，不写 `traffic.jsonl`，也不自动修改 DNS、系统代理或规则。所有 TLS 连接使用可信根校验证书，不提供“忽略证书错误”的诊断开关。
+8. **头改写只做静态、经过校验的替换**：只有 `rewrite_host` 动作支持 `request_headers` / `response_headers`，值是配置中写死的 ASCII 文本或 `null`（删除），不支持模板、变量、正则或脚本；不允许修改影响消息帧、连接语义、内容编码的受保护头。用户配置删除/覆盖何种头由其自己负责，默认规则不携带任何头编辑。
 
 ## 建议的后续里程碑
 
 1. **补齐上游工具链集成（第一增量已完成）**：Git、npm、pip 的用户级代理配置已支持显式应用、状态检查与快照恢复；npm 镜像环境变量、包源切换以及 xget / free-eye 仍待后续。
 2. **DNS 与连通性诊断（只读第一增量已完成）**：已实现手动触发的系统 DNS、DoH A 记录、候选 IP TCP 延迟测速、TLS 握手与 GitHub HTTP 响应分层检查；自动 DNS 优选、上游路由切换与持续探测仍待后续。
 3. **多平台系统代理**：macOS `networksetup`/SCNetworkConfiguration，Linux GNOME/KDE 与 `http_proxy` 环境变量；抽象为平台 trait。
-4. **传输层增强（第一增量已完成）**：`Transfer-Encoding: chunked` 请求体与 `Expect: 100-continue` 已实现；HTTP/1.1 keep-alive、连接池、请求/响应流式复用、WebSocket 升级穿透和通用头改写仍待后续。
+4. **传输层增强（前两增量已完成）**：`Transfer-Encoding: chunked` 请求体、`Expect: 100-continue` 与 `rewrite_host` 的静态请求/响应头编辑已实现；HTTP/1.1 keep-alive、连接池、请求/响应流式复用、WebSocket 升级穿透、跨更多动作的动态/模板头改写仍待后续。
 5. **桌面产品化**：托盘、开机自启、退出确认与系统代理恢复保护、应用图标、代码签名安装包、自动更新（签名校验）。
 6. **规则生态**：导入上游 JSON5 规则的安全转换器（拒绝脚本/SNI 等高风险动作），以及配置校验报告。
 

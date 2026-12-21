@@ -8,7 +8,7 @@
 
 > 这是一个可编译、可运行、可持续演进的**原生重写基线（MVP）**，不是对上游所有插件和平台能力的逐行等价移植。完整的迁移对照与边界见[迁移说明](docs/MIGRATION.md)。
 >
-> 下面描述的是 `main` 分支的最新源码；当前已发布的 `v0.2.0` 已包含“开发工具”代理配置页面，但不包含 `main` 上后续新增的“网络诊断”页面与 chunked 请求体支持。
+> 下面描述的是 `main` 分支的最新源码；当前已发布的 `v0.2.0` 已包含“开发工具”代理配置页面，但不包含 `main` 上后续新增的“网络诊断”、chunked 请求体与 `rewrite_host` 头改写支持。
 
 ## 为什么是 Rust + GPUI
 
@@ -26,6 +26,7 @@
 - **规则引擎**：精确、通配（`*.example.com`）和正则主机匹配；路径正则；按配置顺序首个命中的启用规则生效；规则可在界面中开关并即时热更新。
 - **本地代理**：单端口同时处理普通 HTTP 代理请求与 HTTPS `CONNECT`；上游超时、错误映射与响应流式转发。
 - **有界 chunked 请求体**：普通 HTTP 或按需解密的 HTTPS 转发请求支持 `Transfer-Encoding: chunked`（含分块扩展与 trailers），解码后受 `max_request_body_bytes` 限制并向上游改发准确的 `Content-Length`；支持转发请求的 `Expect: 100-continue`。
+- **`rewrite_host` 请求/响应头改写**：可选静态映射设置新值或删除已有头值，支持覆盖用户代理、补充自定义头或移除敏感请求头；头名/值经过 token 与 CR/LF 注入校验，Host、Content-Length、Transfer-Encoding、Connection 等帧/逐跳头不可修改，响应正文继续流式转发。
 - **按需 HTTPS MITM**：只对存在启用拦截规则的主机终止 TLS，其余 `CONNECT` 保持不透明隧道，不签发叶证书。
 - **证书中心**：首次启动生成 ECDSA P-256 本地根证书；按主机签发并缓存叶证书；显示指纹与路径；Windows 一键调用 `certutil` 安装到当前用户。
 - **拦截动作**：`redirect`（302 镜像前缀）、`rewrite_host`（改写上游主机，可覆盖端口、SNI、是否校验上游证书）、`block`、`mock`、`pass`。
@@ -38,7 +39,7 @@
 
 ### 尚未迁移
 
-上游的自动 DNS 优选与路由、远程配置同步、脚本注入、npm 镜像环境变量与包源切换、xget/free-eye 等扩展插件、P2P 共享、ECH、macOS/Linux 自动系统代理、托盘、自启动和自动更新尚未实现。HTTP 代理仍是 HTTP/1.1、每连接一个请求，请求体整块缓冲而非流式转发，未实现上游 keep-alive/连接池、响应解压或 WebSocket 升级穿透 MITM；`Transfer-Encoding` 仅支持 `chunked`，其他传输编码会被明确拒绝。详见[迁移说明](docs/MIGRATION.md)。
+上游的自动 DNS 优选与路由、远程配置同步、脚本注入、npm 镜像环境变量与包源切换、xget/free-eye 等扩展插件、P2P 共享、ECH、macOS/Linux 自动系统代理、托盘、自启动和自动更新尚未实现。HTTP 代理仍是 HTTP/1.1、每连接一个请求，请求体整块缓冲而非流式转发，未实现上游 keep-alive/连接池、响应解压或 WebSocket 升级穿透 MITM；`Transfer-Encoding` 仅支持 `chunked`，其他传输编码会被明确拒绝。头改写仅支持 `rewrite_host` 的静态键值，不含模板、脚本或动态变量。详见[迁移说明](docs/MIGRATION.md)。
 
 ## 界面
 
@@ -162,7 +163,7 @@
 | `action.type` | 字段 | 行为 |
 |---|---|---|
 | `redirect` | `to`、`status`（默认 302） | 返回 3xx，`Location = to + 原 path?query`。`to` 是 URL 前缀，不是完整目标 URL。 |
-| `rewrite_host` | `host`、可选 `port`、`sni`、`insecure`（默认 false） | 把上游连接改到另一个主机/端口；可选覆盖出站 TLS SNI 并跳过证书校验。 |
+| `rewrite_host` | `host`、可选 `port`、`sni`、`insecure`（默认 false）、`request_headers`、`response_headers` | 把上游连接改到另一个主机/端口；可选覆盖出站 TLS SNI、跳过证书校验，并静态设置或删除请求/响应头（值为 `null` 表示删除）。 |
 | `block` | `status`（默认 403）、可选 `body` | 本地拒绝请求。 |
 | `mock` | `status`（默认 200）、`content_type`、`body` | 不访问上游，直接返回合成响应。 |
 | `pass` | 无 | 显式直连转发；因为它是首个命中规则，会覆盖后面的规则。 |
@@ -229,11 +230,13 @@ GPUI 依赖通过 crates.io 的 `gpui = "0.3.0"` 与 `gpui_platform = "0.3.0"` �
 - 开发工具配置：npm/pip 保留其他键与换行并精确恢复、缺失 pip 文件创建后删除、重复应用更新端口、外部修改冲突不覆盖、非法代理地址拒绝、损坏快照报告、Git 临时配置往返；所有测试使用临时路径，不读写真实用户工具配置。
 - 网络诊断：DoH JSON 正常/错误/空答案解析、候选 IP 去重与 IPv4 优先、TCP 成功探测和最快候选汇总、HTTP `Content-Length` 与 chunked 读取及截断检测、HEAD 仅读响应头、报告可达性判定；测试使用内存流和本地回环监听，不访问外部网络。
 - chunked 请求体：碎片化分块与扩展/trailers 解码、超限/非法长度/缺 CRLF/提前 EOF 拒绝、TE+Content-Length 冲突与未知编码拒绝、`Expect: 100-continue` 中间响应；通过真实本地 HTTP 上游验证正文解码、`Content-Length: 9` 重写、移除 `Transfer-Encoding`/`Expect` 与转发统计。
+- `rewrite_host` 头改写：旧配置默认空编辑与显示详情、请求/响应头设置与删除、受保护帧/逐跳头拒绝、非法头名/头值注入/大小写重复拒绝；真实本地上游验证客户端请求头在到达上游前被覆盖/新增/删除，响应头对客户端生效且正文与 `Content-Length` 保持完整。
 
 CI 日志是测试结果的权威来源。
 
 ### 构建验证记录
 
+- **2026-12-21 · main rewrite_host 头改写迁移（未发布）**：源码提交 `6adc7ad0bc38c4e82b88af9994a025f8e95d417a` 的 GitHub Actions run [`50791224183`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50791224183) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` 42 passed / 0 failed，其中新增头改写校验/回环测试 4 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（归档 116,217 字节，SHA-256 `a43b54b3d4be19f949dd9fd583ffbd6e63e483f9000e0bfce7415cc9cc445efa`）已回写到提交 `7583c1458af9465ee5c9f5b727100da0fa4a5620`；同轮 `cargo-lock` 产物规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。该功能仍在 `main` 开发中，不在已发布的 `v0.2.0` 下载包内；未在本机运行可执行文件或通过真实外部站点验证头改写。
 - **2026-12-21 · main chunked 请求体迁移（未发布）**：源码提交 `992007244766f37e1dc0a0abb69e8f48afab11ee` 的 GitHub Actions run [`50787875209`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50787875209) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` 38 passed / 0 failed，其中新增 chunked/Expect 测试 5 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（归档 113,327 字节，SHA-256 `7742a74c78304d9658f69dca95cf70fc604755c28b544d051010742c90484cfa`）已回写到提交 `8cd9178200b3e1b8eb2fb4dae7eeb11249c8b9fc`；同轮 `cargo-lock` 产物规范化换行后与仓库 `Cargo.lock` 一致，无需锁文件变更。该功能仍在 `main` 开发中，不在已发布的 `v0.2.0` 下载包内；未在本机运行可执行文件或对真实外部站点进行 chunked 上传。
 - **2026-12-21 · main 网络诊断迁移（未发布）**：UI 源码提交 `7dcdb24f839c7ec9ea002e93dead49c462612814` 的 GitHub Actions run [`50783818276`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50783818276) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` 33 passed / 0 failed，其中新增网络诊断测试 9 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source`（归档 110,404 字节，SHA-256 `298dad03ff85a119c456a5f3a209a88a9a23774c0182c39a61af300678534415`）已回写为提交 `03907dc2ced7b76fb0e72977ecad7db8552e8572`；同轮 `cargo-lock` 产物规范化换行后与仓库 `Cargo.lock` 一致，无需提交锁文件变更。本功能尚在 `main` 开发中，不在已发布的 `v0.2.0` 下载包内；未在本机运行对应可执行文件或发起真实网络诊断。
 - **2026-12-21 · v0.2.0**：构建源码提交 `f1ed1920a9add27f3753968037f5a934f9d121e7`（标签 `v0.2.0`）的 GitHub Actions run [`50778741646`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50778741646) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` 24 passed / 0 failed，其中新增工具链测试 8 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。父提交 `302f1eb08401e3ce10f8f54b237abf8ef90f3c50` 将工作区版本升至 `0.2.0`，其 run `50778113166` 全绿；由此产生的 `cargo-lock` 产物仅将 `ds-core`、`ds-gpui` 的版本字段更新为 `0.2.0` 并回写为当前构建提交。Release `v0.2.0` 附件由本次成功运行的 `dev-sidecar-gpui-windows-x64` 产物（Actions 归档 6,710,809 字节，SHA-256 `0f612e9c7e6bb42a17b570e9f576d20c426c72ca4dae8b168e2ea96abf6a89fb`）解压后原样上传并重命名为 `dev-sidecar-gpui-windows-x64.exe`：**16,996,864 字节**，`MZ=0x5A4D`、PE 签名有效、optional-header magic `0x20B`、`subsystem=2`，SHA-256 **`f2f0bd98488b783d6ba2aea609a82fe196de5092328a1342f5033b832ca92002`**。GitHub Release API 报告附件状态 `uploaded`、大小与 `sha256` 摘要一致；发布后不带认证凭据从公开下载链接取得同一文件，大小和 SHA-256 复核一致。同轮 `formatted-source`（归档 99,213 字节，SHA-256 `03ae0dc040589646622e32a41bc443fa903f212d51976a96ca6fc6955570c2b2`）规范化换行后与仓库源码一致，`cargo-lock` 产物规范化换行后与仓库 `Cargo.lock` 一致。按用户要求未在本机运行可执行文件或修改系统设置，下载与实机测试由用户自行完成。

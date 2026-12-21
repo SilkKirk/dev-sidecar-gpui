@@ -143,10 +143,28 @@ action: {
   port: 443,           // 可选；默认沿用原目标端口
   sni: "fonts.googleapis.cn", // 可选；出站 TLS ServerName，默认使用 host
   insecure: false,     // 可选；跳过该规则的上游证书校验
+  request_headers: {   // 可选；发往改写后上游前的静态请求头编辑
+    "X-Custom": "value", // 设置或覆盖（同名已有值全部替换为一个）
+    "Authorization": null, // null 表示删除已有请求头
+  },
+  response_headers: {  // 可选；上游响应头到齐后对客户端响应做的静态编辑
+    "Server": "dev-sidecar-upstream",
+    "X-Frame-Options": "DENY",
+    "X-Remove-Me": null,
+  },
 }
 ```
 
 TCP 连接到改写后的 `host:port`，Host 头随之改写，出站 TLS 使用 `sni`（或 `host`）作为 ServerName。原规则 host 只用于匹配。
+
+`request_headers` 与 `response_headers` 是可选的静态映射，键为头名，值为字符串（设置/覆盖）或 `null`（删除）。头名按不区分大小写匹配，同一映射里不允许仅大小写不同的重复键；设置一个已存在的头会移除它的所有原值并追加一个新值，`null` 会移除所有同名头，未提及的头原样保留。只有 `rewrite_host` 支持头编辑；其他动作没有这些字段，也不支持模板、变量、正则或脚本。被头编辑命中的原始请求头不会再复制，因此可以覆盖 `User-Agent`，也可删除 `Authorization`/`Cookie` 等敏感头；这些静态值会随配置以明文保存，不要写入长期凭据。
+
+头名必须是合法 HTTP token，值只能是可见 ASCII（`0x20`–`0x7E`）或制表符，不能包含 CR/LF 或其他控制字符；否则规则校验失败并报告规则 ID。以下影响消息帧、连接语义、内容编码或代理协议的头禁止出现在请求或响应映射中，尝试设置/删除都会被拒绝：
+
+- 请求：`Host`、`Content-Length`、`Transfer-Encoding`、`Connection`、`Proxy-Connection`、`Proxy-Authorization`、`Proxy-Authenticate`、`Keep-Alive`、`TE`、`Trailer`、`Upgrade`、`Expect`、`HTTP2-Settings`、`Content-Encoding`。
+- 响应：`Content-Length`、`Transfer-Encoding`、`Connection`、`Proxy-Connection`、`Proxy-Authorization`、`Proxy-Authenticate`、`Keep-Alive`、`TE`、`Trailer`、`Upgrade`、`HTTP2-Settings`、`Content-Encoding`。
+
+请求头编辑发生在剥离客户端逐跳头/`Expect`、完成 chunked 解码并重写 `Content-Length` 之后；即使设置 `Connection` 为自定义值也已被校验阻止，上游连接仍固定 `Connection: close`。响应编辑只有在收到完整上游响应头后才进行，保留原始状态行、其余未修改头与 `Content-Length`/`Transfer-Encoding` 帧边界；正文仍按原流程流式复制，不会为头改写而整体缓冲。启用响应头编辑时，若上游响应头超过 `max_header_bytes` 或在完成前关闭，则记录失败并返回 502。
 
 ### `block`
 
