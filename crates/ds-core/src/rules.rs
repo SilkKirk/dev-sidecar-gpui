@@ -64,6 +64,9 @@ pub enum Action {
         to: String,
         #[serde(default = "default_redirect_status")]
         status: u16,
+        /// Static response headers appended after Location and Content-Type.
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
     },
     /// Forward the request to another upstream host. Optional `sni` overrides the outbound TLS server name.
     RewriteHost {
@@ -87,6 +90,9 @@ pub enum Action {
         status: u16,
         #[serde(default)]
         body: Option<String>,
+        /// Static response headers appended after Content-Type.
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
     },
     /// Return a synthetic response without contacting the upstream.
     Mock {
@@ -153,7 +159,13 @@ impl Action {
 
     pub fn detail(&self) -> String {
         match self {
-            Self::Redirect { to, status } => format!("{status} → {to}"),
+            Self::Redirect { to, status, headers } => {
+                let mut detail = format!("{status} → {to}");
+                if !headers.is_empty() {
+                    detail.push_str(&format!(" · 自定义响应头 {} 项", headers.len()));
+                }
+                detail
+            }
             Self::RewriteHost {
                 host,
                 port,
@@ -180,7 +192,13 @@ impl Action {
                 }
                 detail
             }
-            Self::Block { status, .. } => format!("本地返回 {status}"),
+            Self::Block { status, headers, .. } => {
+                let mut detail = format!("本地返回 {status}");
+                if !headers.is_empty() {
+                    detail.push_str(&format!(" · 自定义响应头 {} 项", headers.len()));
+                }
+                detail
+            }
             Self::Mock {
                 status,
                 content_type,
@@ -271,13 +289,25 @@ impl RuleSet {
                 .with_context(|| format!("规则 `{}` 的 host 无效", rule.id))?;
             let path = Regex::new(&rule.path)
                 .with_context(|| format!("规则 `{}` 的 path 正则无效: {}", rule.id, rule.path))?;
-            if let Action::Redirect { to, status } = &rule.action {
+            if let Action::Redirect {
+                to,
+                status,
+                headers,
+            } = &rule.action
+            {
                 if !to.starts_with("http://") && !to.starts_with("https://") {
                     anyhow::bail!("规则 `{}` 的 redirect.to 必须是 http(s) URL 前缀", rule.id);
                 }
                 if !(300..400).contains(status) {
                     anyhow::bail!("规则 `{}` 的 redirect.status 必须是 3xx", rule.id);
                 }
+                validate_local_response_headers(
+                    headers,
+                    "redirect.headers",
+                    "本地重定向固定使用 text/plain; charset=utf-8",
+                    &["location"],
+                )
+                .with_context(|| format!("规则 `{}` 的 redirect.headers 无效", rule.id))?;
             }
             if let Action::RewriteHost {
                 host,
@@ -303,21 +333,22 @@ impl RuleSet {
                 .with_context(|| format!("规则 `{}` 的 response_headers 无效", rule.id))?;
             }
             if let Action::Mock { headers, .. } = &rule.action {
-                if let Some((name, _)) = headers
-                    .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-                {
-                    anyhow::bail!(
-                        "规则 `{}` 的 mock.headers 不允许设置受保护头 `{name}`；请使用 mock.content_type",
-                        rule.id
-                    );
-                }
-                let edits = headers
-                    .iter()
-                    .map(|(name, value)| (name.clone(), Some(value.clone())))
-                    .collect::<BTreeMap<_, _>>();
-                validate_header_edits(&edits, PROTECTED_RESPONSE_HEADERS, "mock.headers")
+                validate_local_response_headers(
+                    headers,
+                    "mock.headers",
+                    "请使用 mock.content_type",
+                    &[],
+                )
                     .with_context(|| format!("规则 `{}` 的 mock.headers 无效", rule.id))?;
+            }
+            if let Action::Block { headers, .. } = &rule.action {
+                validate_local_response_headers(
+                    headers,
+                    "block.headers",
+                    "本地阻断固定使用 text/plain; charset=utf-8",
+                    &[],
+                )
+                .with_context(|| format!("规则 `{}` 的 block.headers 无效", rule.id))?;
             }
             compiled.push(CompiledRule {
                 rule: rule.clone(),
@@ -478,6 +509,30 @@ const PROTECTED_RESPONSE_HEADERS: &[&str] = &[
     "sec-websocket-version",
 ];
 
+fn validate_local_response_headers(
+    headers: &BTreeMap<String, String>,
+    label: &str,
+    content_type_hint: &str,
+    extra_protected: &[&str],
+) -> Result<()> {
+    for name in headers.keys() {
+        if name.eq_ignore_ascii_case("content-type") {
+            bail!("{label} 不允许设置受保护头 `{name}`；{content_type_hint}");
+        }
+        if extra_protected
+            .iter()
+            .any(|protected| name.eq_ignore_ascii_case(protected))
+        {
+            bail!("{label} 不允许设置受保护头 `{name}`");
+        }
+    }
+    let edits = headers
+        .iter()
+        .map(|(name, value)| (name.clone(), Some(value.clone())))
+        .collect::<BTreeMap<_, _>>();
+    validate_header_edits(&edits, PROTECTED_RESPONSE_HEADERS, label)
+}
+
 fn validate_header_edits(
     edits: &BTreeMap<String, Option<String>>,
     protected: &[&str],
@@ -562,6 +617,7 @@ mod tests {
                 Action::Redirect {
                     to: "https://mirror.example/https://github.com".into(),
                     status: 302,
+                    headers: BTreeMap::new(),
                 },
             ),
             sample_rule("all", "github.com", ".*", Action::Pass),
@@ -743,6 +799,7 @@ mod tests {
                 Action::Redirect {
                     to: "https://mirror.example".into(),
                     status: 302,
+                    headers: BTreeMap::new(),
                 },
             );
             let set = RuleSet::compile(&[rule]).unwrap();
@@ -764,6 +821,7 @@ mod tests {
             Action::Block {
                 status: 403,
                 body: None,
+                headers: BTreeMap::new(),
             },
         );
         disabled.enabled = false;
@@ -806,6 +864,7 @@ mod tests {
         let redirect = || Action::Redirect {
             to: "https://mirror.example".into(),
             status: 302,
+            headers: BTreeMap::new(),
         };
         let mut disabled_duplicate =
             sample_rule("disabled-duplicate", "example.com", "/api/.*", redirect());
@@ -955,6 +1014,127 @@ mod tests {
             let error = compile_error(headers);
             assert!(error.contains(expected), "{error}");
             assert!(error.contains("bad-mock"), "{error}");
+        }
+    }
+
+    #[test]
+    fn redirect_and_block_headers_default_empty_and_show_in_detail() {
+        let old_redirect: Rule = serde_json::from_str(
+            r#"{"id":"old-redirect","name":"旧重定向","host":"example.test","action":{"type":"redirect","to":"https://mirror.example"}}"#,
+        )
+        .unwrap();
+        let old_block: Rule = serde_json::from_str(
+            r#"{"id":"old-block","name":"旧阻断","host":"example.test","action":{"type":"block","status":403,"body":"no"}}"#,
+        )
+        .unwrap();
+        for rule in [&old_redirect, &old_block] {
+            assert!(!rule.action.detail().contains("自定义响应头"));
+        }
+        let Action::Redirect { headers, .. } = &old_redirect.action else {
+            panic!("expected redirect");
+        };
+        assert!(headers.is_empty());
+        let Action::Block { headers, .. } = &old_block.action else {
+            panic!("expected block");
+        };
+        assert!(headers.is_empty());
+
+        let headers = BTreeMap::from([
+            ("Cache-Control".into(), "no-store".into()),
+            ("X-Local".into(), "redirect".into()),
+        ]);
+        let redirect = sample_rule(
+            "redirect-headers",
+            "example.test",
+            ".*",
+            Action::Redirect {
+                to: "https://mirror.example".into(),
+                status: 302,
+                headers,
+            },
+        );
+        let set = RuleSet::compile(&[redirect]).unwrap();
+        let detail = set.match_request("example.test", "/").unwrap().action.detail();
+        assert!(detail.contains("302 → https://mirror.example"), "{detail}");
+        assert!(detail.contains("自定义响应头 2 项"), "{detail}");
+
+        let block = sample_rule(
+            "block-headers",
+            "example.test",
+            ".*",
+            Action::Block {
+                status: 403,
+                body: None,
+                headers: BTreeMap::from([("Retry-After".into(), "60".into())]),
+            },
+        );
+        let set = RuleSet::compile(&[block]).unwrap();
+        let detail = set.match_request("example.test", "/").unwrap().action.detail();
+        assert!(detail.contains("本地返回 403"), "{detail}");
+        assert!(detail.contains("自定义响应头 1 项"), "{detail}");
+    }
+
+    #[test]
+    fn redirect_and_block_headers_reject_reserved_and_invalid_fields() {
+        let headers = |entries: &[(&str, &str)]| {
+            entries
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                .collect::<BTreeMap<String, String>>()
+        };
+        for (name, expected) in [
+            ("Content-Type", "受保护头"),
+            ("Location", "受保护头"),
+            ("Content-Length", "受保护头"),
+            ("Transfer-Encoding", "受保护头"),
+            ("Connection", "受保护头"),
+            ("Content-Encoding", "受保护头"),
+            ("Upgrade", "受保护头"),
+            ("Sec-WebSocket-Accept", "受保护头"),
+            ("X-Test\r\nInjected", "不是有效的 HTTP token"),
+            ("X-Test", "可见 ASCII"),
+        ] {
+            let value = if name == "X-Test" { "中文" } else { "value" };
+            let action = Action::Redirect {
+                to: "https://mirror.example".into(),
+                status: 302,
+                headers: headers(&[(name, value)]),
+            };
+            let error = format!(
+                "{:#}",
+                RuleSet::compile(&[sample_rule("bad-redirect", "example.test", ".*", action)])
+                    .unwrap_err()
+            );
+            assert!(error.contains(expected), "{name}: {error}");
+            assert!(error.contains("bad-redirect"), "{name}: {error}");
+            assert!(error.contains("redirect.headers"), "{name}: {error}");
+        }
+
+        for (name, expected) in [
+            ("Content-Type", "block.headers"),
+            ("Content-Length", "受保护头"),
+            ("Transfer-Encoding", "受保护头"),
+            ("Connection", "受保护头"),
+            ("Upgrade", "受保护头"),
+            ("X-Test", "大小写重复"),
+        ] {
+            let map = if name == "X-Test" {
+                headers(&[("X-Test", "a"), ("x-test", "b")])
+            } else {
+                headers(&[(name, "value")])
+            };
+            let action = Action::Block {
+                status: 403,
+                body: None,
+                headers: map,
+            };
+            let error = format!(
+                "{:#}",
+                RuleSet::compile(&[sample_rule("bad-block", "example.test", ".*", action)])
+                    .unwrap_err()
+            );
+            assert!(error.contains(expected), "{name}: {error}");
+            assert!(error.contains("bad-block"), "{name}: {error}");
         }
     }
 }

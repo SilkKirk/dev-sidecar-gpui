@@ -530,7 +530,11 @@ where
         rule_id = Some(rule.id.clone());
         action_label = rule.action.label().to_string();
         match &rule.action {
-            Action::Redirect { to, status } => {
+            Action::Redirect {
+                to,
+                status,
+                headers,
+            } => {
                 let suffix = if target.path.starts_with('/') {
                     target.path.clone()
                 } else {
@@ -538,15 +542,18 @@ where
                 };
                 let location = format!("{}{}", to.trim_end_matches('/'), suffix);
                 let body = format!("Redirecting to {location}\n");
-                let headers = vec![
+                let mut response_headers = vec![
                     ("Location", location.clone()),
                     ("Content-Type", "text/plain; charset=utf-8".to_string()),
                 ];
+                for (name, value) in headers {
+                    response_headers.push((name.as_str(), value.clone()));
+                }
                 let written = write_simple_response_with_connection(
                     stream,
                     *status,
                     reason_phrase(*status),
-                    &headers,
+                    &response_headers,
                     body.as_bytes(),
                     allow_local_keep_alive,
                 )
@@ -570,15 +577,23 @@ where
                 );
                 return Ok(());
             }
-            Action::Block { status, body } => {
+            Action::Block {
+                status,
+                body,
+                headers,
+            } => {
                 let body = body
                     .clone()
                     .unwrap_or_else(|| "Blocked by dev-sidecar-gpui\n".to_string());
+                let mut response_headers = text_headers();
+                for (name, value) in headers {
+                    response_headers.push((name.as_str(), value.clone()));
+                }
                 let written = write_simple_response_with_connection(
                     stream,
                     *status,
                     reason_phrase(*status),
-                    &text_headers(),
+                    &response_headers,
                     body.as_bytes(),
                     allow_local_keep_alive,
                 )
@@ -1989,9 +2004,10 @@ mod tests {
                 "mirror",
                 "github.test",
                 "^/[^/]+/[^/]+/releases/download/.+",
-                Action::Redirect {
-                    to: "https://mirror.example/https://github.test".into(),
-                    status: 302,
+            Action::Redirect {
+                to: "https://mirror.example/https://github.test".into(),
+                status: 302,
+                headers: BTreeMap::new(),
                 },
             ),
             rule(
@@ -2862,9 +2878,10 @@ mod tests {
                 "local-redirect",
                 "redirect.test",
                 "^/go$",
-                Action::Redirect {
-                    to: "https://mirror.example/".into(),
-                    status: 302,
+            Action::Redirect {
+                to: "https://mirror.example/".into(),
+                status: 302,
+                headers: BTreeMap::new(),
                 },
             ),
         ]);
@@ -3004,6 +3021,93 @@ mod tests {
         assert_eq!(snapshot.total, 1);
         assert_eq!(snapshot.mocked, 1);
         assert_eq!(snapshot.recent[0].status, Some(200));
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn redirect_and_block_send_static_headers_without_overriding_generated_fields() {
+        let config = test_config(vec![
+            rule(
+                "headers-redirect",
+                "redirect.test",
+                "^/go$",
+                Action::Redirect {
+                    to: "https://mirror.example/base".into(),
+                    status: 302,
+                    headers: BTreeMap::from([
+                        ("Cache-Control".into(), "no-store".into()),
+                        ("X-Local".into(), "redirect".into()),
+                    ]),
+                },
+            ),
+            rule(
+                "headers-block",
+                "block.test",
+                "^/blocked$",
+                Action::Block {
+                    status: 403,
+                    body: Some("no".into()),
+                    headers: BTreeMap::from([
+                        ("Retry-After".into(), "60".into()),
+                        ("X-Local".into(), "block".into()),
+                    ]),
+                },
+            ),
+        ]);
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        let redirect = raw_http(
+            proxy.local_addr(),
+            "GET http://redirect.test/go?x=1 HTTP/1.1\r\nHost: redirect.test\r\nConnection: close\r\n\r\n",
+        );
+        let redirect_body = "Redirecting to https://mirror.example/base/go?x=1\n";
+        assert!(redirect.starts_with("HTTP/1.1 302 Found\r\n"), "{redirect}");
+        assert!(
+            redirect.contains("\r\nLocation: https://mirror.example/base/go?x=1\r\n"),
+            "{redirect}"
+        );
+        assert!(
+            redirect.contains("\r\nCache-Control: no-store\r\n"),
+            "{redirect}"
+        );
+        assert!(redirect.contains("\r\nX-Local: redirect\r\n"), "{redirect}");
+        assert!(
+            redirect.contains("\r\nContent-Type: text/plain; charset=utf-8\r\n"),
+            "{redirect}"
+        );
+        assert_eq!(redirect.matches("Location:").count(), 1);
+        assert_eq!(redirect.matches("Content-Type:").count(), 1);
+        assert_eq!(
+            redirect.matches(&format!("Content-Length: {}", redirect_body.len())).count(),
+            1,
+            "{redirect}"
+        );
+        assert!(redirect.ends_with(&format!("\r\n\r\n{redirect_body}")), "{redirect}");
+
+        let blocked = raw_http(
+            proxy.local_addr(),
+            "GET http://block.test/blocked HTTP/1.1\r\nHost: block.test\r\nConnection: close\r\n\r\n",
+        );
+        assert!(blocked.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{blocked}");
+        assert!(blocked.contains("\r\nRetry-After: 60\r\n"), "{blocked}");
+        assert!(blocked.contains("\r\nX-Local: block\r\n"), "{blocked}");
+        assert!(
+            blocked.contains("\r\nContent-Type: text/plain; charset=utf-8\r\n"),
+            "{blocked}"
+        );
+        assert_eq!(blocked.matches("Content-Type:").count(), 1);
+        assert_eq!(blocked.matches("Content-Length: 2").count(), 1, "{blocked}");
+        assert!(blocked.ends_with("\r\n\r\nno"), "{blocked}");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 2);
+        assert_eq!(snapshot.redirected, 1);
+        assert_eq!(snapshot.blocked, 1);
         let _ = fs::remove_dir_all(home);
     }
 }
