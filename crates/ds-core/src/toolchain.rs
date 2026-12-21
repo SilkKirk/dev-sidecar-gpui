@@ -566,7 +566,7 @@ fn set_npmrc_proxy(original: &str, proxy_url: &str) -> String {
 
 fn pip_key(content: &str) -> Option<&str> {
     let trimmed = content.trim_start();
-    let delimiter = trimmed.find(|character| character == '=' || character == ':')?;
+    let delimiter = trimmed.find(['=', ':'])?;
     Some(trimmed[..delimiter].trim())
 }
 
