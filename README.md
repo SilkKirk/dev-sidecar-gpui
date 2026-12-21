@@ -8,7 +8,7 @@
 
 > 这是一个可编译、可运行、可持续演进的**原生重写基线（MVP）**，不是对上游所有插件和平台能力的逐行等价移植。完整的迁移对照与边界见[迁移说明](docs/MIGRATION.md)。
 >
-> 下面描述的是 `main` 分支的最新源码；已发布的 `v0.1.1` 下载包不包含其后的“开发工具”代理配置页面。
+> 下面描述的是 `main` 分支的最新源码；当前已发布的 `v0.2.0` 已包含“开发工具”代理配置页面。
 
 ## 为什么是 Rust + GPUI
 
@@ -85,13 +85,13 @@
 
 ## 下载已发布版本
 
-最新版本：[**DevSidecar GPUI v0.1.1 · Windows x64（无黑窗）**](https://github.com/SilkKirk/dev-sidecar-gpui/releases/tag/v0.1.1)。
+最新版本：[**DevSidecar GPUI v0.2.0 · Windows x64（开发工具代理配置）**](https://github.com/SilkKirk/dev-sidecar-gpui/releases/tag/v0.2.0)。
 
-直接下载：[`dev-sidecar-gpui-windows-x64.exe`](https://github.com/SilkKirk/dev-sidecar-gpui/releases/download/v0.1.1/dev-sidecar-gpui-windows-x64.exe)（16,830,464 字节，无需安装 Rust 或 Node.js）。
+直接下载：[`dev-sidecar-gpui-windows-x64.exe`](https://github.com/SilkKirk/dev-sidecar-gpui/releases/download/v0.2.0/dev-sidecar-gpui-windows-x64.exe)（**16,996,864 字节**，无需安装 Rust 或 Node.js，也无需 GitHub 登录）。
 
-`v0.1.1` 修复了 release 程序启动时出现黑色控制台窗口的问题；`v0.1.0` 旧版仍保留用于追溯，Windows 用户请下载 `v0.1.1`。
+`v0.2.0` 新增 **开发工具** 页，可显式把 Git、npm、pip 的用户级代理配置指向本地边车并安全恢复，同时保留 `v0.1.1` 的无黑窗 GUI 子系统。`v0.1.1` 与存在控制台窗口的 `v0.1.0` 仍保留用于追溯，Windows 用户请下载 `v0.2.0`。
 
-`v0.1.1` SHA-256：`379092fa16baa093898c3f63219b72ae4bc9eb096eb1378e8d67cdcc48bc2d0f`。
+`v0.2.0` SHA-256：`f2f0bd98488b783d6ba2aea609a82fe196de5092328a1342f5033b832ca92002`。
 
 > 仓库为公开仓库，Release 附件可直接下载。可执行文件未做代码签名，Windows SmartScreen 可能提示未知发布者；请核对下文 SHA-256。
 
@@ -110,8 +110,9 @@
 
 1. 打开 **证书中心**，点击 **安装到当前用户**，在 Windows 弹出的证书向导中确认，然后重启浏览器。
 2. 回到 **总览** 点击 **启动代理**。默认 `system_proxy.auto_enable = true`，启动成功后会尝试把当前用户系统代理设为 `127.0.0.1:31181`。
-3. 访问 GitHub Release 下载地址，命中规则的请求会在 **流量日志** 中显示为“重定向镜像”；其他 HTTPS 主机只显示为 `CONNECT 隧道`。
-4. 不用时点击 **停止代理**；应用也会在退出时尝试恢复系统代理。若异常退出导致无法上网，请在 Windows 设置中关闭手动代理，或重新打开应用点击 **恢复直连**。
+3. 如需让 Git、npm 或 pip 经本地代理访问网络，打开 **开发工具** 页，在代理运行中按需点击 **应用本地代理**；停止或退出时尝试恢复。详见[开发工具代理配置](#开发工具代理配置)。
+4. 访问 GitHub Release 下载地址，命中规则的请求会在 **流量日志** 中显示为“重定向镜像”；其他 HTTPS 主机只显示为 `CONNECT 隧道`。
+5. 不用时点击 **停止代理**；应用也会在退出时尝试恢复系统代理和已应用的工具配置。若异常退出导致无法上网，请在 Windows 设置中关闭手动代理，或重新打开应用点击 **恢复直连** 并检查 **开发工具** 页。
 
 > 默认镜像前缀是公共第三方服务 `https://ghfast.top/`，仅作为开箱即用的示例，可用性、速度和隐私策略不由本项目保证。你可以在配置中替换成自己的镜像或关闭对应规则。涉及登录凭据的请求不建议走第三方镜像。
 
@@ -222,7 +223,8 @@ CI 日志是测试结果的权威来源。
 
 ### 构建验证记录
 
-- **2026-12-21 · main 工具链迁移（尚未发布）**：工具链功能源码提交 `3423380a07f7d958bf5984ed7b8d6ea5c9504470` 的 GitHub Actions run [`50771735127`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50771735127) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` 24 passed / 0 failed，其中新增工具链测试 8 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source` 产物（99,100 字节，SHA-256 `a6b31d9d4c774b90814a7dc72d8921e68c2a0dc973bc87a672a7d7e4ea084a5b`）已由 runner 的 `cargo fmt --all` 格式化并回写本地，相关提交为 `f3ef7fa8d2da8d456f06c6eb3ee3d1515b5537e6`；同轮 `cargo-lock` 产物解压后与仓库 `Cargo.lock` 在 CRLF 归一化后逐字节一致，无需提交锁文件差异。对应 Windows 可执行文件仅下载至临时目录做静态检查：16,997,376 字节，SHA-256 `f8396bcadac5cdba647089f9b8345eb7ef694b8f9fe7a0e22c6e6129e254b5f5`，`MZ=0x5A4D`、PE 签名有效、`subsystem=2`；未在本机运行，也不代表已发布。
+- **2026-12-21 · v0.2.0**：构建源码提交 `f1ed1920a9add27f3753968037f5a934f9d121e7`（标签 `v0.2.0`）的 GitHub Actions run [`50778741646`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50778741646) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` 24 passed / 0 failed，其中新增工具链测试 8 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。父提交 `302f1eb08401e3ce10f8f54b237abf8ef90f3c50` 将工作区版本升至 `0.2.0`，其 run `50778113166` 全绿；由此产生的 `cargo-lock` 产物仅将 `ds-core`、`ds-gpui` 的版本字段更新为 `0.2.0` 并回写为当前构建提交。Release `v0.2.0` 附件由本次成功运行的 `dev-sidecar-gpui-windows-x64` 产物（Actions 归档 6,710,809 字节，SHA-256 `0f612e9c7e6bb42a17b570e9f576d20c426c72ca4dae8b168e2ea96abf6a89fb`）解压后原样上传并重命名为 `dev-sidecar-gpui-windows-x64.exe`：**16,996,864 字节**，`MZ=0x5A4D`、PE 签名有效、optional-header magic `0x20B`、`subsystem=2`，SHA-256 **`f2f0bd98488b783d6ba2aea609a82fe196de5092328a1342f5033b832ca92002`**。GitHub Release API 报告附件状态 `uploaded`、大小与 `sha256` 摘要一致；发布后不带认证凭据从公开下载链接取得同一文件，大小和 SHA-256 复核一致。同轮 `formatted-source`（归档 99,213 字节，SHA-256 `03ae0dc040589646622e32a41bc443fa903f212d51976a96ca6fc6955570c2b2`）规范化换行后与仓库源码一致，`cargo-lock` 产物规范化换行后与仓库 `Cargo.lock` 一致。按用户要求未在本机运行可执行文件或修改系统设置，下载与实机测试由用户自行完成。
+- **2026-12-21 · v0.2.0 开发阶段**：工具链功能源码提交 `3423380a07f7d958bf5984ed7b8d6ea5c9504470` 的 GitHub Actions run [`50771735127`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50771735127) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` 24 passed / 0 failed，其中新增工具链测试 8 项；其余目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。该运行生成的 `formatted-source` 产物（99,100 字节，SHA-256 `a6b31d9d4c774b90814a7dc72d8921e68c2a0dc973bc87a672a7d7e4ea084a5b`）已由 runner 的 `cargo fmt --all` 格式化并回写本地，相关提交为 `f3ef7fa8d2da8d456f06c6eb3ee3d1515b5537e6`；同轮 `cargo-lock` 产物解压后与仓库 `Cargo.lock` 在 CRLF 归一化后逐字节一致，无需提交锁文件差异。对应 Windows 可执行文件仅下载至临时目录做静态检查：16,997,376 字节，SHA-256 `f8396bcadac5cdba647089f9b8345eb7ef694b8f9fe7a0e22c6e6129e254b5f5`，`MZ=0x5A4D`、PE 签名有效、`subsystem=2`；未在本机运行。该开发阶段产物未作为 Release 上传，正式附件来自上方 run `50778741646`。
 - **2026-12-21 · v0.1.1**：构建源码提交 `1a6e4d1d0c29a23d8158f4d58b5585f2d23a30ab` 的 GitHub Actions run [`50766433752`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50766433752) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（16 passed / 0 failed）、release 构建、新增 PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。
 - Release `v0.1.1` 附件由该成功运行的 `dev-sidecar-gpui-windows-x64` 产物解压后原样上传：16,830,464 字节，PE 头 `4D 5A`，SHA-256：`379092fa16baa093898c3f63219b72ae4bc9eb096eb1378e8d67cdcc48bc2d0f`；GitHub Release API 报告状态 `uploaded`，附件 `sha256` 摘要与上传前文件一致。后续 `main` 提交 `27876ca9a9f6a6de93b8a50eaae164f3d633a768` 仅同步 CI 生成的 `Cargo.lock` 版本为 `0.1.1`，对应 CI 同样成功。本版按用户要求未再做发布后的下载校验，由用户自行下载运行验证。
 - **v0.1.0（历史）**：以下为上一版记录，其可执行文件启动时会出现黑色控制台窗口。
