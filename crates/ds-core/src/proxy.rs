@@ -1909,7 +1909,7 @@ mod tests {
             assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
 
             let (mut client, mut server) = tokio::io::duplex(4096);
-            server.write_all(b"fixed body").await.unwrap();
+            server.write_all(b"ed body").await.unwrap();
             let head = request_head(&[
                 ("Content-Length", "10"),
                 ("Expect", "100-continue"),
