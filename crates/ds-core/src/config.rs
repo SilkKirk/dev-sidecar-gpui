@@ -14,12 +14,19 @@ pub const DEFAULT_CONFIG_SOURCE: &str = include_str!("../resources/default-confi
 
 /// Root configuration persisted as JSON5 in the dev-sidecar home directory.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
 pub struct Config {
+    #[serde(default = "default_version")]
     pub version: u32,
+    #[serde(default)]
     pub server: ServerConfig,
+    #[serde(default)]
     pub system_proxy: SystemProxyConfig,
+    #[serde(default)]
     pub rules: Vec<Rule>,
+}
+
+fn default_version() -> u32 {
+    1
 }
 
 impl Default for Config {
