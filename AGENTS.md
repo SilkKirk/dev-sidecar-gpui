@@ -1,0 +1,343 @@
+# AGENTS.md — DevSidecar GPUI 开发规范
+
+本文件适用于本仓库的全部目录，是协作者和编码代理修改本项目的工程约定。
+在本仓库工作前先阅读本文件，再阅读与任务相关的 `README.md`、`docs/` 和源码。
+
+## 1. 项目定位
+
+DevSidecar GPUI 是用 **Rust + GPUI 0.3.0** 编写的本地开发者代理桌面应用，
+设计参考 [docmirror/dev-sidecar](https://github.com/docmirror/dev-sidecar)。
+
+- 它不是 Electron/Node.js 项目的换皮，代理与界面都必须是原生 Rust 实现。
+- 目标是可维护、可测试、可演进的**原生重写基线**，不宣称与上游功能完全等价。
+- 产品文案、文档和提交说明使用简体中文；代码标识符、日志字段名和配置键使用英文。
+- 用户可见的界面文案应简洁、明确、可操作；内部错误信息应带上下文，便于定位。
+
+## 2. 不可违反的约束
+
+### 2.1 本地只写源码，编译只在 GitHub Actions
+
+1. **不得在本机安装 Rust 工具链**（`rustup`、`cargo`、`rustc` 等），也不要运行
+   `cargo add`、`cargo build`、`cargo test`、`cargo fmt`、`cargo clippy`。
+   本项目的开发机只保存和编辑源代码。
+2. 所有编译、格式化、静态检查、测试和可执行文件构建，必须在 GitHub Actions 的
+   `windows-latest` runner 上完成。
+3. 不得在项目目录留下 `target/`、`*.exe`、`*.pdb`、`*.dll`、安装包或本地证书。
+   下载用于核验的 CI 产物必须先解压到系统临时目录，并只从临时目录运行或检查。
+4. 不得把“本机可以编译”“应该能通过”当作验证结果。结论必须来自具体 CI 运行或命令输出。
+5. 下载的可执行文件仅用于校验哈希、PE 头/文件大小等静态检查。**代理启停、证书安装、
+   系统代理修改和 GUI 实机测试由用户执行**；除非用户明确授权，不得自行运行 exe 或改动
+   系统代理/证书存储。
+
+### 2.2 安全与隐私底线
+
+- 不提交凭据、访问令牌、Cookie、私钥、根证书私钥、用户配置或日志。
+  读取本地凭据用于发布时，只能保存在进程内存或受保护临时位置，禁止输出或写入仓库。
+- 默认监听地址必须是 `127.0.0.1:31181`；不得静默改为 `0.0.0.0` 或公网地址。
+- 默认必须校验上游 TLS 证书，默认不得开启 `insecure`/`verify_upstream_tls = false`。
+- HTTPS MITM 必须保持**按需**：只有 `server.intercept = true` 且主机命中启用的非 `pass`
+  规则时才签发叶证书；未命中主机只能作为不透明 `CONNECT` 隧道转发。
+- 日志不得包含查询串、请求头、Cookie、Authorization、请求体或响应体。
+- 不自动拉取远程配置，不在代理进程内执行远程 JavaScript。
+- 不加入遥测、统计上报、自动上传配置或流量内容的行为。
+- 新增默认外部镜像、放宽证书校验或扩大拦截范围，必须有明确理由、安全说明和测试。
+- 修改 `docs/SECURITY.md` 对应的行为时，必须同步更新安全文档。
+
+## 3. 仓库结构与职责边界
+
+```text
+.
+├─ AGENTS.md                         # 本开发规范
+├─ Cargo.toml                        # Rust workspace（edition 2024，resolver 2）
+├─ Cargo.lock                        # 由 CI 成功构建解析并回写的锁文件
+├─ rust-toolchain.toml               # stable + rustfmt/clippy（仅在 runner 使用）
+├─ rustfmt.toml                      # 格式化配置
+├─ .github/workflows/ci.yml          # 唯一的构建、检查、测试入口
+├─ crates/
+│  ├─ ds-core/                       # 无 GPUI 依赖的代理核心
+│  │  ├─ resources/default-config.json
+│  │  └─ src/{config,rules,proxy,ca,stats,system_proxy,lib}.rs
+│  └─ ds-gpui/                       # 原生 GPUI 桌面应用
+│     └─ src/{main,app,theme}.rs
+├─ docs/{CONFIGURATION,MIGRATION,SECURITY}.md
+├─ README.md
+├─ LICENSE                           # 上游 MPL-2.0，保留原文
+└─ NOTICE
+```
+
+### 3.1 分层规则
+
+- `ds-core` **不得依赖 GPUI、窗口类型、界面状态或用户配置目录之外的 UI 概念**。
+  代理、规则、证书、统计和系统集成必须能脱离窗口做无头测试。
+- `ds-gpui` 负责视图、状态编排和用户操作反馈；网络和证书逻辑放在 `ds-core`，
+  不要在 `app.rs` 中另写一套代理或规则实现。
+- 依赖方向只能是 `ds-gpui → ds-core`。禁止循环依赖或把核心逻辑复制进 UI。
+- 新增模块时优先放入已有 crate 的清晰文件；跨 crate 公共 API 必须经 `ds-core/src/lib.rs`
+  显式导出，并保持最小接口面。
+
+### 3.2 文件归属速查
+
+| 修改内容 | 主要位置 |
+|---|---|
+| 配置结构、默认值、持久化、校验 | `crates/ds-core/src/config.rs`、`resources/default-config.json` |
+| 主机匹配、路径正则、动作定义 | `crates/ds-core/src/rules.rs` |
+| HTTP/HTTPS 代理、上游转发、CONNECT/MITM | `crates/ds-core/src/proxy.rs` |
+| 根 CA、叶证书、rustls 配置 | `crates/ds-core/src/ca.rs` |
+| 流量计数、最近记录、JSONL 日志 | `crates/ds-core/src/stats.rs` |
+| Windows 用户级系统代理 | `crates/ds-core/src/system_proxy.rs` |
+| 窗口入口与最小尺寸 | `crates/ds-gpui/src/main.rs` |
+| 页面、状态、交互、文案 | `crates/ds-gpui/src/app.rs` |
+| 颜色、按钮、标签、卡片、格式工具 | `crates/ds-gpui/src/theme.rs` |
+| 格式化、检查、测试、构建、上传产物 | `.github/workflows/ci.yml` |
+
+## 4. 标准开发流程
+
+1. **先读再改**：读取相关源码、默认配置和文档；确认当前工作树状态，不覆盖用户已有改动。
+2. **界定范围**：把改动限制在任务需要的最小模块；不顺手升级 GPUI/rustls 大版本或重排无关代码。
+3. **本地只写源码**：完成 Rust、配置、文档变更；需要依赖时修改相应 `Cargo.toml`，不手改 `Cargo.lock`。
+4. **推送到 GitHub 触发 CI**：使用正常提交（不改写公共历史，不强制推送），等待 `CI` 工作流完成。
+5. **按 CI 真实输出修复**：编译、Clippy 或测试失败时读取对应 job 日志与具体诊断，
+   修复根因后再次推送。不要为了变绿删除或跳过失败测试、放宽 lint 或吞掉错误。
+6. **回写 runner 的格式化结果**：从成功运行（或已通过格式化步骤的运行）下载
+   `formatted-source` 产物，将其中的 `crates/**/*.rs` 覆盖回本地并提交。不要长期保留
+   “只有 runner 上是 rustfmt 格式”的漂移状态。
+7. **回写依赖锁文件**：从同一轮成功构建的 `cargo-lock` 产物取 `Cargo.lock`，核对后提交。
+8. **更新文档与验证记录**：行为、配置、权限或限制变化时更新对应文档；发布时记录真实 run ID、
+   commit、大小和 SHA-256。
+9. **交付时如实说明**：列出完成项、CI 证据、未验证项和已知限制，不把“编译通过”说成“功能已实测”。
+
+若 GitHub HTTPS 推送在当前网络不可用，可使用 GitHub Git Data API 基于远端 `main` 的最新提交
+创建等价的树和提交；此方式只作为传输回退，仍需保持完整源码、父提交、提交信息和文件内容一致，
+不得覆盖他人提交。通过 API 产生的提交 SHA 与本地提交不同是正常的，以远端树内容为准。
+
+### 4.1 CI 是构建权威
+
+`.github/workflows/ci.yml` 当前按以下顺序执行，任何调整都要保持门禁强度：
+
+```text
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release -p ds-gpui
+上传 target/release/dev-sidecar-gpui.exe
+上传 Cargo.lock
+```
+
+- 本机无 Rust 工具链时，**runner 上的 `cargo fmt --all` 是格式化权威**；不要改成只检查格式，
+  否则未格式化的源码会在无人能本地格式化的流程中直接失败。应下载 `formatted-source` 回写。
+- `clippy -D warnings` 必须保持零警告；不得在仓库级配置中批量 `allow` 新告警来绕过检查。
+- 测试失败先修复代码或测试本身；只有测试假设错误或竞态时可改测试，并说明理由。
+- 新增或修改构建步骤、依赖、权限时，同步检查 `permissions: contents: read` 是否仍最小化。
+- Actions 使用 GitHub 托管 runner；不要在仓库里保存 runner 令牌或 PAT。
+
+### 4.2 读取 CI 结果与产物
+
+使用 GitHub API 或 Actions 页面查看 `status`、`conclusion`、各步骤与 job 日志。
+日志可能带 ANSI 颜色，提取诊断前先剥离；只引用真实错误与最终结论。
+
+需要在本机核验产物时：
+
+1. 从**具体成功 run** 下载 `dev-sidecar-gpui-windows-x64` 与 `cargo-lock`；
+2. 解压至临时目录，核对文件大小、PE 魔数 `4D 5A` 和 SHA-256；
+3. 记录 run ID、提交 SHA 与产物摘要；
+4. 清理或把临时文件留在仓库外，不提交二进制。
+
+## 5. Rust 编码规范
+
+- 使用 Rust edition 2024，工具链为 stable；代码必须能通过 CI 使用的 rustfmt 与 Clippy 版本。
+- 保持模块小而清晰，优先使用标准库与已有依赖；引入新 crate 必须说明必要性和维护成本。
+- 错误处理使用 `anyhow::Result` / `Context`；错误应包含失败对象或上下文。
+  面向用户的错误优先使用中文，并给出下一步（例如“请先停止代理”）。
+- 生产路径禁止无理由的 `unwrap()`/`expect()`/索引 panic；仅在静态不变量有明确证明时使用，
+  例如内置默认配置解析。测试代码可使用 `unwrap()`。
+- 不吞掉 I/O、证书、保存配置或系统代理错误。可忽略的清理型错误（如写日志失败）应显式 `let _ =`。
+- 异步代码不得在跨 `.await` 时持有 `std::sync::Mutex/RwLock` 守卫；先克隆所需数据再加锁读取。
+- 不阻塞 GPUI 主线程做网络 I/O、证书流水线或长等待；这类工作放在 `ds-core` 的 Tokio 运行时。
+- 注释解释“为什么”和约束，不复述代码。安全相关不变量、依赖 pin 或平台异常必须有注释。
+- 提交遵循 Conventional Commits 风格：`feat(core): ...`、`fix(ui): ...`、`test(config): ...`、
+  `docs: ...`、`chore: ...`、`ci: ...`。一次提交只包含一个可描述的逻辑改动。
+
+## 6. ds-core 关键不变量
+
+以下约束是已踩过的坑或安全边界，修改相关代码时必须保留并有测试覆盖。
+
+### 6.1 配置（`config.rs`、`default-config.json`）
+
+- 数据目录默认 `%USERPROFILE%\.dev-sidecar`，可用 `DEVSIDECAR_HOME` 覆盖；
+  配置文件名为 `config.json5`，允许 JSON5 语法，界面保存时写严格 JSON。
+- 默认 `version = 1`、`server.host = "127.0.0.1"`、`server.port = 31181`。
+- 已存在的配置文件解析失败时**不得覆盖原文件**；UI 会尝试备份为 `config.invalid.json5` 并临时使用默认配置。
+- 内置默认配置 `resources/default-config.json` 必须是合法 JSON。
+- **不要给 `Config` 结构体整个加 `#[serde(default)]`**：其 `Default` 读取嵌入默认配置，
+  serde 缺字段时会递归调用自身导致栈溢出。字段级默认值只能指向简单常量/简单子结构。
+- JSON5 仅在严格 JSON 解析失败时作为回退，并在 64 MiB 栈的专用线程中解析（pest 递归需要）。
+- `pest`、`pest_derive`、`pest_generator` 暂固定 `=2.8.8`：更新的 2.9.x 原生栈保护会在 Windows
+  调试测试线程误报 `stack limit reached`。移除 pin 前必须以 CI Windows 实测证明可放宽。
+- 新增配置字段必须有默认值、校验、文档（`docs/CONFIGURATION.md`）和至少一个测试。
+- 写入失败必须返回错误，不能只更新内存状态假装保存成功。
+
+### 6.2 规则（`rules.rs`）
+
+- 规则数组顺序即优先级，**首个同时命中 host 和 path 的启用规则生效**；停用规则完全忽略。
+- host 先去空白、去方括号、去尾点并转小写。不含元字符为精确匹配；`*`/`?` 为通配；
+  以 `^`/`$` 或包含 `(`、`[`、`|`、`\` 时按大小写不敏感正则处理。
+- path 正则匹配 `path?query`，区分大小写；流量日志只保存不含查询串的 path。
+- `redirect.to` 必须是 `http://` 或 `https://` 前缀，status 必须是 3xx；
+  `Location = to.trim_end_matches('/') + path?query`。
+- `rewrite_host` 必须有非空 host，可覆盖 port、sni、insecure；`pass` 不触发 TLS 拦截。
+- 非法正则或动作应在保存/编译时给出规则 ID 和可读错误，运行中热更新失败必须回滚到旧状态。
+- 修改匹配语义时同步更新默认规则校验、文档和边界测试。
+
+### 6.3 代理（`proxy.rs`）
+
+- 单端口同时处理普通 HTTP 代理请求和 `CONNECT`，默认端口 31181。
+- `RunningProxy::start` 绑定监听、加载/创建 CA、创建运行时并启动 accept 循环；
+  停止时通过 oneshot 关闭监听并用短 grace period 关闭 Tokio runtime；`Drop` 也必须清理。
+- 规则在运行中通过 `RwLock<Arc<RuleSet>>` 原子热替换；端口和服务级 TLS 选项需要重启生效。
+- 对命中 `intercept` 的 CONNECT 才用本地 CA 的 `server_config(host)` 做 TLS 终止；
+  未命中只建立上游 TCP 隧道。默认只对 CA 签发覆盖匹配主机的叶证书并内存缓存。
+- 当前传输模型是有意简化的 **HTTP/1.1、每客户端连接一个请求**：
+  上游请求强制 `Connection: close`，移除逐跳头；响应首块读取后流式 `copy` 到客户端，
+  **不得把大响应整体读入内存**。禁止悄悄扩大成未经验证的 HTTP/2/长连接实现。
+- 请求体上限 `max_request_body_bytes`、请求头上限 `max_header_bytes`、超时 `default_timeout_ms`
+  必须对所有新路径生效。当前不支持 `Transfer-Encoding: chunked` 请求体，明确拒绝并返回错误。
+- 上游失败映射为 502/504 等可理解响应并记录 `Outcome::Failed`；成功转发记录 `Forwarded`；
+  本地重定向、阻断、Mock 分别记录 `Redirected`、`Blocked`、`Mocked`，不得误计数。
+- 向客户端写完 EOF 与统计记录之间可能有调度竞态，测试必须轮询等待或使用同步点，不用脆弱的 sleep。
+- 不要记录重复或相互矛盾的统计；一次请求只落一条 `TrafficRecord`。
+
+### 6.4 证书（`ca.rs`）
+
+- 首次使用自动生成 ECDSA P-256 根证书；根 CA 有效期约 10 年，叶证书约 365 天；
+  私钥写到 `ca/root-ca.key`（Unix 设 0600），证书为 `ca/root-ca.crt`，主题为
+  `DevSidecar Rust Local Root CA`。
+- CA 材料只在数据目录和内存缓存中存在；缓存键为归一化小写主机名；相同主机复用同一 rustls `ServerConfig`。
+- `CertificateAuthority::reset` 仅允许在代理停止时由 UI 调用；重新生成后旧证书应手动移除。
+- 证书 PEM 的 SHA-256 前缀仅用于界面人工核对；它不是完整证书指纹替代品，不要用于安全决策。
+- rustls 使用与 rcgen 共用的 `ring` provider；相关 `#[allow(deprecated)]` 是对 ring 后量子提示的
+  有意限定，升级密码库时重新评估，不要随意扩散 allow。
+- 不把演示证书、固定私钥或真实用户私钥写入仓库/测试夹具。
+
+### 6.5 统计与日志（`stats.rs`）
+
+- 环形缓冲最多 300 条；UI 流量页最多展示最近 80 条；`total` 等计数为本次代理运行累计，`reset` 时清零；
+  JSONL 追加写入，不自动清理历史。
+- 日志路径 `logs/traffic.jsonl`；字段变更需保持向后兼容或提升 `version` 并写迁移说明。
+- 内存统计与文件写入都在 `Stats::record` 中完成；文件写入失败不影响代理主路径，但不得把敏感信息补进日志。
+- UI 每约 800ms 读取快照；`clear_recent` 只清显示队列，不清累计计数与历史文件。
+
+### 6.6 系统代理（`system_proxy.rs`）
+
+- 只支持 Windows 当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`，
+  写入 `ProxyEnable`、`ProxyServer`、`ProxyOverride` 并调用 WinINet 刷新；不修改 HKLM。
+- 非 Windows 必须返回可操作错误，UI 说明手动配置；不得假装成功。
+- UI 的 `system_proxy_owned` 标志表示“当前系统代理是否由本次应用运行设置”，只有它为真时
+  自动恢复才应关闭系统代理；停止代理和退出应用都会尝试恢复，并报告失败。
+- 自动设置必须由 `system_proxy.auto_enable` 控制；系统代理地址取 `server.client_address()`，
+  `0.0.0.0` 对客户端映射为 `127.0.0.1`。不要加入 PAC 脚本、服务安装或 UAC 提权。
+- 新增平台支持时保持“先记录归属，再修改；恢复失败可见”的原则，并加平台条件编译测试。
+
+## 7. GPUI 界面规范
+
+- `gpui` 与 `gpui_platform` 必须保持相同版本（当前 `0.3.0`），由 `Cargo.lock` 锁定。
+  GPUI 是 pre-1.0，升级前必须查对应版本的真实 API/示例，并单独提交升级，不混在业务改动中。
+- 主题常量、按钮、开关、标签、卡片和格式函数集中在 `theme.rs`；新 UI 不得散落任意十六进制颜色。
+- 页面由 `Page` 枚举驱动；新增/删除页面时同步更新 `code/title/subtitle`、侧栏导航项、顶栏标题和
+  `render` 的 `match` 分支，确保用户能到达新页面。
+- 所有可交互控件必须有稳定且唯一的 `id`，便于可访问性和后续 UI 自动化；命名沿用现有
+  `nav-*`、`rule-toggle-*`、`topbar-toggle-proxy` 等 `kebab-case` 风格。
+- 事件处理使用 `cx.listener(...)`，修改状态后调用 `cx.notify()`；异步周期任务用
+  `cx.spawn`/`background_executor().timer`，窗口销毁后应自然退出。
+- 业务操作必须给用户明确反馈：成功设置 `Notice::ok`，失败设置 `Notice::error` 并保留错误上下文；
+  不要静默吞掉失败，也不要在操作失败后显示与实际状态相反的提示。
+- 修改配置前考虑运行中锁定：端口、HTTPS 解密、上游校验和根证书重置仅在代理停止时可改；
+  规则开关可在运行中原子热更新。若增加可热更新配置，必须实现并测试真实热更新路径。
+- 保存失败要回滚内存开关，避免界面状态与磁盘配置不一致。
+- 外部进程（`certutil`、`explorer`、`cmd /C start` 等）只通过参数数组调用，不拼接 shell 字符串；
+  为不存在或失败的启动提供可读错误。
+- UI 文案使用中文、简短、面向结果；不要通过文案承诺未实现的上游功能。
+
+当前六个页面：总览、代理规则、流量日志、证书中心、系统与设置、关于与迁移。
+“已实现/未迁移”列表必须与 `docs/MIGRATION.md` 及真实代码一致。
+
+## 8. 测试规范
+
+- 新增行为必须有测试；缺陷修复优先补一个能在修复前失败的回归测试。
+- 纯逻辑放进 `#[cfg(test)] mod tests`；跨模块/真实 socket 的端到端测试也可放同一模块的测试中，
+  但必须使用回环地址和临时端口，不访问外部网络/真实镜像。
+- 测试数据使用 `std::env::temp_dir()` 下带进程 ID 和纳秒值唯一命名的目录，结束后清理。
+  严禁写入用户真实 `%USERPROFILE%\.dev-sidecar`。
+- 不依赖固定端口；使用 `127.0.0.1:0` 获取空闲端口。测试里的系统代理配置必须显式关闭
+  `auto_enable`，绝不能真实改写测试机系统代理或安装证书。
+- 异步/并发断言必须有超时或最终一致等待（例如轮询 `StatsSnapshot::total`）；
+  不要用“客户端收到 EOF 时统计一定已写入”的脆弱假设。
+- 网络集成测试必须设置读超时和整体超时，失败时能退出而不是拖满 job 时限。
+- 代理测试至少覆盖：重定向/Mock/上游改写、HTTPS MITM 端到端、CA 持久化与重置、规则非法正则、
+  停用规则、配置默认值与错误校验、统计与日志格式。
+- 当前基线（v0.1.0）为 16 项 `ds-core` 测试全部通过。新增测试后更新相关文档中的基线数字，
+  但不得把历史记录中的旧 run ID/旧哈希伪造成当前结果。
+- **CI 是测试结果的唯一权威**；不得在本地伪造“已运行”输出。
+
+## 9. 依赖、配置与文档维护
+
+- 优先使用已有依赖；新增依赖前评估维护状态、许可证、MSRV/工具链兼容性、是否引入原生编译依赖。
+  不得引入 Node/Python 运行时作为应用组件。
+- crypto 后端保持一致：当前 rcgen/tokio-rustls/rustls 均使用 `ring`；不要混用 aws-lc 或关闭验证功能。
+- 不要手改 `Cargo.lock`。依赖变更后由 CI 解析，下载 `cargo-lock` 产物回写并提交。
+- 精确 pin 依赖时在 `Cargo.toml` 写明原因；升级或撤销 pin 必须由 CI 验证。
+- 新增默认规则时说明其真实动作、是否默认启用、隐私影响；不要把会扩展 MITM 主机范围的规则默认开启。
+- 文档职责：
+  - `README.md`：用户向介绍、能力、限制、下载/使用、架构与验证记录；
+  - `docs/CONFIGURATION.md`：配置、规则、动作、热更新和日志格式的权威说明；
+  - `docs/MIGRATION.md`：上游对照、已实现/未迁移状态与差异；
+  - `docs/SECURITY.md`：威胁模型、证书/系统代理风险、恢复步骤与安全边界。
+- 修改 `Config`/`Rule`/`Action` 字段、默认值、校验、环境变量、日志字段或页面能力时，同步更新上述相关文档。
+- `LICENSE` 与 `NOTICE` 中的上游许可和致谢必须保留；不得移除 MPL-2.0/Apache-2.0 声明或暗示上游官方背书。
+
+## 10. 版本发布与产物
+
+- 版本以根 `Cargo.toml` 的 `[workspace.package].version` 为准，标签格式 `vX.Y.Z`。
+- 发布前必须确认：目标提交在 `main`、对应 GitHub Actions run 成功、测试/构建/产物上传全绿。
+- Release 附件必须来自该成功 run 的 `dev-sidecar-gpui-windows-x64` 产物，解压后以清晰文件名
+  `dev-sidecar-gpui-windows-x64.exe` 上传；不得上传来路不明或未经该提交 CI 构建的 exe。
+- Release 说明至少包含：版本与平台、主要能力、源码提交、Actions run 链接、文件大小、SHA-256、
+  未签名提示、首次使用步骤、已知限制和安全恢复提示。
+- 上传后通过 GitHub Release API 或等价方式核对 `assets[].state == "uploaded"`、大小和 digest；
+  不要只以“上传请求返回成功”当作验证完成。
+- 已发布的版本和附件不原地替换；修复后发新版本，避免用户下载到同一标签下内容不同的二进制。
+- 仓库当前为私有仓库，下载附件需要已登录且有权限的 GitHub 账号；说明下载方式时提醒这一点。
+- 可执行文件当前**未做代码签名**，不得描述为已签名或可直接绕过 SmartScreen 警告。
+
+## 11. 完成定义（Definition of Done）
+
+提交变更前逐项确认：
+
+- [ ] 改动位于正确 crate/模块，遵守 `ds-gpui → ds-core` 的单向依赖。
+- [ ] 不在本机安装/运行 Rust 工具链，不在项目目录留下 `target/`、exe、证书、日志或凭据。
+- [ ] 已运行（或已触发）GitHub Actions；最新相关 run 为 `success`，或以明确阻塞项如实上报。
+- [ ] `cargo fmt --all`、Clippy 零警告、全部测试、release 构建四项均通过。
+- [ ] runner 的格式化和 `Cargo.lock` 结果已按需回写本地，远端内容与本地意图一致。
+- [ ] 新逻辑有测试；涉及网络/证书/系统代理时没有弱化安全默认值或真实修改开发机设置。
+- [ ] README、配置参考、迁移说明、安全说明按影响同步更新。
+- [ ] 提交信息符合约定；未强推、未重写公共历史、未提交机密或构建产物。
+- [ ] 最终回复写明验证证据（run ID/链接或命令结论）、未验证项和用户需自测的部分。
+
+## 12. 明确禁止
+
+- 禁止在本机安装 Rust 工具链或在本地执行 cargo/rustc/rustup。
+- 禁止把编译好的 exe、PDB、DLL、`target/` 或下载的二进制产物提交到仓库；`Cargo.lock` 只能来自 CI 解析产物，禁止手工拼造。
+- 禁止在未获授权时运行下载的 exe、安装根证书、改写系统代理或修改注册表。
+- 禁止提交 token、私钥、用户证书、cookie、真实流量日志或含个人信息的截图。
+- 禁止使用无来源的远程规则、关闭上游证书校验作为“修复”、记录敏感请求数据。
+- 禁止为了让 CI 变绿而跳过测试、删除测试断言、放宽 `-D warnings` 或使用 `--no-verify` 绕过检查。
+- 禁止把上游可用性或完整功能一致性写成已保证事实，或把未实现项标成“已实现”。
+- 禁止未经说明地改变默认监听地址、默认端口、证书信任边界或 MITM 范围。
+
+## 13. 参考链接
+
+- 上游项目：https://github.com/docmirror/dev-sidecar
+- 上游核心：https://github.com/Blue-Frontier/ds-core
+- GPUI：https://github.com/zed-industries/gpui
+- GPUI 文档：https://gpui.rs/docs/
+- 本项目仓库：https://github.com/SilkKirk/dev-sidecar-gpui
+- 本项目 Actions：https://github.com/SilkKirk/dev-sidecar-gpui/actions/workflows/ci.yml

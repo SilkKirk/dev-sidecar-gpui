@@ -162,12 +162,15 @@
 ```text
 E:\github\dev-sidecar-gpui
 ├─ .github/workflows/ci.yml
+├─ AGENTS.md                   # 开发规范（贡献者与编码代理必读）
 ├─ Cargo.toml                 # workspace
 ├─ crates/ds-core              # 可独立测试的 Rust 核心
 ├─ crates/ds-gpui              # GPUI 桌面应用
 ├─ docs/                       # 迁移、配置、安全说明
 └─ README.md
 ```
+
+参与开发或让编码代理修改本仓库前，请先阅读 [AGENTS.md](AGENTS.md)：其中规定了本地无 Rust 工具链的源码工作流、CI 门禁、分层边界、代理/证书安全不变量、测试与发布要求。
 
 CI 在 `windows-latest` 上执行：
 
