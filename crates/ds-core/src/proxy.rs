@@ -975,8 +975,7 @@ where
         .map(|token| token.trim().to_ascii_lowercase())
         .filter(|token| !token.is_empty())
         .collect::<Vec<_>>();
-    let chunked = if encodings.is_empty()
-        || encodings.iter().all(|encoding| encoding == "identity")
+    let chunked = if encodings.is_empty() || encodings.iter().all(|encoding| encoding == "identity")
     {
         false
     } else if encodings.len() == 1 && encodings[0] == "chunked" {
@@ -1008,10 +1007,7 @@ where
             .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
             .await
             .context("向客户端发送 100 Continue 失败")?;
-        stream
-            .flush()
-            .await
-            .context("刷新 100 Continue 失败")?;
+        stream.flush().await.context("刷新 100 Continue 失败")?;
     }
 
     if chunked {
@@ -1152,11 +1148,7 @@ where
             let size_text = std::str::from_utf8(size_part)
                 .context("chunked 分块长度不是 ASCII")?
                 .trim();
-            if size_text.is_empty()
-                || !size_text
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit())
-            {
+            if size_text.is_empty() || !size_text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 bail!(
                     "无效的 chunked 分块长度: {}",
                     String::from_utf8_lossy(size_part)
@@ -1779,10 +1771,7 @@ mod tests {
     }
 
     fn body_test_runtime() -> Runtime {
-        Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
+        Builder::new_current_thread().enable_all().build().unwrap()
     }
 
     fn request_head(extra: &[(&str, &str)]) -> ParsedHead {
@@ -1829,11 +1818,7 @@ mod tests {
         body_test_runtime().block_on(async {
             let head = request_head(&[("Transfer-Encoding", "chunked")]);
             for (wire, max_body, expected) in [
-                (
-                    b"5\r\nhello\r\n0\r\n\r\n".as_slice(),
-                    4,
-                    "超过上限",
-                ),
+                (b"5\r\nhello\r\n0\r\n\r\n".as_slice(), 4, "超过上限"),
                 (b"zz\r\n".as_slice(), 1024, "无效的 chunked 分块长度"),
                 (b"3\r\nabcX\r\n0\r\n\r\n".as_slice(), 1024, "缺少 CRLF"),
                 (b"5\r\nhel".as_slice(), 1024, "提前结束"),
@@ -1876,7 +1861,10 @@ mod tests {
                     "冲突的 Content-Length",
                 ),
                 (
-                    vec![("Transfer-Encoding", "chunked"), ("Transfer-Encoding", "chunked")],
+                    vec![
+                        ("Transfer-Encoding", "chunked"),
+                        ("Transfer-Encoding", "chunked"),
+                    ],
                     "仅支持 Transfer-Encoding: chunked",
                 ),
             ];
@@ -1896,10 +1884,8 @@ mod tests {
         body_test_runtime().block_on(async {
             let (mut client, mut server) = tokio::io::duplex(4096);
             server.write_all(b"3\r\nabc\r\n0\r\n\r\n").await.unwrap();
-            let head = request_head(&[
-                ("Transfer-Encoding", "chunked"),
-                ("Expect", "100-continue"),
-            ]);
+            let head =
+                request_head(&[("Transfer-Encoding", "chunked"), ("Expect", "100-continue")]);
             let body = read_request_body(&mut client, &head, Vec::new(), 1024)
                 .await
                 .unwrap();
@@ -1910,10 +1896,7 @@ mod tests {
 
             let (mut client, mut server) = tokio::io::duplex(4096);
             server.write_all(b"ed body").await.unwrap();
-            let head = request_head(&[
-                ("Content-Length", "10"),
-                ("Expect", "100-continue"),
-            ]);
+            let head = request_head(&[("Content-Length", "10"), ("Expect", "100-continue")]);
             let body = read_request_body(&mut client, &head, b"fix".to_vec(), 1024)
                 .await
                 .unwrap();
@@ -1978,15 +1961,24 @@ mod tests {
             proxy.local_addr(),
             "POST http://origin.test/upload HTTP/1.1\r\nHost: origin.test\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n4\r\nWiki\r\n5;ext=1\r\npedia\r\n0\r\nX-Trailer: ignored\r\n\r\n",
         );
-        assert!(response.starts_with("HTTP/1.1 100 Continue\r\n\r\n"), "{response}");
+        assert!(
+            response.starts_with("HTTP/1.1 100 Continue\r\n\r\n"),
+            "{response}"
+        );
         assert!(response.contains("HTTP/1.1 201 Created"), "{response}");
         assert!(response.ends_with("stored ok"), "{response}");
 
         let upstream = origin_thread.join().unwrap();
         let upstream = String::from_utf8(upstream).unwrap();
-        assert!(upstream.starts_with("POST /upload HTTP/1.1\r\n"), "{upstream}");
+        assert!(
+            upstream.starts_with("POST /upload HTTP/1.1\r\n"),
+            "{upstream}"
+        );
         assert!(upstream.contains("\r\nContent-Length: 9\r\n"), "{upstream}");
-        assert!(upstream.contains("\r\nContent-Type: text/plain\r\n"), "{upstream}");
+        assert!(
+            upstream.contains("\r\nContent-Type: text/plain\r\n"),
+            "{upstream}"
+        );
         assert!(!upstream.to_ascii_lowercase().contains("transfer-encoding"));
         assert!(!upstream.to_ascii_lowercase().contains("\r\nexpect:"));
         assert!(upstream.ends_with("\r\n\r\nWikipedia"), "{upstream}");
