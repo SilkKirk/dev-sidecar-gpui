@@ -938,6 +938,13 @@ where
         upstream_sni.as_deref(),
         insecure_upstream,
     );
+    let connection_mode = if websocket_upgrade {
+        UpstreamConnectionMode::Upgrade
+    } else if try_upstream_reuse {
+        UpstreamConnectionMode::KeepAlive
+    } else {
+        UpstreamConnectionMode::Close
+    };
     let outbound = build_upstream_request(
         head,
         &target,
@@ -945,8 +952,7 @@ where
         upstream_port,
         &body,
         &request_header_edits,
-        websocket_upgrade,
-        try_upstream_reuse,
+        connection_mode,
     );
     let mut pooled = if try_upstream_reuse {
         state.upstream_pool.take(&upstream_key, Instant::now())
@@ -1367,6 +1373,13 @@ enum ForwardedResponseReuse {
     FixedLength(u64),
     Chunked,
     CloseDelimited,
+}
+
+#[derive(Clone, Copy)]
+enum UpstreamConnectionMode {
+    Close,
+    KeepAlive,
+    Upgrade,
 }
 
 fn reusable_forwarded_response(raw_head: &[u8]) -> Option<ForwardedResponseReuse> {
@@ -1852,8 +1865,7 @@ fn build_upstream_request(
     upstream_port: u16,
     body: &BufferedRequestBody,
     header_edits: &BTreeMap<String, Option<String>>,
-    websocket_upgrade: bool,
-    upstream_keep_alive: bool,
+    connection_mode: UpstreamConnectionMode,
 ) -> Vec<u8> {
     let host_header = host_header_value(upstream_host, upstream_port, &target.scheme);
     let body_bytes = &body.bytes;
@@ -1885,12 +1897,10 @@ fn build_upstream_request(
         }
         outbound.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
     }
-    let connection = if websocket_upgrade {
-        "Upgrade"
-    } else if upstream_keep_alive {
-        "keep-alive"
-    } else {
-        "close"
+    let connection = match connection_mode {
+        UpstreamConnectionMode::Close => "close",
+        UpstreamConnectionMode::KeepAlive => "keep-alive",
+        UpstreamConnectionMode::Upgrade => "Upgrade",
     };
     outbound.extend_from_slice(
         format!("Host: {host_header}\r\nConnection: {connection}\r\n").as_bytes(),
