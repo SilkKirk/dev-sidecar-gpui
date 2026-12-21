@@ -58,7 +58,7 @@
 | 分块请求体（`Transfer-Encoding: chunked`） | ✅ 已实现（有界缓冲） | 支持分块扩展与 trailers；解码后的正文受 `max_request_body_bytes` 限制，向上游改发准确 `Content-Length`；其他传输编码与 TE+CL 冲突明确拒绝 |
 | `rewrite_host` 请求/响应头编辑 | ✅ 已实现（静态键值） | `request_headers` / `response_headers` 可设置或删除头；拒绝 Host、Content-Length、Transfer-Encoding、Connection、Expect、Content-Encoding 等受保护头；响应正文仍流式转发 |
 | 本地动作静态响应头 | ✅ 已实现（静态键值） | `redirect`/`block`/`mock` 的 `headers` 可补充 CORS/Cache-Control/Retry-After 等；拒绝 Content-Type、帧/逐跳/编码/升级/WebSocket 握手头，Redirect 另禁 Location；Content-Length 始终由实际正文生成 |
-| 规则安全审计（只读） | ✅ 已实现（规则生态第一增量） | 提示明确全主机模式触发宽泛 TLS 拦截、`rewrite_host.insecure` 与可证明的同范围后项遮蔽；不修改规则，不做完整正则重叠/语言包含分析 |
+| 规则安全审计（只读） | ✅ 已实现（规则生态第一增量） | 提示明确全主机模式触发宽泛 TLS 拦截、`rewrite_host.insecure`、静态敏感认证请求头、`redirect.to` URL 用户信息与可证明的同范围后项遮蔽；凭据提示不回显值，不修改规则，不做完整正则重叠/语言包含分析 |
 | 客户端本地响应顺序 keep-alive | ✅ 已实现（仅本地成功 GET） | Redirect/Block/Mock 成功响应可复用同一客户端连接；无流水线、带体/Upgrade/close/HTTP1.0 关闭，空闲超时约束 |
 | 上游连接池与 keep-alive | ❌ 未实现 | 转发请求仍强制 `Connection: close`，以吞吐换实现简洁；客户端本地响应复用不是上游连接池 |
 
