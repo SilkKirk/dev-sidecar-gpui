@@ -86,7 +86,7 @@ Windows 上应用通过 HKCU `Internet Settings` 写入 `ProxyEnable`、`ProxySe
 - 普通 HTTP 转发以及命中规则的 HTTPS 解密请求都执行相同的请求体规则。`max_request_body_bytes`（默认 32 MiB）限制解码后的实际正文；`Transfer-Encoding: chunked` 在流式读取每个分块时检查累计字节数，超限立即返回 400，不连接上游、不把超限数据继续转发。
 - 为降低请求走私/歧义风险，同时出现 `Transfer-Encoding: chunked` 与 `Content-Length` 时直接拒绝；只有一个精确的 `chunked` 编码才接受，其他未知/多层编码拒绝；冲突的 `Content-Length` 拒绝。分块长度仅接受 ASCII 十六进制，数据块后必须紧跟 CRLF，长度行/trailer 长度和提前 EOF 都有显式上限或错误。
 - 分块扩展只用于解析边界，内容被忽略；trailer 会被有界读取但不转发。上游请求移除 `Transfer-Encoding`、`Trailer`、`Expect` 和原 `Content-Length`，再按解码后的字节数重写 `Content-Length` 并附上正文，避免上游按错误帧长解释。
-- 请求体整块缓冲在内存中，最坏约为每个并发转发连接 32 MiB（另加有限解析开销）。本应用仍无速率限制、并发上限或流量配额，不要在不可信网络开放监听端口（见顶部威胁模型）。响应体不会因请求支持 chunked 而整体缓冲，仍从上游流式复制到客户端。
+- 请求体整块缓冲在内存中，最坏约为每个并发转发连接 32 MiB（另加有限解析开销）。本应用仍无速率限制、并发上限或流量配额，不要在不可信网络开放监听端口（见顶部威胁模型）。响应体不会因请求支持 chunked 而整体缓冲，仍从上游流式复制到客户端；chunked 响应复用路径也只保留有界的长度行/trailer 计数，不整体缓存响应正文。
 - `Expect: 100-continue` 仅在请求将被转发且确实有正文帧时先向客户端发送中间 100 响应；畸形或超限请求在读取阶段失败并记录为失败请求，不会到达上游。诊断模块的 chunked 响应读取上限独立且更小，不能用于代理请求。
 
 ## `rewrite_host` 头编辑的信任边界
@@ -114,13 +114,14 @@ Windows 上应用通过 HKCU `Internet Settings` 写入 `ProxyEnable`、`ProxySe
 - `mock.headers`、`redirect.headers`、`block.headers` 只用于本地合成响应：头名/值与 `rewrite_host` 头编辑采用同样的 token、可见 ASCII/HTAB、大小写重复和 CR/LF 注入校验；额外禁止 `Content-Type`、`Content-Length`、`Transfer-Encoding`、`Connection`、`Content-Encoding`、`Upgrade`、`Sec-WebSocket-*` 等受保护头，Redirect 另禁止覆盖自动生成的 `Location`。帧长度和连接生命周期始终由响应生成器决定，头值不能把额外正文注入帧边界。头值是本地配置明文且会原样发给匹配客户端，不要在调试头中写令牌/私钥；`Access-Control-Allow-Origin: *`、`Retry-After` 等是用户显式配置，只影响本地合成响应，不会透传到上游或改变 TLS 校验。
 - 当前没有上游 allowlist 或防 SSRF 设计；本应用假定用户控制自己的配置和本机环境。
 
-## 客户端 keep-alive 边界（本地与定长转发响应）
+## 客户端 keep-alive 边界（本地、定长与 chunked 转发响应）
 
-- 客户端连接只在成功的本地 Redirect/Block/Mock 响应，或能证明具有单一定长正文的转发响应之后按顺序复用；请求必须是 HTTP/1.1 `GET`、没有 `Content-Length`/`Transfer-Encoding`/`Expect`/`Upgrade`、没有 `Connection`/`Proxy-Connection: close`，并且读取首个请求头时没有已缓冲的额外字节。带请求体帧头的请求仍走原有读取/拒绝路径并在本地/错误响应后关闭，不会被当作可复用请求而遗留正文。
-- 转发响应仅在以下严格条件下复用：首次上游读取已包含完整的 200–599 响应头、无任何 `Transfer-Encoding`、`204`/`205`/`304` 按零正文，或其他响应恰有一个仅由 ASCII 数字组成的 `Content-Length`。代理重新生成响应头，只保留一个 `Connection: keep-alive` 并移除 `Proxy-Connection`；用户静态响应头编辑仍应用，但受保护校验禁止编辑长度、传输编码、连接与升级头。代理只复制精确声明长度，忽略上游任何超出字节；提早在声明长度前 EOF/读错会记 Failed 并关闭客户端，绝不会把截断响应当完整可复用响应。缺失/重复/非法长度、chunked/TE、响应头跨首读分块、1xx/101、WebSocket 请求和不满足请求条件者仍走原有关闭路径。
-- 每次复用都重新应用请求头上限、空闲超时和规则匹配，并为新请求单独写统计；不共享上一请求的规则匹配结果、认证状态或正文。首个响应已由准确的 `Content-Length` 定界，且连接上发送的后续字节只能作为新的 HTTP 请求处理。当前不支持 HTTP 流水线：只要首轮已读到后续字节就关闭连接；客户端在响应之后发送的任意字节可能被当作下一请求并因格式错误而关闭。
+- 客户端连接只在成功的本地 Redirect/Block/Mock 响应，或能证明具有单一定长正文或完整 chunked 边界的转发响应之后按顺序复用；请求必须是 HTTP/1.1 `GET`、没有 `Content-Length`/`Transfer-Encoding`/`Expect`/`Upgrade`、没有 `Connection`/`Proxy-Connection: close`，并且读取首个请求头时没有已缓冲的额外字节。带请求体帧头的请求仍走原有读取/拒绝路径并在本地/错误响应后关闭，不会被当作可复用请求而遗留正文。
+- 定长转发响应仅在以下严格条件下复用：首次上游读取已包含完整的 200–599 响应头、无任何 `Transfer-Encoding`、`204`/`205`/`304` 按零正文，或其他响应恰有一个仅由 ASCII 数字组成的 `Content-Length`。代理重新生成响应头，只保留一个 `Connection: keep-alive` 并移除 `Proxy-Connection`；用户静态响应头编辑仍应用，但受保护校验禁止编辑长度、传输编码、连接与升级头。代理只复制精确声明长度，忽略上游任何超出字节；提早在声明长度前 EOF/读错会记 Failed 并关闭客户端，绝不会把截断响应当完整可复用响应。缺失/重复/非法长度、任何 TE、响应头跨首读分块、1xx/101、WebSocket 请求和不满足请求条件者仍走原有关闭路径。
+- chunked 转发响应仅在以下严格条件下复用：首次上游读取已包含完整的 HTTP/1.1 200–599 响应头且非 `204`/`205`/`304`、无任何 `Content-Length`、恰有一个 `Transfer-Encoding` 头且其值（忽略大小写和首尾空白）恰为 `chunked`。多 TE、其他/组合编码（如 `gzip, chunked`）、TE 与 CL 共存、`204/205/304` 带 TE、HTTP/1.0、响应头跨首读分块、1xx/101、WebSocket 请求等仍走原有关闭路径。代理重新生成响应头的方式与定长相同，但保留 `Transfer-Encoding: chunked` 且不修改、重写或解压分块帧；它原样流式透传分块长度行（含扩展）、数据块与 trailer，只跟踪边界直到最末零长度块后的空 trailer 行。长度行/trailer 单行上限 8 KiB、trailer 总量上限 64 KiB；非法十六进制或溢出长度、缺失 CRLF、提前 EOF、读写错误或超限都会记 Failed 并关闭客户端，错误文本不回显分块行或正文；终止块后的额外上游字节被忽略。
+- 每次复用都重新应用请求头上限、空闲超时和规则匹配，并为新请求单独写统计；不共享上一请求的规则匹配结果、认证状态或正文。首个响应已由准确的 `Content-Length` 或 chunked 终止块与空 trailer 行定界，且连接上发送的后续字节只能作为新的 HTTP 请求处理。当前不支持 HTTP 流水线：只要首轮已读到后续字节就关闭连接；客户端在响应之后发送的任意字节可能被当作下一请求并因格式错误而关闭。
 - 两请求间等待受 `default_timeout_ms` 约束，避免空闲连接无限占用；EOF、超时、畸形后续请求都会关闭。该机制不转发、不缓存正文，也不降低上游证书校验或扩大 TLS 拦截范围。
-- 上游请求仍固定 `Connection: close`，每转发请求独立上游连接；定长转发复用成功后代理主动丢弃上游连接，不把它放回连接池。上游失败、协议错误、HTTP/1.0、非 GET、Upgrade 或不符合定长条件的转发都会关闭客户端；没有上游连接池、跨请求上游复用或混合分帧的复用通道。WebSocket `101` 之后的双工隧道由独立章节约束，不进入此顺序循环。
+- 上游请求仍固定 `Connection: close`，每转发请求独立上游连接；定长或 chunked 转发复用成功后代理主动丢弃上游连接，不把它放回连接池。chunked 路径不解码或检查响应正文内容，只验证分块边界；上游失败、协议错误、HTTP/1.0、非 GET、Upgrade 或不符合定长/chunked 条件的转发都会关闭客户端；没有上游连接池、跨请求上游复用或混合分帧的复用通道。WebSocket `101` 之后的双工隧道由独立章节约束，不进入此顺序循环。
 
 ## 规则安全审计的边界
 

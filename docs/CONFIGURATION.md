@@ -55,7 +55,7 @@
 - `Transfer-Encoding: chunked` 必须是唯一传输编码（`identity` 可忽略）。支持分块扩展（`;ext=...`，忽略内容）和 trailer 段；trailer 会被读取但不转发。分块长度行或 trailer 单行上限 8 KiB，trailer 总计上限 64 KiB，畸形长度、缺少分块末尾 CRLF、提前 EOF 都返回 400。
 - 请求同时带 `Transfer-Encoding: chunked` 与 `Content-Length`、携带多个未知/嵌套传输编码（如 `gzip, chunked`）时明确拒绝。上游发送解码后的正文，移除 `Transfer-Encoding`、`Trailer` 与 `Expect`，并改发准确的 `Content-Length`。
 - 对将被转发的非空请求（含 chunked），若客户端发送 `Expect: 100-continue`，代理先回复 `HTTP/1.1 100 Continue`，再读取并转发。重定向、阻断、Mock 等本地动作直接返回最终响应，不读取请求体。上游已改为立即发送缓冲正文，因此不会把 `Expect` 头转发给上游。
-- 仅请求方向支持 chunked；上游响应原本就按块从上游流式复制到客户端，不整体缓存。请求与响应均未实现 gzip/deflate 自动解压；HTTPS 内的同样请求体规则仅进入按需 MITM 的流量，未命中规则的 CONNECT 隧道保持原样透传。
+- 请求方向的 `Transfer-Encoding: chunked` 会被解码并按实际字节数重写为 `Content-Length`；响应方向的 `chunked` 不重写分块，只在满足 keep-alive 条件时原样流式复制并跟踪分块边界（见下节）。请求与响应均未实现 gzip/deflate 自动解压；HTTPS 内的同样请求体规则仅进入按需 MITM 的流量，未命中规则的 CONNECT 隧道保持原样透传。
 
 ### WebSocket 升级（HTTP/1.1 Upgrade）
 
@@ -75,9 +75,9 @@
 - `default_timeout_ms` 仍约束 TCP 连接、TLS 握手与首次读取上游响应；升级为 101 后隧道是长连接，不再受该读超时或 `max_request_body_bytes` 限制。停止代理/退出应用会关闭运行时与连接（短 grace period），不保证发送 WebSocket Close 帧。隧道期间不解析业务流量，也不写请求/响应内容日志；隧道结束时只记录一条 `TrafficRecord`，状态为 101、结果 `Forwarded`，字节数包含已写的握手/缓冲与双向隧道字节。
 - 不支持 HTTP/2 Extended CONNECT、非 HTTP/1.1 的升级、`h2c` 等其他 Upgrade 协议，也不对 WebSocket 消息做内容过滤、空闲超时或重连。
 
-### 客户端 keep-alive（本地响应与定长转发响应）
+### 客户端 keep-alive（本地响应、定长与 chunked 转发响应）
 
-没有新增配置字段。普通 HTTP 代理连接以及按需 MITM 的 TLS 内层连接可以在**成功的本地 Redirect / Block / Mock 响应或符合条件的定长转发响应之后**顺序处理下一个请求；这是客户端到本应用的复用，不是到上游的连接池。首先请求必须同时满足以下条件，否则响应仍带 `Connection: close`：
+没有新增配置字段。普通 HTTP 代理连接以及按需 MITM 的 TLS 内层连接可以在**成功的本地 Redirect / Block / Mock 响应或符合条件的定长/chunked 转发响应之后**顺序处理下一个请求；这是客户端到本应用的复用，不是到上游的连接池。首先请求必须同时满足以下条件，否则响应仍带 `Connection: close`：
 
 - 请求行版本为 HTTP/1.1，方法为 `GET`；
 - 不含 `Content-Length`、`Transfer-Encoding`、`Expect` 或 `Upgrade` 头；
@@ -87,11 +87,13 @@
 满足请求条件时：
 
 - **本地成功响应**使用 `Connection: keep-alive` 并仍带准确 `Content-Length`。
-- **转发响应**（`rewrite_host`、`pass` 或未命中规则的直连转发）还必须满足：上游首次读取已包含完整响应头；状态为 200–599 且非 101；没有任何 `Transfer-Encoding`；`204`/`205`/`304` 无正文响应按 0 字节处理；其他状态必须恰有一个仅含 ASCII 数字的非空 `Content-Length` 头并可解析为整数。缺失/重复/非法长度、chunked 或其他 TE、响应头跨多次读取、1xx/101、WebSocket 请求路径都继续走原有关闭路径。
-- 对可复用的转发响应，代理先按用户的 `response_headers` 编辑头，再强制只发送一个 `Connection: keep-alive` 并移除 `Proxy-Connection`；上游原有的 `Connection: close` 不会转给客户端。上游请求仍固定 `Connection: close`：代理只把响应头及精确的 `Content-Length` 字节（已经读到的前缀 + 后续流式读取）写给客户端，然后丢弃上游连接。若上游在凑齐声明长度前 EOF/出错，则记录 Failed 并关闭客户端；超出声明长度的额外上游字节被忽略。
+- **定长转发响应**（`rewrite_host`、`pass` 或未命中规则的直连转发）还必须满足：上游首次读取已包含完整响应头；状态为 200–599 且非 101；没有任何 `Transfer-Encoding`；`204`/`205`/`304` 无正文响应按 0 字节处理；其他状态必须恰有一个仅含 ASCII 数字的非空 `Content-Length` 头并可解析为整数。缺失/重复/非法长度、任何 TE、响应头跨多次读取、1xx/101、WebSocket 请求路径都继续走原有关闭路径。
+- **chunked 转发响应**（同样适用于 `rewrite_host`、`pass` 或未命中规则的直连转发）还必须满足：上游首次读取已包含完整响应头且为 HTTP/1.1；状态为 200–599 且不是 `204`/`205`/`304`；恰有一个 `Transfer-Encoding` 头，其值忽略大小写和首尾空白后恰为 `chunked`；没有任何 `Content-Length`。多 TE 头、`gzip, chunked` 等其他编码、缺少 TE、TE 与 CL 共存、`204`/`205`/`304` 带 TE、HTTP/1.0、响应头跨多次读取、1xx/101、WebSocket 请求路径都继续走原有关闭路径。
+- 对可复用的转发响应，代理先按用户的 `response_headers` 编辑头，再强制只发送一个 `Connection: keep-alive` 并移除 `Proxy-Connection`；上游原有的 `Connection: close` 不会转给客户端，`Content-Length`、`Transfer-Encoding` 等帧边界头不能被头编辑修改。上游请求仍固定 `Connection: close`：定长响应只把响应头及精确的 `Content-Length` 字节（已经读到的前缀 + 后续流式读取）写给客户端；chunked 响应原样流式转发分块长度行（含扩展）、数据块、CRLF 与 trailer，直到最末零长度块后的空 trailer 行，然后丢弃上游连接并忽略任何多余字节。两种模式都不会整体缓冲响应体；超出声明长度或终止块之后的上游字节不会被转发。
+- 若上游在声明长度或 chunked 终止块/空 trailer 行之前 EOF/读错、向客户端写出错，或分块长度非 ASCII 十六进制/数值溢出、数据块后缺少 CRLF、长度行/trailer 单行超过 8 KiB、trailer 总量超过 64 KiB，则记录 `Failed` 并关闭客户端（不置为可复用）；错误消息不回显分块内容或正文。绝不把截断或畸形分块响应当完整响应复用。
 - 满足响应条件后，代理在同一客户端连接上等待下一个请求头，每一轮都重新受 `max_header_bytes` 限制、重新匹配规则并单独记录一条流量；两次请求之间的空闲读超时是 `default_timeout_ms`。客户端 EOF、空闲超时、后续请求头格式错误或读取失败都会安静关闭该连接（单条请求本身的错误仍按普通流程处理）。
 
-以下路径不复用并关闭连接：参数/请求体错误、上游失败、`HEAD`/`POST` 等非 GET 方法、HTTP/1.0、带 Upgrade 的请求、客户端显式 `Connection: close`，以及不符合上述定长条件的转发响应。WebSocket `101` 仍使用上节的双向隧道，不受此顺序 keep-alive 限制。当前不支持 HTTP 流水线、上游 keep-alive/连接池、响应解压、请求/响应全双工复用或跨请求的上游连接复用；客户端连接可先本地后转发或先转发后本地，每个转发请求仍使用独立上游连接。
+以下路径不复用并关闭连接：参数/请求体错误、上游失败、`HEAD`/`POST` 等非 GET 方法、HTTP/1.0、带 Upgrade 的请求、客户端显式 `Connection: close`，以及不符合上述定长或 chunked 条件的转发响应（包括无长度、未知/多重 TE、TE 与 CL 共存或响应头跨首读分块）。WebSocket `101` 仍使用上节的双向隧道，不受此顺序 keep-alive 限制。当前不支持 HTTP 流水线、上游 keep-alive/连接池、响应解压、请求/响应全双工复用或跨请求的上游连接复用；客户端连接可先本地后转发或先转发后本地，每个转发请求仍使用独立上游连接。
 
 ### `system_proxy`
 
