@@ -2264,7 +2264,7 @@ impl DevSidecarApp {
                                 .child(pill(badge_text, badge_fg, badge_bg)),
                         )
                         .child(code_chip(format!(
-                            "固定目标  {DIAGNOSTIC_TARGET}:{DIAGNOSTIC_PORT}  ·  DoH  dns.google / cloudflare-dns.com"
+                            "固定目标  {DIAGNOSTIC_TARGET}:{DIAGNOSTIC_PORT}  ·  DoH  5 个内置解析器（地区优先，国际回退）"
                         )))
                         .child(
                             div()
@@ -2381,7 +2381,7 @@ impl DevSidecarApp {
                 .gap_1()
                 .text_xs()
                 .text_color(rgb(WARN))
-                .child("网络与隐私：探测会直接向你点击时使用的固定目标 github.com:443 与内置 DoH 端点 dns.google、cloudflare-dns.com 发起 HTTPS/TCP 请求，不经过本地代理，不携带 Cookie、规则、查询串或流量内容；TLS 使用内置可信根证书校验。DoH 服务会看到对固定域名 github.com 的解析请求。")
+                .child("网络与隐私：探测会直接向你点击时使用的固定目标 github.com:443 与内置 DoH 端点 dns.alidns.com、doh.pub、doh.360.cn、dns.google、cloudflare-dns.com 发起 HTTPS/TCP 请求，不经过本地代理，不携带 Cookie、规则、查询串或流量内容；TLS 使用内置可信根证书校验。DoH 服务会看到对固定域名 github.com 的解析请求。")
                 .child("本页只给出本次观测结果，不代表 GitHub 服务等级承诺；诊断通过也不会自动修复 DNS、代理规则或上游连通性。"),
         );
         root.into_any_element()

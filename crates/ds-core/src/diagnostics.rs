@@ -146,7 +146,22 @@ struct DohProvider {
     path: &'static str,
 }
 
-const DOH_PROVIDERS: [DohProvider; 2] = [
+const DOH_PROVIDERS: [DohProvider; 5] = [
+    DohProvider {
+        name: "阿里云公共 DNS",
+        host: "dns.alidns.com",
+        path: "/resolve?name=github.com&type=A",
+    },
+    DohProvider {
+        name: "DNSPod DoH",
+        host: "doh.pub",
+        path: "/dns-query?name=github.com&type=A",
+    },
+    DohProvider {
+        name: "360 DoH",
+        host: "doh.360.cn",
+        path: "/resolve?name=github.com&type=A",
+    },
     DohProvider {
         name: "Google Public DNS",
         host: "dns.google",
@@ -1064,5 +1079,27 @@ mod tests {
             CheckStatus::Passed
         );
         assert!(report.stage(DiagnosticStageKind::Tcp).is_none());
+    }
+
+    #[test]
+    fn doh_providers_put_regional_fallbacks_before_global_endpoints() {
+        let names = DOH_PROVIDERS
+            .iter()
+            .map(|provider| provider.name)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec![
+                "阿里云公共 DNS",
+                "DNSPod DoH",
+                "360 DoH",
+                "Google Public DNS",
+                "Cloudflare DoH",
+            ]
+        );
+        for provider in &DOH_PROVIDERS {
+            assert!(provider.path.contains("name=github.com&type=A"));
+            assert!(!provider.host.is_empty());
+        }
     }
 }
