@@ -1423,6 +1423,12 @@ mod tests {
         assert!(rewritten.contains("hello from local"), "{rewritten}");
         origin_thread.join().unwrap();
 
+        // The client can observe EOF just before the proxy task records the
+        // completed request, so wait briefly for the third record to land.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 3 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.total, 3);
         assert_eq!(snapshot.redirected, 1);
