@@ -1,0 +1,75 @@
+# 从 dev-sidecar 到 Rust + GPUI 的迁移说明
+
+## 对照的上游版本
+
+本项目的设计对照了以下公开源码（调研时间：2026-12-21）：
+
+- `docmirror/dev-sidecar`：GUI 包版本 2.3.5，提交 `052a695e580fd15beba179a390be421bafb85e25`；
+- `Blue-Frontier/ds-core`（上游 `vendor/ds-core` 子模块）：提交 `044117f9cf615398f9ce42db8b14dea5e23f5e4c`，core 包版本 2.3.2；
+- `zed-industries/gpui`：`main` 分支提交 `a923622dad256b17ee2b95f64d7d847f510754cd`，crates.io 最新稳定版 `gpui 0.3.0` / `gpui_platform 0.3.0`。
+
+上游默认端口为 `31181`，用户目录为 `~/.dev-sidecar/`，本重写保持这两个约定，便于迁移配置与使用习惯。
+
+## 架构映射
+
+| 上游 | 本项目 | 说明 |
+|---|---|---|
+| `packages/gui`（Electron 主进程 + Vue 渲染进程） | `crates/ds-gpui` | 一个原生进程：GPUI 渲染 + 直接调用 Rust 核心 |
+| `packages/core`（配置、插件、系统集成） | `crates/ds-core` 的 `config`、`rules`、`stats`、`system_proxy` | 去掉 Node 运行时与 Electron IPC |
+| `packages/mitmproxy`（假 TLS 服务、请求处理、上游传输） | `crates/ds-core/src/proxy.rs`、`ca.rs` | Tokio + rustls + rcgen 的独立实现 |
+| Node `http-proxy` / `request` | `httparse` + Tokio TCP/TLS | 仅 HTTP/1.1，每连接一个请求 |
+| `node-forge` / 自签证书中心 | `rcgen`（ring） | ECDSA P-256 根证书，按主机签发叶证书 |
+| `sysproxy.exe` / `winreg` | `winreg` + WinINet `InternetSetOptionW` | 当前用户代理；不含 UAC 或服务模式 |
+| `log4js` 与流量监控 | `stats.rs` | 内存环形缓冲 + JSONL |
+
+## 功能状态
+
+| 能力 | 状态 | 备注 |
+|---|---|---|
+| 默认配置 / 用户配置加载 | ✅ 已实现 | JSON5；沿用 `~/.dev-sidecar/config.json5` |
+| 主机与路径规则匹配 | ✅ 已实现 | 精确、通配、正则；路径正则；首个启用规则 |
+| GitHub Release / archive / raw 镜像重定向 | ✅ 已实现 | 使用可替换的 `ghfast.top` 前缀 |
+| Google Fonts / AJAX / reCAPTCHA 改写 | ✅ 已实现 | 三个独立的 `rewrite_host` 规则 |
+| 阻断 / Mock / 直连放行 | ✅ 已实现 | `block` / `mock` / `pass` |
+| 本地 CA 与叶证书 | ✅ 已实现 | 只对命中规则的主机签发 |
+| HTTPS MITM | ✅ 已实现（按需） | 与上游默认“广泛拦截”不同 |
+| HTTP/HTTPS 单端口代理 | ✅ 已实现 | 默认 `127.0.0.1:31181` |
+| 规则热更新 | ✅ 已实现 | 切换开关时原子替换规则表 |
+| 流量统计 / 最近请求 / JSONL 日志 | ✅ 已实现 | 查询串与请求头不落盘 |
+| 原生桌面 UI | ✅ 已实现 | 六个页面；无 Vue/WebView |
+| Windows 当前用户系统代理 | ✅ 已实现 | 启动自动/手动设置，停止/退出恢复 |
+| GitHub Actions 格式化/检查/测试/构建 | ✅ 已实现 | 本地不安装 Rust |
+| DNS 优选、DoH、延迟测速 | ❌ 未迁移 | 需要独立的解析器/测速子系统 |
+| 远程配置拉取与合并 | ❌ 未迁移 | 不自动信任远程规则 |
+| Tampermonkey / 响应脚本注入 | ❌ 未迁移 | 不做 JS 执行 |
+| npm / Git / pip / xget / free-eye 等插件 | ❌ 未迁移 | 需要各工具链环境变量/配置的跨平台写入 |
+| P2P / 共享节点 | ❌ 未迁移 | 上游也处于受控发布状态 |
+| ECH / Cloudflare 优选路由 | ❌ 未迁移 | 依赖较新的 TLS 扩展与网络探测 |
+| 增强/Overwall 模式、PAC | ❌ 未迁移 | 可基于规则引擎扩展 |
+| macOS / Linux 自动系统代理 | ❌ 未迁移 | 核心仍可跨平台编译，系统集成为 Windows |
+| 托盘、开机自启、自动更新、安装包签名 | ❌ 未迁移 | 当前产物为单个未签名 `.exe` |
+| HTTP/2、HTTP/3、WebSocket 升级穿透 MITM | ❌ 未实现 | CONNECT 隧道本身可承载任意上层协议 |
+| 分块请求体（`Transfer-Encoding: chunked`） | ❌ 未实现 | 返回 400/说明；常见 JSON/表单带 `Content-Length` 可用 |
+| 上游连接池与 keep-alive | ❌ 未实现 | 转发请求强制 `Connection: close`，以吞吐换实现简洁 |
+
+## 有意为之的设计差异
+
+1. **按需 MITM，而非全量 MITM**：`should_intercept` 只对存在启用非 `pass` 规则的主机返回 true。这样证书泄露面更小，普通 HTTPS 浏览不会因未安装证书而失败；代价是必须为目标主机配置规则，且规则动作只对匹配主机生效。
+2. **不自动拉取远程配置**：上游的远程配置可更新镜像和脚本；本重写默认完全离线地使用内置配置，避免远程内容在用户不知情时改变流量去向。
+3. **不执行远程脚本**：上游的油猴脚本/响应脚本注入能实现更丰富的 GitHub 页面增强；本项目不在代理中执行 JS，因此这部分功能不在当前范围。
+4. **默认镜像只是示例**：上游的镜像地址随远程配置变化；本项目内置 `ghfast.top` 等公共地址作为可编辑的起点，不能保证长期可用。
+5. **HTTP/1.1 简化传输**：为了在无 Node 生态依赖的情况下获得可审计的核心，当前代理每个客户端连接处理一个请求，并在上游请求中强制 `Connection: close`；不使用 HTTP/2 或连接池。大文件响应按块流式转发，不整体缓存在内存。
+
+## 建议的后续里程碑
+
+1. **补齐上游工具链集成**：把 npm/Git/pip 的环境变量与配置写入做成显式、可撤销的操作，并提供“应用/恢复”按钮。
+2. **DNS 与连通性诊断**：加入 DoH 解析、候选 IP 测速、GitHub 状态探测；复用 `free-eye` 的分层检查思路（DNS → TCP → TLS → HTTP）。
+3. **多平台系统代理**：macOS `networksetup`/SCNetworkConfiguration，Linux GNOME/KDE 与 `http_proxy` 环境变量；抽象为平台 trait。
+4. **传输层增强**：HTTP/1.1 keep-alive 与分块请求体、连接池、WebSocket 升级穿透；在规则动作中支持请求/响应头改写。
+5. **桌面产品化**：托盘、开机自启、退出确认与系统代理恢复保护、应用图标、代码签名安装包、自动更新（签名校验）。
+6. **规则生态**：导入上游 JSON5 规则的安全转换器（拒绝脚本/SNI 等高风险动作），以及配置校验报告。
+
+## 非目标与声明
+
+本项目不声称与上游行为完全一致，也不代表上游官方。迁移时应以本项目的规则 schema 重写配置，而不是直接把上游 `remote_config.json5` 交给本程序；两者结构不同，本项目不会执行其中的脚本、远程 URL 或插件配置。
+

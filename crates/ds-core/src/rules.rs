@@ -140,6 +140,7 @@ impl Action {
     }
 }
 
+#[derive(Debug)]
 enum HostMatcher {
     Exact(String),
     Regex(Regex),
@@ -191,6 +192,7 @@ impl HostMatcher {
     }
 }
 
+#[derive(Debug)]
 struct CompiledRule {
     rule: Rule,
     host: HostMatcher,
@@ -198,6 +200,7 @@ struct CompiledRule {
 }
 
 /// Immutable compiled rule table. Reloading swaps the whole table atomically.
+#[derive(Debug)]
 pub struct RuleSet {
     rules: Vec<CompiledRule>,
 }
@@ -341,4 +344,3 @@ mod tests {
         assert!(error.contains("bad"));
     }
 }
-

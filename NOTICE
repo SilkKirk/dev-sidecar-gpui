@@ -1,0 +1,21 @@
+DevSidecar GPUI
+===============
+
+This project is an independent Rust + GPUI rewrite inspired by and based on
+the design of dev-sidecar:
+
+  https://github.com/docmirror/dev-sidecar
+  https://github.com/Blue-Frontier/ds-core
+
+Upstream dev-sidecar is licensed under the Mozilla Public License 2.0.
+The original copyright and license notices are retained in LICENSE and in
+the source files that derive from upstream configuration or behavior.
+
+GPUI is developed by Zed Industries and contributors and is licensed under
+the Apache License 2.0:
+
+  https://github.com/zed-industries/gpui
+
+The names, logos and trademarks of the upstream projects belong to their
+respective owners and are not claimed by this rewrite.
+

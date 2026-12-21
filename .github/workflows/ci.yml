@@ -44,3 +44,9 @@ jobs:
           name: dev-sidecar-gpui-windows-x64
           path: target/release/dev-sidecar-gpui.exe
           if-no-files-found: error
+      - name: Upload resolved dependency lockfile
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-lock
+          path: Cargo.lock
+          if-no-files-found: error

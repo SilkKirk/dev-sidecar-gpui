@@ -1058,7 +1058,7 @@ fn parse_head(buffer: &[u8]) -> Result<ParsedHead> {
         httparse::Status::Partial => bail!("HTTP 请求头不完整"),
     }
     let method = request.method.context("缺少 HTTP 方法")?.to_string();
-    let target = request.target.context("缺少请求目标")?.to_string();
+    let target = request.path.context("缺少请求目标")?.to_string();
     let headers = request
         .headers
         .iter()

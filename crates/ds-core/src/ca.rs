@@ -18,6 +18,7 @@ use rustls::{
 use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
 
+#[allow(deprecated)] // ring is the crypto backend shared with rcgen; post-quantum key exchange is out of scope for this local CA build.
 pub fn crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
@@ -260,4 +261,3 @@ mod tests {
         let _ = fs::remove_dir_all(home);
     }
 }
-

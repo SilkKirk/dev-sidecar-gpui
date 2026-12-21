@@ -1,3 +1,203 @@
-# dev-sidecar-gpui
+# DevSidecar GPUI
 
-Rust + GPUI rewrite of [dev-sidecar](https://github.com/docmirror/dev-sidecar). Source is developed locally; compilation and packaging run on GitHub Actions.
+[![CI](https://github.com/SilkKirk/dev-sidecar-gpui/actions/workflows/ci.yml/badge.svg)](https://github.com/SilkKirk/dev-sidecar-gpui/actions/workflows/ci.yml)
+
+用 **Rust + [GPUI](https://github.com/zed-industries/gpui)** 重写的 [dev-sidecar（开发者边车）](https://github.com/docmirror/dev-sidecar) 原生桌面应用。
+
+它保留了开发者边车最核心的工作方式：在本机监听一个 HTTP/HTTPS 代理端口，按规则拦截请求，把 GitHub 下载重定向到镜像、把部分海外静态资源改写到可达的上游，并用原生界面展示代理状态、规则、证书和流量。
+
+> 这是一个可编译、可运行、可持续演进的**原生重写基线（MVP）**，不是对上游所有插件和平台能力的逐行等价移植。完整的迁移对照与边界见[迁移说明](docs/MIGRATION.md)。
+
+## 为什么是 Rust + GPUI
+
+| | 上游 Electron 版 | 本项目 |
+|---|---|---|
+| 桌面界面 | Electron + Vue | GPUI 0.3.0，原生 GPU 渲染 |
+| 代理内核 | Node.js + 第三方 MITM 库 | Rust：Tokio + rustls + rcgen + httparse |
+| 配置 | JSON5 | JSON5（沿用 `~/.dev-sidecar/config.json5`） |
+| 默认端口 | 31181 | 31181 |
+| 运行形态 | Node/Electron 多进程 | 单个原生可执行文件 |
+| 构建 | 本地/CI 的 Node 工具链 | **只在 GitHub Actions 编译，本地不安装 Rust 工具链** |
+
+## 已实现的能力
+
+- **规则引擎**：精确、通配（`*.example.com`）和正则主机匹配；路径正则；按配置顺序首个命中的启用规则生效；规则可在界面中开关并即时热更新。
+- **本地代理**：单端口同时处理普通 HTTP 代理请求与 HTTPS `CONNECT`；上游超时、错误映射与响应流式转发。
+- **按需 HTTPS MITM**：只对存在启用拦截规则的主机终止 TLS，其余 `CONNECT` 保持不透明隧道，不签发叶证书。
+- **证书中心**：首次启动生成 ECDSA P-256 本地根证书；按主机签发并缓存叶证书；显示指纹与路径；Windows 一键调用 `certutil` 安装到当前用户。
+- **拦截动作**：`redirect`（302 镜像前缀）、`rewrite_host`（改写上游主机，可覆盖端口、SNI、是否校验上游证书）、`block`、`mock`、`pass`。
+- **系统代理**：Windows 当前用户 Internet Settings 的设置/恢复与 WinINet 刷新；启动时可选自动设置，停止与退出时尝试恢复。
+- **流量可观测性**：累计计数、最近 300 条请求、耗时/状态/字节数；`logs/traffic.jsonl` 持久化日志，不记录查询串、请求头和请求体。
+- **原生桌面界面**：总览、代理规则、流量日志、证书中心、系统与设置、关于与迁移六个页面。
+- **CI 交付**：GitHub Actions 上完成 `cargo fmt`、`clippy -D warnings`、`cargo test --workspace`、release 构建，并上传 Windows 可执行文件与解析后的 `Cargo.lock`。
+
+### 尚未迁移
+
+上游的 DNS 优选/测速、远程配置同步、脚本注入、npm/Git/pip/xget 等插件自动化、P2P 共享、ECH、macOS/Linux 自动系统代理、托盘、自启动和自动更新尚未实现。HTTP 代理目前是 HTTP/1.1、每连接一个请求，不支持把带 `Transfer-Encoding` 的请求体或 WebSocket 升级穿透 MITM。详见[迁移说明](docs/MIGRATION.md)。
+
+## 界面
+
+应用采用深色三栏工作台：左侧导航，顶部显示运行状态和启动/停止按钮，右侧是可滚动的页面内容。
+
+- **总览**：运行状态、监听地址、已启用规则数、请求计数、最近 5 条流量和核心能力说明。
+- **代理规则**：查看每条规则的 host/path、动作详情和启用状态，点击开关即时生效。
+- **流量日志**：按时间倒序展示方法、主机、路径、动作、状态码、耗时和流量，可清空列表或打开日志目录。
+- **证书中心**：根证书状态与指纹、证书/私钥路径、安装/重新生成/打开目录，以及“可能被解密的 HTTPS 主机模式”列表。
+- **系统与设置**：系统代理状态与设置/恢复按钮，监听端口步进器，HTTPS 解密、上游证书校验、自动系统代理开关，绕过列表。
+- **关于与迁移**：项目来源、实现范围、未迁移项、许可证与仓库链接。
+
+## 架构
+
+```text
+┌──────────────────────────────┐
+│  ds-gpui  (GPUI 0.3.0)       │  原生窗口、六个页面、定时刷新统计
+│  app.rs / theme.rs / main.rs │  启停、规则热更新、证书/系统代理操作
+└──────────────┬───────────────┘
+               │ 直接调用（同一进程）
+┌──────────────▼───────────────┐
+│  ds-core  (无 UI 依赖)       │
+│                              │
+│  config  ── JSON5 + 校验     │
+│  rules   ── HostMatcher/Regex│
+│  proxy   ── Tokio + rustls   │
+│  ca      ── rcgen 根/叶证书  │
+│  stats   ── 内存环形缓冲+JSONL│
+│  system_proxy ── Windows 注册表│
+└──────────────┬───────────────┘
+               │ 127.0.0.1:31181
+        本地应用 / 浏览器 / Git
+```
+
+一次 HTTPS 请求的路径：
+
+1. 客户端向 `127.0.0.1:31181` 发送 `CONNECT host:443`。
+2. 代理在规则表中查找 `host`。没有启用的非 `pass` 规则时，直接建立到上游的 TCP 隧道。
+3. 命中规则且 `server.intercept = true` 时，代理用本地 CA 为 `host` 签发叶证书并完成客户端 TLS 握手。
+4. 读取解密后的 HTTP 请求，匹配 `host` 与 `path?query`，执行重定向/阻断/Mock，或按 `rewrite_host`/原主机转发。
+5. 向上游发起 HTTP 或 TLS 连接；转发响应时以 `Connection: close` 简化连接生命周期，并将结果写入统计与日志。
+
+核心不依赖 GPUI，可独立进行单元测试；桌面层只负责状态编排与渲染。
+
+## 获取构建产物
+
+本仓库的构建只发生在 GitHub Actions，本地目录不要求存在 `cargo`、`rustc` 或 `rustup`。
+
+1. 打开 [Actions · CI](https://github.com/SilkKirk/dev-sidecar-gpui/actions/workflows/ci.yml)。
+2. 选择最近一次 `main` 分支的成功运行。
+3. 在 Artifacts 中下载 `dev-sidecar-gpui-windows-x64`，解压得到 `dev-sidecar-gpui.exe`。
+4. 运行可执行文件。首次启动会在 `%USERPROFILE%\.dev-sidecar\` 生成 `config.json5` 与 `ca/`。
+
+也可以点击 Actions 页面的 **Run workflow** 手动触发构建。`cargo-lock` 产物是本次解析出的依赖锁文件，用于回写到源码仓库。
+
+### 第一次使用
+
+1. 打开 **证书中心**，点击 **安装到当前用户**，在 Windows 弹出的证书向导中确认，然后重启浏览器。
+2. 回到 **总览** 点击 **启动代理**。默认 `system_proxy.auto_enable = true`，启动成功后会尝试把当前用户系统代理设为 `127.0.0.1:31181`。
+3. 访问 GitHub Release 下载地址，命中规则的请求会在 **流量日志** 中显示为“重定向镜像”；其他 HTTPS 主机只显示为 `CONNECT 隧道`。
+4. 不用时点击 **停止代理**；应用也会在退出时尝试恢复系统代理。若异常退出导致无法上网，请在 Windows 设置中关闭手动代理，或重新打开应用点击 **恢复直连**。
+
+> 默认镜像前缀是公共第三方服务 `https://ghfast.top/`，仅作为开箱即用的示例，可用性、速度和隐私策略不由本项目保证。你可以在配置中替换成自己的镜像或关闭对应规则。涉及登录凭据的请求不建议走第三方镜像。
+
+## 配置
+
+配置文件：`%USERPROFILE%\.dev-sidecar\config.json5`（可用环境变量 `DEVSIDECAR_HOME` 覆盖数据目录）。首次启动从内置默认配置生成；之后界面修改会写回该文件，也可以手工编辑后重启应用。
+
+最小结构：
+
+```json5
+{
+  version: 1,
+  server: {
+    host: "127.0.0.1",
+    port: 31181,
+    intercept: true,
+    verify_upstream_tls: true,
+    default_timeout_ms: 20000,
+  },
+  system_proxy: {
+    auto_enable: true,
+    bypass: ["localhost", "127.*", "<local>"],
+  },
+  rules: [
+    {
+      id: "github-release-mirror",
+      name: "GitHub Release 下载镜像",
+      enabled: true,
+      host: "github.com",
+      path: "^/[^/]+/[^/]+/releases/download/.+",
+      action: {
+        type: "redirect",
+        to: "https://ghfast.top/https://github.com",
+        status: 302,
+      },
+    },
+  ],
+}
+```
+
+规则动作：
+
+| `action.type` | 字段 | 行为 |
+|---|---|---|
+| `redirect` | `to`、`status`（默认 302） | 返回 3xx，`Location = to + 原 path?query`。`to` 是 URL 前缀，不是完整目标 URL。 |
+| `rewrite_host` | `host`、可选 `port`、`sni`、`insecure`（默认 false） | 把上游连接改到另一个主机/端口；可选覆盖出站 TLS SNI 并跳过证书校验。 |
+| `block` | `status`（默认 403）、可选 `body` | 本地拒绝请求。 |
+| `mock` | `status`（默认 200）、`content_type`、`body` | 不访问上游，直接返回合成响应。 |
+| `pass` | 无 | 显式直连转发；因为它是首个命中规则，会覆盖后面的规则。 |
+
+`host` 支持：精确主机名、`*` / `?` 通配、以 `^` 开头或包含正则元字符的正则。`path` 是对 `path?query` 匹配的 Rust 正则。完整说明和默认规则清单见[配置参考](docs/CONFIGURATION.md)。
+
+## 本地源码与 GitHub 构建
+
+本工作区的约束是**本地不安装任何 Rust 工具**，只保留源代码：
+
+```text
+E:\github\dev-sidecar-gpui
+├─ .github/workflows/ci.yml
+├─ Cargo.toml                 # workspace
+├─ crates/ds-core              # 可独立测试的 Rust 核心
+├─ crates/ds-gpui              # GPUI 桌面应用
+├─ docs/                       # 迁移、配置、安全说明
+└─ README.md
+```
+
+CI 在 `windows-latest` 上执行：
+
+1. `cargo fmt --all`（没有本地 Rust 时由 runner 作为格式化权威）；
+2. `cargo clippy --workspace --all-targets -- -D warnings`；
+3. `cargo test --workspace`；
+4. `cargo build --release -p ds-gpui`；
+5. 上传 `dev-sidecar-gpui-windows-x64` 与 `cargo-lock` 产物。
+
+GPUI 依赖通过 crates.io 的 `gpui = "0.3.0"` 与 `gpui_platform = "0.3.0"` 引入，跟随 [zed-industries/gpui](https://github.com/zed-industries/gpui) 的最新稳定版本；GPUI 仍处于 1.0 之前，升级时可能遇到 API 变化。
+
+## 安全
+
+- 根证书私钥只写入本机 `ca/root-ca.key`，不会上传，也不会发送到网络。
+- 只有命中启用规则的主机才会进入 MITM；未命中主机保持 TLS 隧道。`pass` 规则不触发解密。
+- 根证书是本地自签的，安装到系统信任存储意味着本机上的这个私钥可以解密对应流量；请保护数据目录，不再使用时从系统证书管理器删除 `DevSidecar Rust Local Root CA`。
+- 日志不包含查询串、请求头和请求体，但会记录主机与路径；在共享日志前仍应自行检查。
+- 第三方镜像会看到被重定向的 URL 和流量内容。不要在公共镜像上传输凭据或私密数据。
+
+更多见[安全说明](docs/SECURITY.md)。
+
+## 测试
+
+核心测试覆盖：
+
+- 默认配置可解析并通过校验；非法端口、重复规则 ID 被拒绝；
+- 主机通配/正则、路径匹配、规则顺序、停用规则；
+- CA 生成、持久化重载、指纹稳定性、叶证书缓存与重置；
+- 统计计数与 JSONL 落盘；
+- 通过真实本地监听端口验证 HTTP 重定向、Mock、上游主机改写和流量记录；
+- 系统代理在非 Windows 平台返回可操作错误。
+
+CI 日志是测试结果的权威来源。
+
+## 许可证与致谢
+
+- 本项目沿用上游 dev-sidecar 的 **MPL-2.0** 许可证，见 [LICENSE](LICENSE)。
+- [GPUI](https://github.com/zed-industries/gpui) 使用 Apache-2.0。
+- 感谢 [docmirror/dev-sidecar](https://github.com/docmirror/dev-sidecar)、[Blue-Frontier/ds-core](https://github.com/Blue-Frontier/ds-core) 与 GPUI 社区的工作。
+
+本项目是独立重写实现，不代表上游官方；上游的名称、图标与商标不属于本项目。

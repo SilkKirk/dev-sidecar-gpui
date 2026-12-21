@@ -1,0 +1,2229 @@
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use ds_core::{
+    Action, CertificateAuthority, Config, ConfigStore, Outcome, Rule, RuleSet, RunningProxy, Stats,
+    StatsSnapshot, default_home, system_proxy,
+};
+use gpui::{
+    AnyElement, Context, FontWeight, IntoElement, ParentElement, Render, SharedString, Styled,
+    Window, div, prelude::*, px, rgb,
+};
+
+use crate::theme::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Overview,
+    Rules,
+    Traffic,
+    Certificate,
+    System,
+    About,
+}
+
+impl Page {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Overview => "01",
+            Self::Rules => "02",
+            Self::Traffic => "03",
+            Self::Certificate => "04",
+            Self::System => "05",
+            Self::About => "06",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Overview => "总览",
+            Self::Rules => "代理规则",
+            Self::Traffic => "流量日志",
+            Self::Certificate => "证书中心",
+            Self::System => "系统与设置",
+            Self::About => "关于与迁移",
+        }
+    }
+
+    fn subtitle(self) -> &'static str {
+        match self {
+            Self::Overview => "本地边车状态与核心指标",
+            Self::Rules => "规则匹配、拦截动作与热更新",
+            Self::Traffic => "最近请求、处理结果与延迟",
+            Self::Certificate => "本地根证书、叶证书与信任说明",
+            Self::System => "系统代理、监听端口与代理选项",
+            Self::About => "项目来源、实现范围与构建方式",
+        }
+    }
+}
+
+struct Notice {
+    text: String,
+    error: bool,
+}
+
+impl Notice {
+    fn ok(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            error: false,
+        }
+    }
+
+    fn error(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            error: true,
+        }
+    }
+}
+
+pub struct DevSidecarApp {
+    home: PathBuf,
+    store: ConfigStore,
+    config: Config,
+    page: Page,
+    running: Option<RunningProxy>,
+    stats: Arc<Stats>,
+    snapshot: StatsSnapshot,
+    notice: Option<Notice>,
+    ca_fingerprint: Option<String>,
+    ca_error: Option<String>,
+    system_status: system_proxy::SystemProxyStatus,
+    system_proxy_owned: Arc<AtomicBool>,
+}
+
+impl DevSidecarApp {
+    pub fn new(system_proxy_owned: Arc<AtomicBool>, cx: &mut Context<Self>) -> Self {
+        let home = default_home();
+        let store = ConfigStore::new(home.clone());
+        let (config, mut notice) = match store.load_or_init() {
+            Ok(config) => (config, None),
+            Err(error) => {
+                let backup = home.join("config.invalid.json5");
+                let backup_note = if store.config_path().exists()
+                    && std::fs::copy(store.config_path(), &backup).is_ok()
+                {
+                    format!("，原文件已备份为 {}", backup.display())
+                } else {
+                    String::new()
+                };
+                (
+                    Config::default(),
+                    Some(Notice::error(format!(
+                        "配置加载失败，已临时使用内置默认配置：{error:#}{backup_note}"
+                    ))),
+                )
+            }
+        };
+        config.validate().unwrap_or_else(|error| {
+            notice = Some(Notice::error(format!("配置校验失败：{error:#}")));
+        });
+
+        let stats = Arc::new(Stats::new(Some(store.traffic_log_path())));
+        let snapshot = stats.snapshot();
+        let (ca_fingerprint, ca_error) = match CertificateAuthority::ensure(&home) {
+            Ok(ca) => (Some(ca.fingerprint()), None),
+            Err(error) => (None, Some(format!("{error:#}"))),
+        };
+        let system_status = system_proxy::status();
+
+        let stats_for_tick = stats.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(800))
+                    .await;
+                let snapshot = stats_for_tick.snapshot();
+                if this
+                    .update(cx, |this, cx| {
+                        this.snapshot = snapshot;
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            home,
+            store,
+            config,
+            page: Page::Overview,
+            running: None,
+            stats,
+            snapshot,
+            notice,
+            ca_fingerprint,
+            ca_error,
+            system_status,
+            system_proxy_owned,
+        }
+    }
+
+    fn toggle_proxy(&mut self, cx: &mut Context<Self>) {
+        if self.running.is_some() {
+            self.stop_proxy(cx);
+        } else {
+            self.start_proxy(cx);
+        }
+    }
+
+    fn start_proxy(&mut self, cx: &mut Context<Self>) {
+        if self.running.is_some() {
+            return;
+        }
+        match RunningProxy::start(&self.config, &self.home, self.stats.clone()) {
+            Ok(proxy) => {
+                let addr = proxy.local_addr();
+                self.running = Some(proxy);
+                self.notice = Some(Notice::ok(format!("代理已启动，监听 {addr}")));
+                if self.config.system_proxy.auto_enable {
+                    let client_addr = self.config.server.client_address();
+                    match system_proxy::enable(&client_addr, &self.config.system_proxy.bypass) {
+                        Ok(()) => {
+                            self.system_proxy_owned.store(true, Ordering::SeqCst);
+                            self.notice = Some(Notice::ok(format!(
+                                "代理已启动，并将当前用户系统代理设为 {client_addr}"
+                            )));
+                        }
+                        Err(error) => {
+                            self.notice = Some(Notice::error(format!(
+                                "代理已启动，但设置系统代理失败：{error:#}"
+                            )));
+                        }
+                    }
+                }
+                self.system_status = system_proxy::status();
+                self.snapshot = self.stats.snapshot();
+            }
+            Err(error) => {
+                self.notice = Some(Notice::error(format!("启动失败：{error:#}")));
+            }
+        }
+        cx.notify();
+    }
+
+    fn stop_proxy(&mut self, cx: &mut Context<Self>) {
+        let mut cleanup_error = None;
+        if self.system_proxy_owned.swap(false, Ordering::SeqCst) {
+            if let Err(error) = system_proxy::disable() {
+                cleanup_error = Some(format!("{error:#}"));
+            }
+        }
+        if let Some(proxy) = self.running.take() {
+            proxy.stop();
+        }
+        self.system_status = system_proxy::status();
+        self.snapshot = self.stats.snapshot();
+        self.notice = Some(match cleanup_error {
+            Some(error) => Notice::error(format!("代理已停止，但恢复系统代理失败：{error}")),
+            None if self.config.system_proxy.auto_enable => {
+                Notice::ok("代理已停止，系统代理已恢复直连")
+            }
+            None => Notice::ok("代理已停止"),
+        });
+        cx.notify();
+    }
+
+    fn enable_system_proxy(&mut self, cx: &mut Context<Self>) {
+        if self.running.is_none() {
+            self.notice = Some(Notice::error("请先启动本地代理，再设置系统代理"));
+            cx.notify();
+            return;
+        }
+        let address = self.config.server.client_address();
+        match system_proxy::enable(&address, &self.config.system_proxy.bypass) {
+            Ok(()) => {
+                self.system_proxy_owned.store(true, Ordering::SeqCst);
+                self.notice = Some(Notice::ok(format!("系统代理已设为 {address}")));
+            }
+            Err(error) => {
+                self.notice = Some(Notice::error(format!("设置系统代理失败：{error:#}")));
+            }
+        }
+        self.system_status = system_proxy::status();
+        cx.notify();
+    }
+
+    fn disable_system_proxy(&mut self, cx: &mut Context<Self>) {
+        match system_proxy::disable() {
+            Ok(()) => {
+                self.system_proxy_owned.store(false, Ordering::SeqCst);
+                self.notice = Some(Notice::ok("已关闭当前用户的系统代理"));
+            }
+            Err(error) => {
+                self.notice = Some(Notice::error(format!("恢复系统代理失败：{error:#}")));
+            }
+        }
+        self.system_status = system_proxy::status();
+        cx.notify();
+    }
+
+    fn toggle_rule(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(index) = self.config.rules.iter().position(|rule| rule.id == id) else {
+            return;
+        };
+        self.config.rules[index].enabled = !self.config.rules[index].enabled;
+        let enabled = self.config.rules[index].enabled;
+        if let Err(error) = RuleSet::compile(&self.config.rules) {
+            self.config.rules[index].enabled = !enabled;
+            self.notice = Some(Notice::error(format!("规则编译失败：{error:#}")));
+            cx.notify();
+            return;
+        }
+        if let Some(proxy) = &self.running {
+            if let Err(error) = proxy.reload_rules(&self.config) {
+                self.config.rules[index].enabled = !enabled;
+                self.notice = Some(Notice::error(format!("热更新失败：{error:#}")));
+                cx.notify();
+                return;
+            }
+        }
+        let label = self.config.rules[index].name.clone();
+        self.notice = Some(match self.store.save(&self.config) {
+            Ok(()) => Notice::ok(format!(
+                "规则「{label}」已{}，{}",
+                if enabled { "启用" } else { "停用" },
+                if self.running.is_some() {
+                    "并即时生效"
+                } else {
+                    "写入配置"
+                }
+            )),
+            Err(error) => Notice::error(format!("规则已切换，但保存配置失败：{error:#}")),
+        });
+        cx.notify();
+    }
+
+    fn adjust_port(&mut self, delta: i32, cx: &mut Context<Self>) {
+        if self.running.is_some() {
+            self.notice = Some(Notice::error("请先停止代理，再修改监听端口"));
+            cx.notify();
+            return;
+        }
+        let next = i32::from(self.config.server.port) + delta;
+        if !(1024..=65535).contains(&next) {
+            self.notice = Some(Notice::error("监听端口必须在 1024..=65535 之间"));
+            cx.notify();
+            return;
+        }
+        self.config.server.port = next as u16;
+        self.notice = Some(match self.store.save(&self.config) {
+            Ok(()) => Notice::ok(format!("监听端口已设为 {}，下次启动生效", next)),
+            Err(error) => Notice::error(format!("保存端口失败：{error:#}")),
+        });
+        cx.notify();
+    }
+
+    fn toggle_intercept(&mut self, cx: &mut Context<Self>) {
+        if self.running.is_some() {
+            self.notice = Some(Notice::error("请先停止代理，再切换 HTTPS 解密拦截"));
+            cx.notify();
+            return;
+        }
+        self.config.server.intercept = !self.config.server.intercept;
+        let enabled = self.config.server.intercept;
+        self.notice = Some(match self.store.save(&self.config) {
+            Ok(()) => Notice::ok(format!(
+                "HTTPS 解密拦截已{}，下次启动生效",
+                if enabled { "开启" } else { "关闭" }
+            )),
+            Err(error) => Notice::error(format!("保存设置失败：{error:#}")),
+        });
+        cx.notify();
+    }
+
+    fn toggle_verify_upstream(&mut self, cx: &mut Context<Self>) {
+        if self.running.is_some() {
+            self.notice = Some(Notice::error("请先停止代理，再修改上游证书校验"));
+            cx.notify();
+            return;
+        }
+        self.config.server.verify_upstream_tls = !self.config.server.verify_upstream_tls;
+        let enabled = self.config.server.verify_upstream_tls;
+        self.notice = Some(match self.store.save(&self.config) {
+            Ok(()) => Notice::ok(format!(
+                "上游 TLS 证书校验已{}，下次启动生效",
+                if enabled { "开启" } else { "关闭" }
+            )),
+            Err(error) => Notice::error(format!("保存设置失败：{error:#}")),
+        });
+        cx.notify();
+    }
+
+    fn toggle_auto_system_proxy(&mut self, cx: &mut Context<Self>) {
+        self.config.system_proxy.auto_enable = !self.config.system_proxy.auto_enable;
+        let enabled = self.config.system_proxy.auto_enable;
+        self.notice = Some(match self.store.save(&self.config) {
+            Ok(()) => Notice::ok(format!(
+                "启动后自动设置系统代理已{}，下次启动生效",
+                if enabled { "开启" } else { "关闭" }
+            )),
+            Err(error) => Notice::error(format!("保存设置失败：{error:#}")),
+        });
+        cx.notify();
+    }
+
+    fn regenerate_ca(&mut self, cx: &mut Context<Self>) {
+        if self.running.is_some() {
+            self.notice = Some(Notice::error("请先停止代理，再重新生成根证书"));
+            cx.notify();
+            return;
+        }
+        match CertificateAuthority::reset(&self.home) {
+            Ok(ca) => {
+                self.ca_fingerprint = Some(ca.fingerprint());
+                self.ca_error = None;
+                self.notice = Some(Notice::ok(
+                    "已生成新的本地根证书；如曾安装旧证书，请重新安装并信任新证书",
+                ));
+            }
+            Err(error) => {
+                self.ca_error = Some(format!("{error:#}"));
+                self.notice = Some(Notice::error(format!("重新生成根证书失败：{error:#}")));
+            }
+        }
+        cx.notify();
+    }
+
+    fn install_ca(&mut self, cx: &mut Context<Self>) {
+        let ca = match CertificateAuthority::ensure(&self.home) {
+            Ok(ca) => ca,
+            Err(error) => {
+                self.notice = Some(Notice::error(format!("无法准备根证书：{error:#}")));
+                cx.notify();
+                return;
+            }
+        };
+        let cert_path = ca.paths().cert.clone();
+        #[cfg(windows)]
+        {
+            match Command::new("certutil")
+                .arg("-user")
+                .arg("-addstore")
+                .arg("Root")
+                .arg(&cert_path)
+                .spawn()
+            {
+                Ok(_) => {
+                    self.notice = Some(Notice::ok(
+                        "已打开 Windows 证书安装提示，请在系统窗口中确认；安装完成后重启浏览器",
+                    ));
+                }
+                Err(error) => {
+                    self.notice = Some(Notice::error(format!(
+                        "无法启动 certutil：{error}。可手动导入 {}",
+                        cert_path.display()
+                    )));
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            self.notice = Some(Notice::ok(format!(
+                "当前平台不会自动安装证书。请手动信任 {}（证书中心提供路径与说明）",
+                cert_path.display()
+            )));
+        }
+        self.ca_fingerprint = Some(ca.fingerprint());
+        self.ca_error = None;
+        cx.notify();
+    }
+
+    fn clear_traffic(&mut self, cx: &mut Context<Self>) {
+        self.stats.clear_recent();
+        self.snapshot = self.stats.snapshot();
+        self.notice = Some(Notice::ok("已清空最近请求列表；累计计数与日志文件保留"));
+        cx.notify();
+    }
+
+    fn open_path(&mut self, path: PathBuf, label: &str, cx: &mut Context<Self>) {
+        if let Err(error) = fs_open(&path) {
+            self.notice = Some(Notice::error(format!(
+                "无法打开{label} {}：{error}",
+                path.display()
+            )));
+        }
+        cx.notify();
+    }
+
+    fn open_url(&mut self, url: &str, cx: &mut Context<Self>) {
+        if let Err(error) = open_url(url) {
+            self.notice = Some(Notice::error(format!("无法打开浏览器：{error}")));
+        }
+        cx.notify();
+    }
+
+    fn nav_item(&self, page: Page, label: &str, cx: &mut Context<Self>) -> AnyElement {
+        let active = self.page == page;
+        let fg = if active { ACCENT } else { TEXT_SOFT };
+        let bg = if active { ACCENT_SOFT } else { SIDEBAR };
+        let hover_bg = if active { ACCENT_SOFT } else { PANEL };
+        div()
+            .id(SharedString::from(format!("nav-{}", page.code())))
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .cursor_pointer()
+            .bg(rgb(bg))
+            .text_color(rgb(fg))
+            .hover(move |style| style.bg(rgb(hover_bg)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.page = page;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(24.0))
+                    .flex_none()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(if active { ACCENT } else { MUTED }))
+                    .child(page.code()),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .child(label.to_string()),
+            )
+            .into_any_element()
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let running = self.running.is_some();
+        let mut sidebar = div()
+            .w(px(228.0))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(rgb(SIDEBAR))
+            .border_r_1()
+            .border_color(rgb(BORDER))
+            .px_4()
+            .py_5()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_2()
+                    .mb_6()
+                    .child(
+                        div()
+                            .size(px(38.0))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_lg()
+                            .bg(rgb(ACCENT))
+                            .text_color(rgb(INK))
+                            .font_weight(FontWeight::BOLD)
+                            .child("DS"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("DevSidecar"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child("GPUI NATIVE"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .mb_2()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("工作台"),
+            );
+
+        for (page, label) in [
+            (Page::Overview, "总览"),
+            (Page::Rules, "代理规则"),
+            (Page::Traffic, "流量日志"),
+            (Page::Certificate, "证书中心"),
+            (Page::System, "系统与设置"),
+            (Page::About, "关于与迁移"),
+        ] {
+            sidebar = sidebar.child(self.nav_item(page, label, cx));
+        }
+
+        sidebar = sidebar.child(div().flex_1()).child(
+            div()
+                .mt_4()
+                .p_4()
+                .rounded_xl()
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .size(px(8.0))
+                                .rounded_full()
+                                .bg(rgb(if running { ACCENT } else { MUTED })),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(if running { "边车运行中" } else { "边车未启动" }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(format!("Rust core v{}", ds_core::VERSION)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child("GPUI 0.3.0 · MPL-2.0"),
+                ),
+        );
+        sidebar.into_any_element()
+    }
+
+    fn render_topbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let running = self.running.is_some();
+        let kind = if running {
+            ButtonKind::Danger
+        } else {
+            ButtonKind::Primary
+        };
+        div()
+            .h(px(72.0))
+            .flex_none()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px_6()
+            .bg(rgb(TOPBAR))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(self.page.title()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(self.page.subtitle()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(pill(
+                        if running {
+                            "● 代理运行中"
+                        } else {
+                            "○ 代理未启动"
+                        },
+                        if running { ACCENT } else { MUTED },
+                        if running { ACCENT_SOFT } else { PANEL },
+                    ))
+                    .child(
+                        button(if running { "停止代理" } else { "启动代理" }, kind)
+                            .id("topbar-toggle-proxy")
+                            .hover(move |style| style.bg(rgb(hover_bg(kind))))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_proxy(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_notice(&self) -> Option<AnyElement> {
+        self.notice.as_ref().map(|notice| {
+            div()
+                .w_full()
+                .p_3()
+                .rounded_lg()
+                .bg(rgb(if notice.error {
+                    DANGER_SOFT
+                } else {
+                    ACCENT_SOFT
+                }))
+                .text_color(rgb(if notice.error { DANGER } else { ACCENT }))
+                .text_sm()
+                .child(notice.text.clone())
+                .into_any_element()
+        })
+    }
+
+    fn render_overview(&self, cx: &mut Context<Self>) -> AnyElement {
+        let running = self.running.is_some();
+        let listen_addr = self
+            .running
+            .as_ref()
+            .map(|proxy| proxy.local_addr().to_string())
+            .unwrap_or_else(|| self.config.server.client_address());
+        let enabled_rules = self.config.enabled_rule_count();
+        let total_rules = self.config.rules.len();
+        let switch_kind = if running {
+            ButtonKind::Danger
+        } else {
+            ButtonKind::Primary
+        };
+        let next_page = if running {
+            Page::Traffic
+        } else {
+            Page::Rules
+        };
+        let next_label = if running { "查看流量" } else { "查看规则" };
+
+        let mut root = div().flex().flex_col().gap_5().w_full();
+        root = root.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_6()
+                .p_6()
+                .rounded_xl()
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(pill("RUST + GPUI", ACCENT, ACCENT_SOFT))
+                                .child(pill("LOCAL MITM PROXY", BLUE, BLUE_SOFT)),
+                        )
+                        .child(
+                            div()
+                                .text_3xl()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(TEXT))
+                                .child("开发者边车 · 原生版"),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(MUTED))
+                                .child("为开发者打辅助的本地边车：规则拦截、镜像重定向、HTTPS 解密与流量观测，全部运行在一个 Rust 进程中。"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .mt_2()
+                                .child(
+                                    button(
+                                        if running { "停止代理" } else { "启动代理" },
+                                        switch_kind,
+                                    )
+                                    .id("overview-toggle-proxy")
+                                    .hover(move |style| style.bg(rgb(hover_bg(switch_kind))))
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_proxy(cx))),
+                                )
+                                .child(
+                                    button(next_label, ButtonKind::Secondary)
+                                        .id("overview-next-page")
+                                        .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.page = next_page;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(160.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .size(px(88.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(rgb(if running { ACCENT_SOFT } else { PANEL_ALT }))
+                                .border_1()
+                                .border_color(rgb(if running { ACCENT } else { BORDER }))
+                                .text_2xl()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(if running { ACCENT } else { MUTED }))
+                                .child(if running { "ON" } else { "OFF" }),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(if running { "边车正在工作" } else { "等待启动" }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(listen_addr.clone()),
+                        ),
+                ),
+        );
+        if let Some(notice) = self.render_notice() {
+            root = root.child(notice);
+        }
+
+        let total = self.snapshot.total;
+        root = root.child(
+            div()
+                .w_full()
+                .flex()
+                .gap_4()
+                .child(metric_card(
+                    "监听地址",
+                    listen_addr,
+                    if running {
+                        "已绑定，等待本地连接"
+                    } else {
+                        "启动后监听此地址"
+                    },
+                    ACCENT,
+                ))
+                .child(metric_card(
+                    "已启用规则",
+                    format!("{enabled_rules} / {total_rules}"),
+                    "开关即时生效并写回配置",
+                    BLUE,
+                ))
+                .child(metric_card(
+                    "已处理请求",
+                    total.to_string(),
+                    format!(
+                        "重定向 {} · 模拟 {} · 失败 {}",
+                        self.snapshot.redirected, self.snapshot.mocked, self.snapshot.failed
+                    ),
+                    PURPLE,
+                ))
+                .child(metric_card(
+                    "本次运行",
+                    if running {
+                        format_uptime(self.snapshot.uptime_secs)
+                    } else {
+                        "—".to_string()
+                    },
+                    format!("累计转发 {} 字节", format_bytes(self.snapshot.bytes)),
+                    WARN,
+                )),
+        );
+
+        let recent = self
+            .snapshot
+            .recent
+            .iter()
+            .rev()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut recent_panel = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .flex_1()
+            .min_w_0()
+            .rounded_xl()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("最近流量"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("仅展示最近 5 条"),
+                    ),
+            );
+        if recent.is_empty() {
+            recent_panel = recent_panel.child(
+                div()
+                    .py_8()
+                    .flex()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child("暂无请求。启动代理并把应用或系统代理指向本机端口后，流量会出现在这里。"),
+            );
+        } else {
+            for record in recent {
+                recent_panel = recent_panel.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(rgb(BORDER))
+                        .child(
+                            div()
+                                .w(px(48.0))
+                                .flex_none()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(BLUE))
+                                .child(record.method),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_sm()
+                                .child(format!("{}{}", record.host, record.path)),
+                        )
+                        .child(pill(
+                            record.outcome.label(),
+                            outcome_color(record.outcome),
+                            outcome_bg(record.outcome),
+                        )),
+                );
+            }
+        }
+
+        let capabilities = div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_5()
+            .flex_1()
+            .min_w_0()
+            .rounded_xl()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .text_base()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("已实现的核心能力"),
+            )
+            .child(feature_row(
+                "R",
+                ACCENT,
+                ACCENT_SOFT,
+                "规则引擎",
+                "精确 / 通配 / 正则主机匹配，路径正则与首个启用规则生效。",
+            ))
+            .child(feature_row(
+                "T",
+                BLUE,
+                BLUE_SOFT,
+                "HTTPS MITM",
+                "只为命中规则的主机签发叶证书并解密，其余 CONNECT 保持不透明隧道。",
+            ))
+            .child(feature_row(
+                "M",
+                PURPLE,
+                PURPLE_SOFT,
+                "镜像与改写",
+                "302 镜像前缀、上游主机改写、阻断与本地 Mock，均可独立开关。",
+            ))
+            .child(feature_row(
+                "L",
+                WARN,
+                WARN_SOFT,
+                "可观测性",
+                "实时计数、最近流量列表，以及不含查询串与请求头的 JSONL 日志。",
+            ));
+
+        root = root.child(
+            div()
+                .w_full()
+                .flex()
+                .items_start()
+                .gap_4()
+                .child(recent_panel)
+                .child(capabilities),
+        );
+        root.into_any_element()
+    }
+
+    fn render_rules(&self, cx: &mut Context<Self>) -> AnyElement {
+        let rules = self.config.rules.clone();
+        let enabled = self.config.enabled_rule_count();
+        let mut root = div().flex().flex_col().gap_4().w_full().child(page_header(
+            "代理规则",
+            format!(
+                "共 {} 条，已启用 {} 条。从上到下匹配，首个同时命中 host 与 path 的启用规则生效；切换开关会即时热更新并写回配置。",
+                rules.len(),
+                enabled
+            ),
+        ));
+        if let Some(notice) = self.render_notice() {
+            root = root.child(notice);
+        }
+        for rule in rules {
+            root = root.child(self.render_rule_card(rule, cx));
+        }
+        root.into_any_element()
+    }
+
+    fn render_rule_card(&self, rule: Rule, cx: &mut Context<Self>) -> AnyElement {
+        let (action_fg, action_bg) = action_colors(&rule.action);
+        let enabled = rule.enabled;
+        let click_id = rule.id.clone();
+        div()
+            .w_full()
+            .flex()
+            .items_start()
+            .gap_4()
+            .p_4()
+            .rounded_xl()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(if enabled { BORDER } else { 0x172231 }))
+            .child(
+                toggle(enabled)
+                    .id(SharedString::from(format!("rule-toggle-{}", rule.id)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_rule(&click_id, cx))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(if enabled { TEXT } else { MUTED }))
+                                    .child(rule.name.clone()),
+                            )
+                            .child(pill(rule.action_label(), action_fg, action_bg))
+                            .child(pill(
+                                if enabled { "已启用" } else { "已停用" },
+                                if enabled { ACCENT } else { MUTED },
+                                if enabled { ACCENT_SOFT } else { PANEL_ALT },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .child(rule.description.clone()),
+                    )
+                    .child(code_chip(format!("host  {}", rule.host)))
+                    .child(code_chip(format!("path  {}", rule.path)))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format!("动作：{} · id: {}", rule.action.detail(), rule.id)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_traffic(&self, cx: &mut Context<Self>) -> AnyElement {
+        let records = self
+            .snapshot
+            .recent
+            .iter()
+            .rev()
+            .take(80)
+            .cloned()
+            .collect::<Vec<_>>();
+        let logs_dir = self.store.logs_dir();
+        let mut root = div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .w_full()
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .justify_between()
+                    .gap_4()
+                    .child(page_header(
+                        "流量日志",
+                        "最近请求来自内存环形缓冲区（最多 300 条，本页展示最近 80 条）；完整记录写入 logs/traffic.jsonl，不包含查询串、请求头与请求体。",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_none()
+                            .child(
+                                button("清空列表", ButtonKind::Secondary)
+                                    .id("traffic-clear")
+                                    .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                                    .on_click(cx.listener(|this, _, _, cx| this.clear_traffic(cx))),
+                            )
+                            .child(
+                                button("打开日志目录", ButtonKind::Secondary)
+                                    .id("traffic-open-logs")
+                                    .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_path(logs_dir.clone(), "日志目录", cx);
+                                    })),
+                            ),
+                    ),
+            );
+        if let Some(notice) = self.render_notice() {
+            root = root.child(notice);
+        }
+        root = root.child(
+            div()
+                .w_full()
+                .flex()
+                .gap_4()
+                .child(metric_card(
+                    "请求总数",
+                    self.snapshot.total.to_string(),
+                    format!("本次会话累计 {}", format_bytes(self.snapshot.bytes)),
+                    ACCENT,
+                ))
+                .child(metric_card(
+                    "转发成功",
+                    self.snapshot.forwarded.to_string(),
+                    "含直连转发、镜像改写与 CONNECT 隧道",
+                    BLUE,
+                ))
+                .child(metric_card(
+                    "本地处理",
+                    (self.snapshot.redirected + self.snapshot.blocked + self.snapshot.mocked)
+                        .to_string(),
+                    format!(
+                        "重定向 {} · 阻断 {} · 模拟 {}",
+                        self.snapshot.redirected,
+                        self.snapshot.blocked,
+                        self.snapshot.mocked
+                    ),
+                    PURPLE,
+                ))
+                .child(metric_card(
+                    "失败",
+                    self.snapshot.failed.to_string(),
+                    "连接、TLS 或上游错误",
+                    DANGER,
+                )),
+        );
+
+        let mut table = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .rounded_xl()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_4()
+                    .py_3()
+                    .bg(rgb(PANEL_ALT))
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(div().w(px(64.0)).flex_none().child("时间"))
+                    .child(div().w(px(54.0)).flex_none().child("方法"))
+                    .child(div().flex_1().min_w_0().child("主机 / 路径"))
+                    .child(div().w(px(92.0)).flex_none().child("动作"))
+                    .child(div().w(px(46.0)).flex_none().child("状态"))
+                    .child(div().w(px(72.0)).flex_none().child("耗时"))
+                    .child(div().w(px(72.0)).flex_none().child("流量")),
+            );
+        if records.is_empty() {
+            table = table.child(
+                div()
+                    .py_10()
+                    .flex()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child("暂无请求记录。启动代理后，命中规则的请求会显示在这里。"),
+            );
+        } else {
+            for record in records {
+                let (fg, bg) = outcome_colors(record.outcome);
+                table = table.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_4()
+                        .py_3()
+                        .border_b_1()
+                        .border_color(rgb(BORDER))
+                        .child(
+                            div()
+                                .w(px(64.0))
+                                .flex_none()
+                                .text_xs()
+                                .font_family("Consolas")
+                                .text_color(rgb(MUTED))
+                                .child(record.at.clone()),
+                        )
+                        .child(
+                            div()
+                                .w(px(54.0))
+                                .flex_none()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(BLUE))
+                                .child(record.method.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(TEXT))
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .child(record.host.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .font_family("Consolas")
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .child(record.path.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(92.0))
+                                .flex_none()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_xs()
+                                .text_color(rgb(fg))
+                                .child(record.action.clone()),
+                        )
+                        .child(
+                            div()
+                                .w(px(46.0))
+                                .flex_none()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(
+                                    record
+                                        .status
+                                        .map(|status| status.to_string())
+                                        .unwrap_or_else(|| "—".to_string()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(72.0))
+                                .flex_none()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(format!("{} ms", record.latency_ms)),
+                        )
+                        .child(
+                            div()
+                                .w(px(72.0))
+                                .flex_none()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(format_bytes(record.bytes)),
+                        )
+                        .child(pill(record.outcome.label(), fg, bg)),
+                );
+            }
+        }
+        root = root.child(table);
+        root.into_any_element()
+    }
+
+    fn render_certificate(&self, cx: &mut Context<Self>) -> AnyElement {
+        let ca_dir = self.store.ca_dir();
+        let cert_path = ca_dir.join("root-ca.crt");
+        let key_path = ca_dir.join("root-ca.key");
+        let patterns = RuleSet::compile(&self.config.rules)
+            .map(|set| set.intercepted_host_patterns())
+            .unwrap_or_default();
+        let mut root = div().flex().flex_col().gap_4().w_full().child(page_header(
+            "证书中心",
+            "根证书只在本机生成和保存。代理仅对命中启用规则的 HTTPS 主机做 TLS 终止，其余连接保持透明隧道。".into(),
+        ));
+        if let Some(notice) = self.render_notice() {
+            root = root.child(notice);
+        }
+        let mut status_card = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_6()
+            .p_5()
+            .rounded_xl()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("本地根证书"),
+                            )
+                            .child(pill(
+                                if self.ca_fingerprint.is_some() {
+                                    "已生成"
+                                } else {
+                                    "不可用"
+                                },
+                                if self.ca_fingerprint.is_some() {
+                                    ACCENT
+                                } else {
+                                    DANGER
+                                },
+                                if self.ca_fingerprint.is_some() {
+                                    ACCENT_SOFT
+                                } else {
+                                    DANGER_SOFT
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("ECDSA P-256 · 有效期 10 年 · 仅供本机 dev-sidecar-gpui 使用"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("PEM SHA-256 前缀（人工核对用）"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_family("Consolas")
+                            .text_color(rgb(TEXT_SOFT))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(
+                                self.ca_fingerprint
+                                    .clone()
+                                    .unwrap_or_else(|| "生成失败，请查看下方错误".to_string()),
+                            ),
+                    )
+                    .child(code_chip(format!("cert  {}", cert_path.display())))
+                    .child(code_chip(format!("key   {}", key_path.display()))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .flex_none()
+                    .child(
+                        button("安装到当前用户", ButtonKind::Primary)
+                            .id("cert-install")
+                            .hover(|style| style.bg(rgb(ACCENT_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| this.install_ca(cx))),
+                    )
+                    .child(
+                        button("重新生成根证书", ButtonKind::Secondary)
+                            .id("cert-regenerate")
+                            .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| this.regenerate_ca(cx))),
+                    )
+                    .child(
+                        button("打开证书目录", ButtonKind::Secondary)
+                            .id("cert-open-dir")
+                            .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_path(ca_dir.clone(), "证书目录", cx);
+                            })),
+                    ),
+            );
+        if let Some(error) = &self.ca_error {
+            status_card = status_card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(DANGER))
+                    .child(format!("证书错误：{error}")),
+            );
+        }
+        root = root.child(status_card);
+
+        root = root.child(
+            div()
+                .w_full()
+                .flex()
+                .gap_4()
+                .child(step_card(
+                    "1",
+                    "生成根证书",
+                    "首次启动自动在本机生成，不联网、不上传私钥。",
+                    ACCENT,
+                    ACCENT_SOFT,
+                ))
+                .child(step_card(
+                    "2",
+                    "安装并信任",
+                    "Windows 点击上方按钮；浏览器或系统可能要求确认。",
+                    BLUE,
+                    BLUE_SOFT,
+                ))
+                .child(step_card(
+                    "3",
+                    "启动代理",
+                    "将系统或应用代理指向本机端口；HTTPS 解密开启时规则才生效。",
+                    PURPLE,
+                    PURPLE_SOFT,
+                )),
+        );
+
+        let mut hosts = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .rounded_xl()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .text_base()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("可能被解密的 HTTPS 主机模式"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("来自当前启用的非 Pass 规则。未列出的 CONNECT 主机只做加密隧道转发，不会签发叶证书。"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(patterns.iter().map(|pattern| {
+                        pill(pattern.clone(), BLUE, BLUE_SOFT).into_any_element()
+                    })),
+            );
+        if patterns.is_empty() {
+            hosts = hosts.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child("当前没有启用的拦截规则。"),
+            );
+        }
+        root = root.child(hosts);
+        root = root.child(
+            div()
+                .w_full()
+                .p_4()
+                .rounded_xl()
+                .bg(rgb(WARN_SOFT))
+                .border_1()
+                .border_color(rgb(0x5b4625))
+                .text_xs()
+                .text_color(rgb(WARN))
+                .child("安全提示：根证书私钥拥有解密本机流量的能力，请勿分享 root-ca.key。重新生成根证书后，旧证书应立即从系统信任存储中移除。停止使用本应用前，请在系统证书管理器中删除 DevSidecar Rust Local Root CA。"),
+        );
+        root.into_any_element()
+    }
+
+    fn render_system(&self, cx: &mut Context<Self>) -> AnyElement {
+        let running = self.running.is_some();
+        let owned = self.system_proxy_owned.load(Ordering::SeqCst);
+        let addr = self.config.server.client_address();
+        let mut root = div().flex().flex_col().gap_4().w_full().child(page_header(
+            "系统与设置",
+            "修改监听端口、HTTPS 解密和上游证书校验前，请先停止代理；规则开关不受影响。".into(),
+        ));
+        if let Some(notice) = self.render_notice() {
+            root = root.child(notice);
+        }
+
+        root = root.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_6()
+                .p_5()
+                .rounded_xl()
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("当前用户系统代理"),
+                                )
+                                .child(pill(
+                                    if self.system_status.enabled {
+                                        "已开启"
+                                    } else {
+                                        "未开启"
+                                    },
+                                    if self.system_status.enabled {
+                                        WARN
+                                    } else {
+                                        MUTED
+                                    },
+                                    if self.system_status.enabled {
+                                        WARN_SOFT
+                                    } else {
+                                        PANEL_ALT
+                                    },
+                                ))
+                                .child(if owned {
+                                    pill("由本应用设置", ACCENT, ACCENT_SOFT)
+                                } else {
+                                    pill("非本应用接管", MUTED, PANEL_ALT)
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(MUTED))
+                                .child(format!(
+                                    "当前系统代理服务器：{}。本应用目标地址：{addr}。",
+                                    self.system_status
+                                        .server
+                                        .clone()
+                                        .unwrap_or_else(|| "未设置".to_string())
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(if system_proxy::is_supported() {
+                                    "Windows 通过 HKCU Internet Settings 写入并通知 WinINet 刷新；停止代理或退出应用时会尝试恢复直连。"
+                                } else {
+                                    "当前平台暂不支持自动设置系统代理，请手动将 HTTP 与 HTTPS 代理指向本应用地址。"
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .flex_none()
+                        .child(
+                            button("设为系统代理", ButtonKind::Primary)
+                                .id("system-enable")
+                                .hover(|style| style.bg(rgb(ACCENT_HOVER)))
+                                .on_click(cx.listener(|this, _, _, cx| this.enable_system_proxy(cx))),
+                        )
+                        .child(
+                            button("恢复直连", ButtonKind::Secondary)
+                                .id("system-disable")
+                                .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                                .on_click(cx.listener(|this, _, _, cx| this.disable_system_proxy(cx))),
+                        ),
+                ),
+        );
+
+        let mut settings = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .rounded_xl()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .text_base()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("代理服务设置"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .py_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("监听端口"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child("默认 31181，与上游 dev-sidecar 一致；仅可在代理停止时修改。"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(port_button("-100", -100, cx))
+                            .child(port_button("-1", -1, cx))
+                            .child(
+                                div()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_lg()
+                                    .bg(rgb(0x0b131d))
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .font_family("Consolas")
+                                    .text_lg()
+                                    .text_color(rgb(ACCENT))
+                                    .child(self.config.server.port.to_string()),
+                            )
+                            .child(port_button("+1", 1, cx))
+                            .child(port_button("+100", 100, cx)),
+                    ),
+            )
+            .child(setting_toggle_row(
+                "HTTPS 解密拦截",
+                "开启后，对命中启用规则的 HTTPS 主机做 MITM；需要系统信任本地根证书。关闭时所有 HTTPS 仅隧道转发，重定向/Mock/阻断规则不会作用于 HTTPS。",
+                self.config.server.intercept,
+                running,
+                "toggle-intercept",
+                cx.listener(|this, _, _, cx| this.toggle_intercept(cx)),
+            ))
+            .child(setting_toggle_row(
+                "校验上游 TLS 证书",
+                "默认开启。关闭后代理会接受任意上游证书，仅用于可信网络中的排障，不建议长期关闭。",
+                self.config.server.verify_upstream_tls,
+                running,
+                "toggle-verify-upstream",
+                cx.listener(|this, _, _, cx| this.toggle_verify_upstream(cx)),
+            ))
+            .child(setting_toggle_row(
+                "启动后自动设置系统代理",
+                "开启后，启动代理成功时自动写入当前用户系统代理，停止时恢复；下次启动生效。",
+                self.config.system_proxy.auto_enable,
+                false,
+                "toggle-auto-system-proxy",
+                cx.listener(|this, _, _, cx| this.toggle_auto_system_proxy(cx)),
+            ));
+        if running {
+            settings = settings.child(
+                div()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(rgb(WARN_SOFT))
+                    .text_xs()
+                    .text_color(rgb(WARN))
+                    .child("代理正在运行：端口、HTTPS 解密与上游校验已锁定。请先停止代理再修改这些选项。"),
+            );
+        }
+        root = root.child(settings);
+        root = root.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_5()
+                .rounded_xl()
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("系统代理绕过列表"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child("写入 Windows ProxyOverride；可在配置文件中修改 system_proxy.bypass。"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .children(self.config.system_proxy.bypass.iter().map(|entry| {
+                            pill(entry.clone(), TEXT_SOFT, PANEL_ALT).into_any_element()
+                        })),
+                ),
+        );
+        root.into_any_element()
+    }
+
+    fn render_about(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut root = div().flex().flex_col().gap_4().w_full().child(page_header(
+            "关于与迁移",
+            "dev-sidecar-gpui 是对 docmirror/dev-sidecar 的原生桌面重写：保留开发者边车的核心使用方式，用 Rust 与 GPUI 替换 Electron + Node.js。".into(),
+        ));
+        if let Some(notice) = self.render_notice() {
+            root = root.child(notice);
+        }
+        root = root.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_6()
+                .p_5()
+                .rounded_xl()
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::BOLD)
+                                .child("DevSidecar GPUI"),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(MUTED))
+                                .child(format!(
+                                    "原生核心 v{} · 界面 GPUI 0.3.0 · Rust 2024 edition · MPL-2.0",
+                                    ds_core::VERSION
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child("本机只保存源代码，不安装 cargo / rustc / rustup；格式化、Clippy、测试与 release 构建全部在 GitHub Actions 的 windows-latest runner 上执行。"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .flex_none()
+                        .child(
+                            button("打开本项目仓库", ButtonKind::Primary)
+                                .id("about-project")
+                                .hover(|style| style.bg(rgb(ACCENT_HOVER)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_url(
+                                        "https://github.com/SilkKirk/dev-sidecar-gpui",
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            button("打开上游 dev-sidecar", ButtonKind::Secondary)
+                                .id("about-upstream")
+                                .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_url(
+                                        "https://github.com/docmirror/dev-sidecar",
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            button("打开 GPUI 仓库", ButtonKind::Secondary)
+                                .id("about-gpui")
+                                .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_url("https://github.com/zed-industries/gpui", cx);
+                                })),
+                        ),
+                ),
+        );
+
+        let implemented = [
+            ("JSON5 配置与校验", "~/.dev-sidecar/config.json5，首次启动生成默认配置，非法文件保留备份。"),
+            ("规则引擎", "精确 / 通配 / 正则 host、路径正则、启用状态、首个命中规则生效、运行中热更新。"),
+            ("HTTP / HTTPS 代理", "单端口 31181；HTTP 转发、CONNECT 隧道与按需 MITM 解密。"),
+            ("本地 CA 与叶证书", "ECDSA P-256 根证书、按主机签发与缓存、PEM 指纹展示。"),
+            ("镜像与改写动作", "302 重定向、上游主机改写、阻断、Mock、直连放行。"),
+            ("流量统计与日志", "实时计数、最近 300 条请求、脱敏 JSONL 日志。"),
+            ("系统代理", "Windows 当前用户系统代理设置、恢复直连、退出清理。"),
+            ("原生桌面界面", "总览、规则、流量、证书、系统设置、关于六个页面。"),
+        ];
+        let pending = [
+            ("DNS 优选与测速", "上游的 DoH / DNS 延迟探测尚未移植。"),
+            ("远程配置与脚本注入", "不自动拉取远程规则，也不注入 Tampermonkey 脚本。"),
+            ("插件自动化", "npm / Git / pip / xget / P2P 等上游插件尚未实现。"),
+            ("跨平台系统代理", "macOS / Linux 的系统代理自动化与托盘、自启动、更新器尚未实现。"),
+        ];
+        let implemented_panel = list_panel(
+            "已实现",
+            ACCENT,
+            implemented
+                .iter()
+                .map(|(title, body)| ("✓", *title, *body))
+                .collect(),
+        );
+        let pending_panel = list_panel(
+            "尚未迁移",
+            WARN,
+            pending
+                .iter()
+                .map(|(title, body)| ("–", *title, *body))
+                .collect(),
+        );
+        root = root.child(
+            div()
+                .w_full()
+                .flex()
+                .items_start()
+                .gap_4()
+                .child(implemented_panel)
+                .child(pending_panel),
+        );
+        root = root.child(
+            div()
+                .w_full()
+                .p_4()
+                .rounded_xl()
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .child("许可证：本项目沿用上游的 MPL-2.0；GPUI 使用 Apache-2.0。上游 dev-sidecar 的名称与图标不属于本项目，本项目是独立重写实现。"),
+        );
+        root.into_any_element()
+    }
+}
+
+impl Render for DevSidecarApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page: AnyElement = match self.page {
+            Page::Overview => self.render_overview(cx),
+            Page::Rules => self.render_rules(cx),
+            Page::Traffic => self.render_traffic(cx),
+            Page::Certificate => self.render_certificate(cx),
+            Page::System => self.render_system(cx),
+            Page::About => self.render_about(cx),
+        };
+        let sidebar = self.render_sidebar(cx);
+        let topbar = self.render_topbar(cx);
+        div()
+            .size_full()
+            .flex()
+            .bg(rgb(BG))
+            .text_color(rgb(TEXT))
+            .font_family("Microsoft YaHei")
+            .child(sidebar)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(topbar)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id("page-scroll")
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .child(div().w_full().p_6().child(page)),
+                            ),
+                    ),
+            )
+    }
+}
+
+impl Drop for DevSidecarApp {
+    fn drop(&mut self) {
+        if self.running.is_some() {
+            let _ = self.running.take().map(RunningProxy::stop);
+        }
+        if self.system_proxy_owned.swap(false, Ordering::SeqCst) {
+            let _ = system_proxy::disable();
+        }
+    }
+}
+
+fn outcome_color(outcome: Outcome) -> u32 {
+    match outcome {
+        Outcome::Forwarded => ACCENT,
+        Outcome::Redirected => BLUE,
+        Outcome::Blocked => DANGER,
+        Outcome::Mocked => PURPLE,
+        Outcome::Failed => DANGER,
+    }
+}
+
+fn outcome_bg(outcome: Outcome) -> u32 {
+    match outcome {
+        Outcome::Forwarded => ACCENT_SOFT,
+        Outcome::Redirected => BLUE_SOFT,
+        Outcome::Blocked => DANGER_SOFT,
+        Outcome::Mocked => PURPLE_SOFT,
+        Outcome::Failed => DANGER_SOFT,
+    }
+}
+
+fn outcome_colors(outcome: Outcome) -> (u32, u32) {
+    (outcome_color(outcome), outcome_bg(outcome))
+}
+
+fn action_colors(action: &Action) -> (u32, u32) {
+    match action {
+        Action::Redirect { .. } => (BLUE, BLUE_SOFT),
+        Action::RewriteHost { .. } => (PURPLE, PURPLE_SOFT),
+        Action::Block { .. } => (DANGER, DANGER_SOFT),
+        Action::Mock { .. } => (ACCENT, ACCENT_SOFT),
+        Action::Pass => (TEXT_SOFT, PANEL_ALT),
+    }
+}
+
+fn step_card(number: &str, title: &str, body: &str, accent: u32, accent_bg: u32) -> AnyElement {
+    div()
+        .flex()
+        .items_start()
+        .gap_3()
+        .p_4()
+        .flex_1()
+        .min_w_0()
+        .rounded_xl()
+        .bg(rgb(PANEL))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .child(
+            div()
+                .size(px(30.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(rgb(accent_bg))
+                .text_color(rgb(accent))
+                .font_weight(FontWeight::BOLD)
+                .child(number.to_string()),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(body.to_string()),
+                ),
+        )
+        .into_any_element()
+}
+
+fn port_button(label: &'static str, delta: i32, cx: &mut Context<DevSidecarApp>) -> AnyElement {
+    button(label, ButtonKind::Secondary)
+        .id(SharedString::from(format!("port-{delta}")))
+        .hover(|style| style.bg(rgb(PANEL_HOVER)))
+        .on_click(cx.listener(move |this, _, _, cx| this.adjust_port(delta, cx)))
+        .into_any_element()
+}
+
+fn setting_toggle_row(
+    title: &'static str,
+    body: &'static str,
+    enabled: bool,
+    locked: bool,
+    id: &'static str,
+    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_5()
+        .py_3()
+        .border_t_1()
+        .border_color(rgb(BORDER))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(if locked { MUTED } else { TEXT }))
+                                .child(title),
+                        )
+                        .child(pill(
+                            if enabled { "已开启" } else { "已关闭" },
+                            if enabled { ACCENT } else { MUTED },
+                            if enabled { ACCENT_SOFT } else { PANEL_ALT },
+                        ))
+                        .child(if locked {
+                            pill("运行中锁定", WARN, WARN_SOFT)
+                        } else {
+                            pill("可修改", BLUE, BLUE_SOFT)
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(body),
+                ),
+        )
+        .child(
+            toggle(enabled)
+                .id(id)
+                .cursor_pointer()
+                .on_click(listener),
+        )
+        .into_any_element()
+}
+
+fn list_panel(title: &str, marker_color: u32, entries: Vec<(&str, &str, &str)>) -> AnyElement {
+    let mut panel = div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_5()
+        .flex_1()
+        .min_w_0()
+        .rounded_xl()
+        .bg(rgb(PANEL))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .child(
+            div()
+                .text_base()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(marker_color))
+                .child(title.to_string()),
+        );
+    for (marker, heading, body) in entries {
+        panel = panel.child(
+            div()
+                .flex()
+                .items_start()
+                .gap_3()
+                .child(
+                    div()
+                        .w(px(18.0))
+                        .flex_none()
+                        .text_sm()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(marker_color))
+                        .child(marker.to_string()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(heading.to_string()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(body.to_string()),
+                        ),
+                ),
+        );
+    }
+    panel.into_any_element()
+}
+
+fn fs_open(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        Command::new("explorer").arg(path).spawn().map(|_| ())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(path).spawn().map(|_| ())
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        Command::new("xdg-open").arg(path).spawn().map(|_| ())
+    }
+}
+
+fn open_url(url: &str) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(url).spawn().map(|_| ())
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        Command::new("xdg-open").arg(url).spawn().map(|_| ())
+    }
+}
