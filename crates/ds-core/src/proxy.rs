@@ -216,16 +216,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ProxyRuntime>) -> R
     if head.method.eq_ignore_ascii_case("CONNECT") {
         return handle_connect(stream, &head, state, started).await;
     }
-    serve_http_requests(
-        &mut stream,
-        &state,
-        head,
-        rest,
-        "http",
-        None,
-        80,
-    )
-    .await
+    serve_http_requests(&mut stream, &state, head, rest, "http", None, 80).await
 }
 
 async fn serve_http_requests<S>(
@@ -2889,8 +2880,14 @@ mod tests {
             .unwrap();
         client.flush().unwrap();
         let (first_head, first_body) = read_response(&mut client);
-        assert!(first_head.starts_with("HTTP/1.1 200 OK\r\n"), "{first_head}");
-        assert!(first_head.contains("\r\nConnection: keep-alive\r\n"), "{first_head}");
+        assert!(
+            first_head.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{first_head}"
+        );
+        assert!(
+            first_head.contains("\r\nConnection: keep-alive\r\n"),
+            "{first_head}"
+        );
         assert_eq!(first_body, b"one");
 
         client
@@ -2904,7 +2901,10 @@ mod tests {
             second_head.starts_with("HTTP/1.1 302 Found\r\n"),
             "{second_head}"
         );
-        assert!(second_head.contains("\r\nConnection: keep-alive\r\n"), "{second_head}");
+        assert!(
+            second_head.contains("\r\nConnection: keep-alive\r\n"),
+            "{second_head}"
+        );
         assert!(
             second_head.contains("\r\nLocation: https://mirror.example/go\r\n"),
             "{second_head}"
@@ -2927,8 +2927,18 @@ mod tests {
         assert_eq!(snapshot.total, 2);
         assert_eq!(snapshot.mocked, 1);
         assert_eq!(snapshot.redirected, 1);
-        assert!(snapshot.recent.iter().any(|record| record.status == Some(200)));
-        assert!(snapshot.recent.iter().any(|record| record.status == Some(302)));
+        assert!(
+            snapshot
+                .recent
+                .iter()
+                .any(|record| record.status == Some(200))
+        );
+        assert!(
+            snapshot
+                .recent
+                .iter()
+                .any(|record| record.status == Some(302))
+        );
         let _ = fs::remove_dir_all(home);
     }
 }
