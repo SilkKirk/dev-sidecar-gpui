@@ -159,7 +159,11 @@ impl Action {
 
     pub fn detail(&self) -> String {
         match self {
-            Self::Redirect { to, status, headers } => {
+            Self::Redirect {
+                to,
+                status,
+                headers,
+            } => {
                 let mut detail = format!("{status} → {to}");
                 if !headers.is_empty() {
                     detail.push_str(&format!(" · 自定义响应头 {} 项", headers.len()));
@@ -192,7 +196,9 @@ impl Action {
                 }
                 detail
             }
-            Self::Block { status, headers, .. } => {
+            Self::Block {
+                status, headers, ..
+            } => {
                 let mut detail = format!("本地返回 {status}");
                 if !headers.is_empty() {
                     detail.push_str(&format!(" · 自定义响应头 {} 项", headers.len()));
@@ -339,7 +345,7 @@ impl RuleSet {
                     "请使用 mock.content_type",
                     &[],
                 )
-                    .with_context(|| format!("规则 `{}` 的 mock.headers 无效", rule.id))?;
+                .with_context(|| format!("规则 `{}` 的 mock.headers 无效", rule.id))?;
             }
             if let Action::Block { headers, .. } = &rule.action {
                 validate_local_response_headers(
@@ -1054,7 +1060,11 @@ mod tests {
             },
         );
         let set = RuleSet::compile(&[redirect]).unwrap();
-        let detail = set.match_request("example.test", "/").unwrap().action.detail();
+        let detail = set
+            .match_request("example.test", "/")
+            .unwrap()
+            .action
+            .detail();
         assert!(detail.contains("302 → https://mirror.example"), "{detail}");
         assert!(detail.contains("自定义响应头 2 项"), "{detail}");
 
@@ -1069,7 +1079,11 @@ mod tests {
             },
         );
         let set = RuleSet::compile(&[block]).unwrap();
-        let detail = set.match_request("example.test", "/").unwrap().action.detail();
+        let detail = set
+            .match_request("example.test", "/")
+            .unwrap()
+            .action
+            .detail();
         assert!(detail.contains("本地返回 403"), "{detail}");
         assert!(detail.contains("自定义响应头 1 项"), "{detail}");
     }

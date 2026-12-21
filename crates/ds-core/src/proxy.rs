@@ -2004,10 +2004,10 @@ mod tests {
                 "mirror",
                 "github.test",
                 "^/[^/]+/[^/]+/releases/download/.+",
-            Action::Redirect {
-                to: "https://mirror.example/https://github.test".into(),
-                status: 302,
-                headers: BTreeMap::new(),
+                Action::Redirect {
+                    to: "https://mirror.example/https://github.test".into(),
+                    status: 302,
+                    headers: BTreeMap::new(),
                 },
             ),
             rule(
@@ -2878,10 +2878,10 @@ mod tests {
                 "local-redirect",
                 "redirect.test",
                 "^/go$",
-            Action::Redirect {
-                to: "https://mirror.example/".into(),
-                status: 302,
-                headers: BTreeMap::new(),
+                Action::Redirect {
+                    to: "https://mirror.example/".into(),
+                    status: 302,
+                    headers: BTreeMap::new(),
                 },
             ),
         ]);
@@ -3079,17 +3079,25 @@ mod tests {
         assert_eq!(redirect.matches("Location:").count(), 1);
         assert_eq!(redirect.matches("Content-Type:").count(), 1);
         assert_eq!(
-            redirect.matches(&format!("Content-Length: {}", redirect_body.len())).count(),
+            redirect
+                .matches(&format!("Content-Length: {}", redirect_body.len()))
+                .count(),
             1,
             "{redirect}"
         );
-        assert!(redirect.ends_with(&format!("\r\n\r\n{redirect_body}")), "{redirect}");
+        assert!(
+            redirect.ends_with(&format!("\r\n\r\n{redirect_body}")),
+            "{redirect}"
+        );
 
         let blocked = raw_http(
             proxy.local_addr(),
             "GET http://block.test/blocked HTTP/1.1\r\nHost: block.test\r\nConnection: close\r\n\r\n",
         );
-        assert!(blocked.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{blocked}");
+        assert!(
+            blocked.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "{blocked}"
+        );
         assert!(blocked.contains("\r\nRetry-After: 60\r\n"), "{blocked}");
         assert!(blocked.contains("\r\nX-Local: block\r\n"), "{blocked}");
         assert!(
