@@ -36,6 +36,7 @@ struct ParsedHead {
     method: String,
     target: String,
     headers: Vec<(String, String)>,
+    http11: bool,
 }
 
 impl ParsedHead {
@@ -215,7 +216,62 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ProxyRuntime>) -> R
     if head.method.eq_ignore_ascii_case("CONNECT") {
         return handle_connect(stream, &head, state, started).await;
     }
-    handle_http_exchange(&mut stream, &state, &head, rest, "http", None, 80, started).await
+    serve_http_requests(
+        &mut stream,
+        &state,
+        head,
+        rest,
+        "http",
+        None,
+        80,
+    )
+    .await
+}
+
+async fn serve_http_requests<S>(
+    stream: &mut S,
+    state: &ProxyRuntime,
+    first_head: ParsedHead,
+    first_rest: Vec<u8>,
+    scheme: &str,
+    fallback_host: Option<&str>,
+    fallback_port: u16,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut pending = Some((first_head, first_rest));
+    loop {
+        let Some((head, rest)) = pending.take() else {
+            return Ok(());
+        };
+        let mut keep_alive = false;
+        handle_http_exchange(
+            stream,
+            state,
+            &head,
+            rest,
+            scheme,
+            fallback_host,
+            fallback_port,
+            Instant::now(),
+            &mut keep_alive,
+        )
+        .await?;
+        if !keep_alive {
+            return Ok(());
+        }
+        let next = timeout(
+            Duration::from_millis(state.options.timeout_ms),
+            read_head(stream, state.options.max_header_bytes),
+        )
+        .await;
+        if let Ok(Ok((head, rest))) = next {
+            pending = Some((head, rest));
+        } else {
+            return Ok(());
+        }
+    }
 }
 
 async fn handle_connect(
@@ -293,7 +349,6 @@ async fn handle_connect(
             }
         };
 
-        let inner_started = Instant::now();
         let (inner_head, rest) = match read_head(&mut tls, state.options.max_header_bytes).await {
             Ok(value) => value,
             Err(error) => {
@@ -306,22 +361,21 @@ async fn handle_connect(
                     Outcome::Failed,
                     None,
                     None,
-                    inner_started,
+                    Instant::now(),
                     0,
                     Some(format!("{error:#}")),
                 );
                 return Ok(());
             }
         };
-        return handle_http_exchange(
+        return serve_http_requests(
             &mut tls,
             &state,
-            &inner_head,
+            inner_head,
             rest,
             "https",
             Some(&host),
             port,
-            inner_started,
         )
         .await;
     }
@@ -429,11 +483,13 @@ async fn handle_http_exchange<S>(
     fallback_host: Option<&str>,
     fallback_port: u16,
     started: Instant,
+    keep_alive: &mut bool,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let method = head.method.clone();
+    let allow_local_keep_alive = local_keep_alive_allowed(head, rest.len());
     let target = match parse_request_target(head, scheme, fallback_host, fallback_port) {
         Ok(target) => target,
         Err(error) => {
@@ -495,14 +551,19 @@ where
                     ("Location", location.clone()),
                     ("Content-Type", "text/plain; charset=utf-8".to_string()),
                 ];
-                let _ = write_simple_response(
+                let written = write_simple_response_with_connection(
                     stream,
                     *status,
                     reason_phrase(*status),
                     &headers,
                     body.as_bytes(),
+                    allow_local_keep_alive,
                 )
-                .await;
+                .await
+                .is_ok();
+                if written {
+                    *keep_alive = allow_local_keep_alive;
+                }
                 record_traffic(
                     &state.stats,
                     &method,
@@ -522,14 +583,19 @@ where
                 let body = body
                     .clone()
                     .unwrap_or_else(|| "Blocked by dev-sidecar-gpui\n".to_string());
-                let _ = write_simple_response(
+                let written = write_simple_response_with_connection(
                     stream,
                     *status,
                     reason_phrase(*status),
                     &text_headers(),
                     body.as_bytes(),
+                    allow_local_keep_alive,
                 )
-                .await;
+                .await
+                .is_ok();
+                if written {
+                    *keep_alive = allow_local_keep_alive;
+                }
                 record_traffic(
                     &state.stats,
                     &method,
@@ -551,14 +617,19 @@ where
                 body,
             } => {
                 let headers = vec![("Content-Type", content_type.clone())];
-                let _ = write_simple_response(
+                let written = write_simple_response_with_connection(
                     stream,
                     *status,
                     reason_phrase(*status),
                     &headers,
                     body.as_bytes(),
+                    allow_local_keep_alive,
                 )
-                .await;
+                .await
+                .is_ok();
+                if written {
+                    *keep_alive = allow_local_keep_alive;
+                }
                 record_traffic(
                     &state.stats,
                     &method,
@@ -1088,8 +1159,34 @@ where
     Ok(())
 }
 
+fn local_keep_alive_allowed(head: &ParsedHead, buffered_bytes: usize) -> bool {
+    buffered_bytes == 0 && request_allows_local_keep_alive(head)
+}
+
+fn request_allows_local_keep_alive(head: &ParsedHead) -> bool {
+    if !head.http11 || !head.method.eq_ignore_ascii_case("GET") {
+        return false;
+    }
+    if head.headers.iter().any(|(name, value)| {
+        let name = name.to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            "content-length" | "transfer-encoding" | "expect" | "upgrade"
+        ) {
+            return true;
+        }
+        matches!(name.as_str(), "connection" | "proxy-connection")
+            && value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("close"))
+    }) {
+        return false;
+    }
+    true
+}
+
 fn is_websocket_upgrade(head: &ParsedHead) -> bool {
-    if !head.method.eq_ignore_ascii_case("GET") {
+    if !head.http11 || !head.method.eq_ignore_ascii_case("GET") {
         return false;
     }
     if head.headers.iter().any(|(name, _)| {
@@ -1555,6 +1652,7 @@ fn parse_head(buffer: &[u8]) -> Result<ParsedHead> {
         method,
         target,
         headers,
+        http11: request.version == Some(1),
     })
 }
 
@@ -1662,9 +1760,24 @@ async fn write_simple_response<S>(
 where
     S: AsyncWrite + Unpin,
 {
+    write_simple_response_with_connection(stream, status, reason, headers, body, false).await
+}
+
+async fn write_simple_response_with_connection<S>(
+    stream: &mut S,
+    status: u16,
+    reason: &str,
+    headers: &[(&str, String)],
+    body: &[u8],
+    keep_alive: bool,
+) -> Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    let connection = if keep_alive { "keep-alive" } else { "close" };
     let mut response = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
-        body.len()
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: {connection}\r\n",
+        body.len(),
     );
     for (name, value) in headers {
         response.push_str(&format!("{name}: {value}\r\n"));
@@ -2103,6 +2216,7 @@ mod tests {
             method: "POST".into(),
             target: "/upload".into(),
             headers,
+            http11: true,
         }
     }
 
@@ -2428,6 +2542,7 @@ mod tests {
                 .iter()
                 .map(|(name, value)| (name.to_string(), value.to_string()))
                 .collect(),
+            http11: true,
         };
         assert!(is_websocket_upgrade(&head(
             "GET",
@@ -2674,6 +2789,146 @@ mod tests {
         assert_eq!(snapshot.total, 1);
         assert_eq!(snapshot.forwarded, 1);
         assert_eq!(snapshot.recent[0].status, Some(403));
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn local_keep_alive_requires_sequential_bodyless_http11_get() {
+        let head = |method: &str, http11: bool, headers: &[(&str, &str)]| ParsedHead {
+            method: method.into(),
+            target: "/resource".into(),
+            headers: headers
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+            http11,
+        };
+        assert!(local_keep_alive_allowed(
+            &head("GET", true, &[("Connection", "keep-alive")]),
+            0
+        ));
+        assert!(!local_keep_alive_allowed(&head("GET", true, &[]), 1));
+        assert!(!local_keep_alive_allowed(&head("GET", false, &[]), 0));
+        assert!(!local_keep_alive_allowed(&head("HEAD", true, &[]), 0));
+        assert!(!local_keep_alive_allowed(&head("POST", true, &[]), 0));
+        for headers in [
+            vec![("Connection", "close")],
+            vec![("Connection", "keep-alive, Close")],
+            vec![("Proxy-Connection", "close")],
+            vec![("Content-Length", "0")],
+            vec![("Transfer-Encoding", "identity")],
+            vec![("Expect", "100-continue")],
+            vec![("Upgrade", "websocket")],
+        ] {
+            assert!(
+                !local_keep_alive_allowed(&head("GET", true, &headers), 0),
+                "{headers:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_keep_alive_reuses_one_socket_for_mock_then_redirect() {
+        fn read_response(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            let head_text = String::from_utf8(head).unwrap();
+            let length = head_text
+                .split("\r\n")
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            let mut body = vec![0u8; length];
+            stream.read_exact(&mut body).unwrap();
+            (head_text, body)
+        }
+
+        let config = test_config(vec![
+            rule(
+                "local-mock",
+                "mock.test",
+                "^/one$",
+                Action::Mock {
+                    status: 200,
+                    content_type: "text/plain".into(),
+                    body: "one".into(),
+                },
+            ),
+            rule(
+                "local-redirect",
+                "redirect.test",
+                "^/go$",
+                Action::Redirect {
+                    to: "https://mirror.example/".into(),
+                    status: 302,
+                },
+            ),
+        ]);
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        let mut client = std::net::TcpStream::connect(proxy.local_addr()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+
+        client
+            .write_all(
+                b"GET http://mock.test/one HTTP/1.1\r\nHost: mock.test\r\nConnection: keep-alive\r\nProxy-Connection: keep-alive\r\n\r\n",
+            )
+            .unwrap();
+        client.flush().unwrap();
+        let (first_head, first_body) = read_response(&mut client);
+        assert!(first_head.starts_with("HTTP/1.1 200 OK\r\n"), "{first_head}");
+        assert!(first_head.contains("\r\nConnection: keep-alive\r\n"), "{first_head}");
+        assert_eq!(first_body, b"one");
+
+        client
+            .write_all(
+                b"GET http://redirect.test/go HTTP/1.1\r\nHost: redirect.test\r\nConnection: keep-alive\r\n\r\n",
+            )
+            .unwrap();
+        client.flush().unwrap();
+        let (second_head, second_body) = read_response(&mut client);
+        assert!(
+            second_head.starts_with("HTTP/1.1 302 Found\r\n"),
+            "{second_head}"
+        );
+        assert!(second_head.contains("\r\nConnection: keep-alive\r\n"), "{second_head}");
+        assert!(
+            second_head.contains("\r\nLocation: https://mirror.example/go\r\n"),
+            "{second_head}"
+        );
+        assert_eq!(
+            String::from_utf8(second_body).unwrap(),
+            "Redirecting to https://mirror.example/go\n"
+        );
+
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        let mut tail = Vec::new();
+        let _ = client.read_to_end(&mut tail);
+        assert!(tail.is_empty());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 2);
+        assert_eq!(snapshot.mocked, 1);
+        assert_eq!(snapshot.redirected, 1);
+        assert!(snapshot.recent.iter().any(|record| record.status == Some(200)));
+        assert!(snapshot.recent.iter().any(|record| record.status == Some(302)));
         let _ = fs::remove_dir_all(home);
     }
 }
