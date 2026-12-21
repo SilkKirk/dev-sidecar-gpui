@@ -1,0 +1,263 @@
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use anyhow::{Context, Result, bail};
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose,
+};
+use rustls::{
+    ServerConfig,
+    crypto::CryptoProvider,
+    pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
+};
+use sha2::{Digest, Sha256};
+use time::{Duration, OffsetDateTime};
+
+pub fn crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+#[derive(Debug, Clone)]
+pub struct CaPaths {
+    pub cert: PathBuf,
+    pub key: PathBuf,
+}
+
+struct CaInner {
+    cert_pem: String,
+    key_pem: String,
+    issuer: Issuer<'static, KeyPair>,
+    paths: CaPaths,
+    cache: Mutex<HashMap<String, Arc<ServerConfig>>>,
+}
+
+/// Locally generated root CA and an in-memory cache of per-host leaf certificates.
+///
+/// The private key never leaves the dev-sidecar home directory. Leaf certificates
+/// are only generated for hostnames that actually reach the MITM acceptor.
+#[derive(Clone)]
+pub struct CertificateAuthority {
+    inner: Arc<CaInner>,
+}
+
+impl CertificateAuthority {
+    /// Load the existing CA or create a new ECDSA P-256 root on first use.
+    pub fn ensure(home: &Path) -> Result<Self> {
+        let ca_dir = home.join("ca");
+        let paths = CaPaths {
+            cert: ca_dir.join("root-ca.crt"),
+            key: ca_dir.join("root-ca.key"),
+        };
+        match (paths.cert.exists(), paths.key.exists()) {
+            (true, true) => {
+                let cert_pem = fs::read_to_string(&paths.cert)
+                    .with_context(|| format!("无法读取根证书 {}", paths.cert.display()))?;
+                let key_pem = fs::read_to_string(&paths.key)
+                    .with_context(|| format!("无法读取根证书私钥 {}", paths.key.display()))?;
+                Self::from_pem(cert_pem, key_pem, paths)
+            }
+            (false, false) => Self::generate(home),
+            _ => bail!(
+                "根证书文件不完整（{} / {}），请在证书中心重新生成",
+                paths.cert.display(),
+                paths.key.display()
+            ),
+        }
+    }
+
+    /// Discard the current local CA and create a new one. Installed copies must be reinstalled.
+    pub fn reset(home: &Path) -> Result<Self> {
+        let ca_dir = home.join("ca");
+        for name in ["root-ca.crt", "root-ca.key"] {
+            let path = ca_dir.join(name);
+            if path.exists() {
+                fs::remove_file(&path)
+                    .with_context(|| format!("无法删除旧证书文件 {}", path.display()))?;
+            }
+        }
+        Self::generate(home)
+    }
+
+    fn generate(home: &Path) -> Result<Self> {
+        let ca_dir = home.join("ca");
+        fs::create_dir_all(&ca_dir)
+            .with_context(|| format!("无法创建证书目录 {}", ca_dir.display()))?;
+        let paths = CaPaths {
+            cert: ca_dir.join("root-ca.crt"),
+            key: ca_dir.join("root-ca.key"),
+        };
+
+        let now = OffsetDateTime::now_utc();
+        let mut params = CertificateParams::new(Vec::<String>::new())?;
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "DevSidecar Rust Local Root CA");
+        params
+            .distinguished_name
+            .push(DnType::OrganizationName, "dev-sidecar-gpui");
+        params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::CrlSign,
+        ];
+        params.not_before = now - Duration::days(1);
+        params.not_after = now + Duration::days(3650);
+
+        let key_pair = KeyPair::generate()?;
+        let cert = params
+            .self_signed(&key_pair)
+            .context("生成根证书失败")?;
+        let cert_pem = cert.pem();
+        let key_pem = key_pair.serialize_pem();
+
+        fs::write(&paths.cert, &cert_pem)
+            .with_context(|| format!("无法写入根证书 {}", paths.cert.display()))?;
+        fs::write(&paths.key, &key_pem)
+            .with_context(|| format!("无法写入根证书私钥 {}", paths.key.display()))?;
+        restrict_key_permissions(&paths.key);
+
+        Self::from_pem(cert_pem, key_pem, paths)
+    }
+
+    fn from_pem(cert_pem: String, key_pem: String, paths: CaPaths) -> Result<Self> {
+        let key_pair =
+            KeyPair::from_pem(&key_pem).context("无法解析根证书私钥，请重新生成根证书")?;
+        let issuer = Issuer::from_ca_cert_pem(&cert_pem, key_pair)
+            .context("无法解析根证书，请重新生成根证书")?;
+        Ok(Self {
+            inner: Arc::new(CaInner {
+                cert_pem,
+                key_pem,
+                issuer,
+                paths,
+                cache: Mutex::new(HashMap::new()),
+            }),
+        })
+    }
+
+    pub fn paths(&self) -> &CaPaths {
+        &self.inner.paths
+    }
+
+    pub fn cert_pem(&self) -> &str {
+        &self.inner.cert_pem
+    }
+
+    #[allow(dead_code)]
+    pub fn key_pem(&self) -> &str {
+        &self.inner.key_pem
+    }
+
+    /// SHA-256 of the certificate PEM, used only as a human-checkable fingerprint in the UI.
+    pub fn fingerprint(&self) -> String {
+        let digest = Sha256::digest(self.inner.cert_pem.as_bytes());
+        let hex = digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        hex[..32].to_string()
+    }
+
+    /// Return a cached rustls server config whose leaf certificate is signed for `host`.
+    pub fn server_config(&self, host: &str) -> Result<Arc<ServerConfig>> {
+        let host = host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if host.is_empty() {
+            bail!("无法为空主机名签发证书");
+        }
+
+        {
+            let cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(config) = cache.get(&host) {
+                return Ok(config.clone());
+            }
+        }
+
+        let now = OffsetDateTime::now_utc();
+        let mut params = CertificateParams::new(vec![host.clone()])
+            .with_context(|| format!("主机名 `{host}` 不能用于证书 SAN"))?;
+        params.distinguished_name.push(DnType::CommonName, &host);
+        params.use_authority_key_identifier_extension = true;
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.not_before = now - Duration::days(1);
+        params.not_after = now + Duration::days(365);
+
+        let leaf_key = KeyPair::generate()?;
+        let leaf_cert = params
+            .signed_by(&leaf_key, &self.inner.issuer)
+            .with_context(|| format!("为 {host} 签发叶证书失败"))?;
+        let cert_der = leaf_cert.der().clone();
+        let key_der = PrivatePkcs8KeyDer::from(leaf_key.serialize_der());
+        let config = ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], PrivateKeyDer::Pkcs8(key_der))
+            .with_context(|| format!("为 {host} 构建 TLS 服务配置失败"))?;
+        let config = Arc::new(config);
+
+        let mut cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = cache.entry(host).or_insert_with(|| config.clone());
+        Ok(entry.clone())
+    }
+}
+
+#[cfg(unix)]
+fn restrict_key_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn restrict_key_permissions(_path: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_home() -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("ds-core-ca-{}-{nonce}", std::process::id()))
+    }
+
+    #[test]
+    fn ca_is_persisted_loaded_and_reused() {
+        let home = temp_home();
+        let ca = CertificateAuthority::ensure(&home).unwrap();
+        assert!(ca.paths().cert.exists());
+        assert!(ca.paths().key.exists());
+        assert!(ca.cert_pem().contains("BEGIN CERTIFICATE"));
+        let first = ca.server_config("example.test").unwrap();
+        let second = ca.server_config("EXAMPLE.test.").unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        let loaded = CertificateAuthority::ensure(&home).unwrap();
+        assert_eq!(ca.fingerprint(), loaded.fingerprint());
+        assert!(loaded.server_config("example.test").is_ok());
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn reset_replaces_the_root() {
+        let home = temp_home();
+        let first = CertificateAuthority::ensure(&home).unwrap();
+        let second = CertificateAuthority::reset(&home).unwrap();
+        assert_ne!(first.fingerprint(), second.fingerprint());
+        let _ = fs::remove_dir_all(home);
+    }
+}
+

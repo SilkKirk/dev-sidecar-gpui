@@ -1,0 +1,1472 @@
+use std::{
+    net::SocketAddr,
+    path::Path,
+    sync::{Arc, RwLock},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    pki_types::{CertificateDer, ServerName, UnixTime},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    runtime::{Builder, Runtime},
+    sync::oneshot,
+    time::timeout,
+};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+use url::Url;
+
+use crate::{
+    ca::{CertificateAuthority, crypto_provider},
+    config::Config,
+    rules::{Action, RuleSet, normalize_host},
+    stats::{Outcome, Stats, TrafficRecord},
+};
+
+const MAX_HEADERS: usize = 128;
+
+#[derive(Debug)]
+struct ParsedHead {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+}
+
+impl ParsedHead {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+#[derive(Debug)]
+struct RequestTarget {
+    scheme: String,
+    host: String,
+    port: u16,
+    path: String,
+}
+
+struct ProxyOptions {
+    intercept: bool,
+    verify_upstream_tls: bool,
+    timeout_ms: u64,
+    max_request_body_bytes: usize,
+    max_header_bytes: usize,
+}
+
+struct ProxyRuntime {
+    rules: Arc<RwLock<Arc<RuleSet>>>,
+    stats: Arc<Stats>,
+    ca: CertificateAuthority,
+    options: ProxyOptions,
+    secure_client: TlsConnector,
+    insecure_client: TlsConnector,
+}
+
+trait IoStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> IoStream for T {}
+
+/// A running local HTTP/HTTPS proxy. Dropping it stops the listener and its Tokio runtime.
+pub struct RunningProxy {
+    addr: SocketAddr,
+    runtime: Option<Runtime>,
+    shutdown: Option<oneshot::Sender<()>>,
+    rules: Arc<RwLock<Arc<RuleSet>>>,
+    stats: Arc<Stats>,
+}
+
+impl RunningProxy {
+    /// Bind the configured address, load/create the local CA and start accepting connections.
+    pub fn start(config: &Config, home: &Path, stats: Arc<Stats>) -> Result<Self> {
+        config.validate().context("配置校验失败")?;
+        let bind_addr: SocketAddr = format!("{}:{}", config.server.host, config.server.port)
+            .parse()
+            .with_context(|| {
+                format!(
+                    "无法解析监听地址 {}:{}",
+                    config.server.host, config.server.port
+                )
+            })?;
+        let std_listener = std::net::TcpListener::bind(bind_addr)
+            .with_context(|| format!("无法监听 {bind_addr}（端口可能已被占用）"))?;
+        std_listener
+            .set_nonblocking(true)
+            .context("无法把监听套接字设为非阻塞")?;
+
+        let ca = CertificateAuthority::ensure(home)?;
+        let rules = Arc::new(RwLock::new(Arc::new(RuleSet::compile(&config.rules)?)));
+        let (secure_client, insecure_client) = build_client_configs()?;
+        let options = ProxyOptions {
+            intercept: config.server.intercept,
+            verify_upstream_tls: config.server.verify_upstream_tls,
+            timeout_ms: config.server.default_timeout_ms,
+            max_request_body_bytes: config.server.max_request_body_bytes,
+            max_header_bytes: config.server.max_header_bytes,
+        };
+        let runtime_state = Arc::new(ProxyRuntime {
+            rules: rules.clone(),
+            stats: stats.clone(),
+            ca,
+            options,
+            secure_client,
+            insecure_client,
+        });
+
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("ds-proxy")
+            .enable_all()
+            .build()
+            .context("无法创建代理运行时")?;
+        let listener = runtime
+            .block_on(async { TcpListener::from_std(std_listener) })
+            .context("无法把监听套接字交给 Tokio")?;
+        let addr = listener.local_addr()?;
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+        runtime.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    accepted = listener.accept() => {
+                        match accepted {
+                            Ok((stream, _peer)) => {
+                                let state = runtime_state.clone();
+                                tokio::spawn(async move {
+                                    if let Err(error) = handle_connection(stream, state).await {
+                                        eprintln!("[ds-proxy] 连接处理失败: {error:#}");
+                                    }
+                                });
+                            }
+                            Err(error) => {
+                                eprintln!("[ds-proxy] 接受连接失败: {error}");
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        stats.reset();
+
+        Ok(Self {
+            addr,
+            runtime: Some(runtime),
+            shutdown: Some(shutdown_tx),
+            rules,
+            stats,
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn stats(&self) -> Arc<Stats> {
+        self.stats.clone()
+    }
+
+    /// Atomically replace the rule table. Server options and the listening port still need a restart.
+    pub fn reload_rules(&self, config: &Config) -> Result<()> {
+        let compiled = Arc::new(RuleSet::compile(&config.rules)?);
+        *self.rules.write().unwrap_or_else(|e| e.into_inner()) = compiled;
+        Ok(())
+    }
+
+    /// Stop accepting connections and give in-flight tasks a short grace period.
+    pub fn stop(mut self) {
+        self.shutdown_inner();
+    }
+
+    fn shutdown_inner(&mut self) {
+        if let Some(sender) = self.shutdown.take() {
+            let _ = sender.send(());
+        }
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_timeout(Duration::from_millis(250));
+        }
+    }
+}
+
+impl Drop for RunningProxy {
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
+}
+
+async fn handle_connection(mut stream: TcpStream, state: Arc<ProxyRuntime>) -> Result<()> {
+    let started = Instant::now();
+    let (head, rest) = read_head(&mut stream, state.options.max_header_bytes).await?;
+    if head.method.eq_ignore_ascii_case("CONNECT") {
+        return handle_connect(stream, &head, state, started).await;
+    }
+    handle_http_exchange(
+        &mut stream,
+        &state,
+        &head,
+        rest,
+        "http",
+        None,
+        80,
+        started,
+    )
+    .await
+}
+
+async fn handle_connect(
+    mut client: TcpStream,
+    head: &ParsedHead,
+    state: Arc<ProxyRuntime>,
+    started: Instant,
+) -> Result<()> {
+    let (host, port) = split_host_port(&head.target, 443)
+        .with_context(|| format!("无效的 CONNECT 目标 `{}`", head.target))?;
+    let host = normalize_host(&host);
+    let should_intercept = state.options.intercept
+        && state
+            .rules
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .should_intercept(&host);
+
+    if should_intercept {
+        let server_config = match state.ca.server_config(&host) {
+            Ok(config) => config,
+            Err(error) => {
+                let message = format!("无法为 {host} 签发证书: {error:#}");
+                let _ = write_simple_response(
+                    &mut client,
+                    502,
+                    "Bad Gateway",
+                    &text_headers(),
+                    message.as_bytes(),
+                )
+                .await;
+                record_traffic(
+                    &state.stats,
+                    "CONNECT",
+                    &host,
+                    "/",
+                    "签发证书失败",
+                    Outcome::Failed,
+                    None,
+                    Some(502),
+                    started,
+                    message.len() as u64,
+                    Some(message),
+                );
+                return Ok(());
+            }
+        };
+        client
+            .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: dev-sidecar-gpui\r\n\r\n")
+            .await
+            .context("无法回复 CONNECT 200")?;
+        client.flush().await?;
+
+        let acceptor = TlsAcceptor::from(server_config);
+        let mut tls = match acceptor.accept(client).await {
+            Ok(tls) => tls,
+            Err(error) => {
+                let message = format!("客户端 TLS 握手失败: {error}");
+                record_traffic(
+                    &state.stats,
+                    "CONNECT",
+                    &host,
+                    "/",
+                    "TLS 握手失败",
+                    Outcome::Failed,
+                    None,
+                    None,
+                    started,
+                    0,
+                    Some(message),
+                );
+                return Ok(());
+            }
+        };
+
+        let inner_started = Instant::now();
+        let (inner_head, rest) = match read_head(&mut tls, state.options.max_header_bytes).await {
+            Ok(value) => value,
+            Err(error) => {
+                record_traffic(
+                    &state.stats,
+                    "CONNECT",
+                    &host,
+                    "/",
+                    "TLS 解密请求失败",
+                    Outcome::Failed,
+                    None,
+                    None,
+                    inner_started,
+                    0,
+                    Some(format!("{error:#}")),
+                );
+                return Ok(());
+            }
+        };
+        return handle_http_exchange(
+            &mut tls,
+            &state,
+            &inner_head,
+            rest,
+            "https",
+            Some(&host),
+            port,
+            inner_started,
+        )
+        .await;
+    }
+
+    // No matching rule: keep the connection opaque. This is also the safe mode for HTTPS.
+    let timeout_duration = Duration::from_millis(state.options.timeout_ms);
+    let mut upstream = match timeout(
+        timeout_duration,
+        TcpStream::connect((host.as_str(), port)),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(error)) => {
+            let message = format!("无法连接 {host}:{port}: {error}");
+            let _ = write_simple_response(
+                &mut client,
+                502,
+                "Bad Gateway",
+                &text_headers(),
+                message.as_bytes(),
+            )
+            .await;
+            record_traffic(
+                &state.stats,
+                "CONNECT",
+                &host,
+                "/",
+                "CONNECT 隧道",
+                Outcome::Failed,
+                None,
+                Some(502),
+                started,
+                message.len() as u64,
+                Some(message),
+            );
+            return Ok(());
+        }
+        Err(_) => {
+            let message = format!("连接 {host}:{port} 超时");
+            let _ = write_simple_response(
+                &mut client,
+                504,
+                "Gateway Timeout",
+                &text_headers(),
+                message.as_bytes(),
+            )
+            .await;
+            record_traffic(
+                &state.stats,
+                "CONNECT",
+                &host,
+                "/",
+                "CONNECT 隧道",
+                Outcome::Failed,
+                None,
+                Some(504),
+                started,
+                message.len() as u64,
+                Some(message),
+            );
+            return Ok(());
+        }
+    };
+
+    client
+        .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: dev-sidecar-gpui\r\n\r\n")
+        .await
+        .context("无法回复 CONNECT 200")?;
+    client.flush().await?;
+    match tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
+        Ok((sent, received)) => record_traffic(
+            &state.stats,
+            "CONNECT",
+            &host,
+            "/",
+            "CONNECT 隧道",
+            Outcome::Forwarded,
+            None,
+            Some(200),
+            started,
+            sent.saturating_add(received),
+            None,
+        ),
+        Err(error) => record_traffic(
+            &state.stats,
+            "CONNECT",
+            &host,
+            "/",
+            "CONNECT 隧道",
+            Outcome::Failed,
+            None,
+            Some(200),
+            started,
+            0,
+            Some(format!("隧道中断: {error}")),
+        ),
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_http_exchange<S>(
+    stream: &mut S,
+    state: &ProxyRuntime,
+    head: &ParsedHead,
+    rest: Vec<u8>,
+    scheme: &str,
+    fallback_host: Option<&str>,
+    fallback_port: u16,
+    started: Instant,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let method = head.method.clone();
+    let target = match parse_request_target(head, scheme, fallback_host, fallback_port) {
+        Ok(target) => target,
+        Err(error) => {
+            let message = format!("{error:#}");
+            let _ = write_simple_response(
+                stream,
+                400,
+                "Bad Request",
+                &text_headers(),
+                message.as_bytes(),
+            )
+            .await;
+            record_traffic(
+                &state.stats,
+                &method,
+                fallback_host.unwrap_or("unknown"),
+                "/",
+                "请求解析失败",
+                Outcome::Failed,
+                None,
+                Some(400),
+                started,
+                message.len() as u64,
+                Some(message),
+            );
+            return Ok(());
+        }
+    };
+
+    let rule = state
+        .rules
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .match_request(&target.host, &target.path)
+        .cloned();
+    let log_path = target
+        .path
+        .split('?')
+        .next()
+        .unwrap_or("/")
+        .to_string();
+    let mut rule_id = None;
+    let mut action_label = "直连转发".to_string();
+    let mut upstream_host = target.host.clone();
+    let mut upstream_port = target.port;
+    let mut upstream_sni: Option<String> = None;
+    let mut insecure_upstream = !state.options.verify_upstream_tls;
+
+    if let Some(rule) = &rule {
+        rule_id = Some(rule.id.clone());
+        action_label = rule.action.label().to_string();
+        match &rule.action {
+            Action::Redirect { to, status } => {
+                let suffix = if target.path.starts_with('/') {
+                    target.path.clone()
+                } else {
+                    format!("/{}", target.path)
+                };
+                let location = format!("{}{}", to.trim_end_matches('/'), suffix);
+                let body = format!("Redirecting to {location}\n");
+                let headers = vec![
+                    ("Location", location.clone()),
+                    ("Content-Type", "text/plain; charset=utf-8".to_string()),
+                ];
+                let _ = write_simple_response(
+                    stream,
+                    *status,
+                    reason_phrase(*status),
+                    &headers,
+                    body.as_bytes(),
+                )
+                .await;
+                record_traffic(
+                    &state.stats,
+                    &method,
+                    &target.host,
+                    &log_path,
+                    &action_label,
+                    Outcome::Redirected,
+                    rule_id,
+                    Some(*status),
+                    started,
+                    body.len() as u64,
+                    None,
+                );
+                return Ok(());
+            }
+            Action::Block { status, body } => {
+                let body = body
+                    .clone()
+                    .unwrap_or_else(|| "Blocked by dev-sidecar-gpui\n".to_string());
+                let _ = write_simple_response(
+                    stream,
+                    *status,
+                    reason_phrase(*status),
+                    &text_headers(),
+                    body.as_bytes(),
+                )
+                .await;
+                record_traffic(
+                    &state.stats,
+                    &method,
+                    &target.host,
+                    &log_path,
+                    &action_label,
+                    Outcome::Blocked,
+                    rule_id,
+                    Some(*status),
+                    started,
+                    body.len() as u64,
+                    None,
+                );
+                return Ok(());
+            }
+            Action::Mock {
+                status,
+                content_type,
+                body,
+            } => {
+                let headers = vec![("Content-Type", content_type.clone())];
+                let _ = write_simple_response(
+                    stream,
+                    *status,
+                    reason_phrase(*status),
+                    &headers,
+                    body.as_bytes(),
+                )
+                .await;
+                record_traffic(
+                    &state.stats,
+                    &method,
+                    &target.host,
+                    &log_path,
+                    &action_label,
+                    Outcome::Mocked,
+                    rule_id,
+                    Some(*status),
+                    started,
+                    body.len() as u64,
+                    None,
+                );
+                return Ok(());
+            }
+            Action::RewriteHost {
+                host,
+                port,
+                sni,
+                insecure,
+            } => {
+                upstream_host = normalize_host(host);
+                if let Some(port) = port {
+                    upstream_port = *port;
+                }
+                upstream_sni = sni.clone();
+                insecure_upstream |= *insecure;
+            }
+            Action::Pass => {}
+        }
+    }
+
+    let body = match read_request_body(
+        stream,
+        head,
+        rest,
+        state.options.max_request_body_bytes,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(error) => {
+            let message = format!("{error:#}");
+            let _ = write_simple_response(
+                stream,
+                400,
+                "Bad Request",
+                &text_headers(),
+                message.as_bytes(),
+            )
+            .await;
+            record_traffic(
+                &state.stats,
+                &method,
+                &target.host,
+                &log_path,
+                &action_label,
+                Outcome::Failed,
+                rule_id,
+                Some(400),
+                started,
+                message.len() as u64,
+                Some(message),
+            );
+            return Ok(());
+        }
+    };
+
+    let outbound = build_upstream_request(head, &target, &upstream_host, upstream_port, &body);
+    let timeout_duration = Duration::from_millis(state.options.timeout_ms);
+    let tcp = match timeout(
+        timeout_duration,
+        TcpStream::connect((upstream_host.as_str(), upstream_port)),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(error)) => {
+            return upstream_failure(
+                stream,
+                state,
+                &method,
+                &target.host,
+                &log_path,
+                &action_label,
+                rule_id,
+                started,
+                format!("无法连接上游 {upstream_host}:{upstream_port}: {error}"),
+                502,
+                "Bad Gateway",
+            )
+            .await;
+        }
+        Err(_) => {
+            return upstream_failure(
+                stream,
+                state,
+                &method,
+                &target.host,
+                &log_path,
+                &action_label,
+                rule_id,
+                started,
+                format!("连接上游 {upstream_host}:{upstream_port} 超时"),
+                504,
+                "Gateway Timeout",
+            )
+            .await;
+        }
+    };
+
+    let mut upstream: Box<dyn IoStream> = if target.scheme == "https" {
+        let connector = if insecure_upstream {
+            &state.insecure_client
+        } else {
+            &state.secure_client
+        };
+        let server_name_text = upstream_sni.as_deref().unwrap_or(&upstream_host);
+        let server_name = match ServerName::try_from(server_name_text.to_string()) {
+            Ok(name) => name,
+            Err(error) => {
+                return upstream_failure(
+                    stream,
+                    state,
+                    &method,
+                    &target.host,
+                    &log_path,
+                    &action_label,
+                    rule_id,
+                    started,
+                    format!("无效的上游 TLS 主机名 `{server_name_text}`: {error}"),
+                    502,
+                    "Bad Gateway",
+                )
+                .await;
+            }
+        };
+        let tls_stream = match timeout(timeout_duration, connector.connect(server_name, tcp)).await
+        {
+            Ok(Ok(tls)) => tls,
+            Ok(Err(error)) => {
+                return upstream_failure(
+                    stream,
+                    state,
+                    &method,
+                    &target.host,
+                    &log_path,
+                    &action_label,
+                    rule_id,
+                    started,
+                    format!("连接上游 TLS `{server_name_text}` 失败: {error}"),
+                    502,
+                    "Bad Gateway",
+                )
+                .await;
+            }
+            Err(_) => {
+                return upstream_failure(
+                    stream,
+                    state,
+                    &method,
+                    &target.host,
+                    &log_path,
+                    &action_label,
+                    rule_id,
+                    started,
+                    format!("上游 TLS 握手超时: {server_name_text}"),
+                    504,
+                    "Gateway Timeout",
+                )
+                .await;
+            }
+        };
+        Box::new(tls_stream)
+    } else {
+        Box::new(tcp)
+    };
+
+    if let Err(error) = upstream.write_all(&outbound).await {
+        return upstream_failure(
+            stream,
+            state,
+            &method,
+            &target.host,
+            &log_path,
+            &action_label,
+            rule_id,
+            started,
+            format!("向上游发送请求失败: {error}"),
+            502,
+            "Bad Gateway",
+        )
+        .await;
+    }
+    if let Err(error) = upstream.flush().await {
+        return upstream_failure(
+            stream,
+            state,
+            &method,
+            &target.host,
+            &log_path,
+            &action_label,
+            rule_id,
+            started,
+            format!("刷新上游连接失败: {error}"),
+            502,
+            "Bad Gateway",
+        )
+        .await;
+    }
+
+    let mut first = vec![0u8; 16 * 1024];
+    let first_len = match timeout(timeout_duration, upstream.read(&mut first)).await {
+        Ok(Ok(0)) => {
+            return upstream_failure(
+                stream,
+                state,
+                &method,
+                &target.host,
+                &log_path,
+                &action_label,
+                rule_id,
+                started,
+                "上游返回了空响应".to_string(),
+                502,
+                "Bad Gateway",
+            )
+            .await;
+        }
+        Ok(Ok(read)) => read,
+        Ok(Err(error)) => {
+            return upstream_failure(
+                stream,
+                state,
+                &method,
+                &target.host,
+                &log_path,
+                &action_label,
+                rule_id,
+                started,
+                format!("读取上游响应失败: {error}"),
+                502,
+                "Bad Gateway",
+            )
+            .await;
+        }
+        Err(_) => {
+            return upstream_failure(
+                stream,
+                state,
+                &method,
+                &target.host,
+                &log_path,
+                &action_label,
+                rule_id,
+                started,
+                format!("等待上游响应超时: {upstream_host}:{upstream_port}"),
+                504,
+                "Gateway Timeout",
+            )
+            .await;
+        }
+    };
+    let upstream_status = parse_status_code(&first[..first_len]);
+
+    if let Err(error) = stream.write_all(&first[..first_len]).await {
+        record_traffic(
+            &state.stats,
+            &method,
+            &target.host,
+            &log_path,
+            &action_label,
+            Outcome::Failed,
+            rule_id,
+            upstream_status,
+            started,
+            first_len as u64,
+            Some(format!("向客户端写入响应失败: {error}")),
+        );
+        return Ok(());
+    }
+    let copied = match tokio::io::copy(&mut upstream, stream).await {
+        Ok(copied) => copied,
+        Err(error) => {
+            record_traffic(
+                &state.stats,
+                &method,
+                &target.host,
+                &log_path,
+                &action_label,
+                Outcome::Failed,
+                rule_id,
+                upstream_status,
+                started,
+                first_len as u64,
+                Some(format!("转发响应体时中断: {error}")),
+            );
+            return Ok(());
+        }
+    };
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+    record_traffic(
+        &state.stats,
+        &method,
+        &target.host,
+        &log_path,
+        &action_label,
+        Outcome::Forwarded,
+        rule_id,
+        upstream_status,
+        started,
+        first_len as u64 + copied,
+        None,
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upstream_failure<S>(
+    stream: &mut S,
+    state: &ProxyRuntime,
+    method: &str,
+    host: &str,
+    path: &str,
+    action: &str,
+    rule_id: Option<String>,
+    started: Instant,
+    message: String,
+    status: u16,
+    reason: &str,
+) -> Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    let _ = write_simple_response(
+        stream,
+        status,
+        reason,
+        &text_headers(),
+        message.as_bytes(),
+    )
+    .await;
+    record_traffic(
+        &state.stats,
+        method,
+        host,
+        path,
+        action,
+        Outcome::Failed,
+        rule_id,
+        Some(status),
+        started,
+        message.len() as u64,
+        Some(message),
+    );
+    Ok(())
+}
+
+fn build_upstream_request(
+    head: &ParsedHead,
+    target: &RequestTarget,
+    upstream_host: &str,
+    upstream_port: u16,
+    body: &[u8],
+) -> Vec<u8> {
+    let host_header = host_header_value(upstream_host, upstream_port, &target.scheme);
+    let mut outbound = Vec::with_capacity(512 + body.len());
+    outbound.extend_from_slice(
+        format!("{} {} HTTP/1.1\r\n", head.method, target.path).as_bytes(),
+    );
+    for (name, value) in &head.headers {
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host"
+                | "connection"
+                | "proxy-connection"
+                | "proxy-authorization"
+                | "proxy-authenticate"
+                | "keep-alive"
+                | "transfer-encoding"
+                | "te"
+                | "trailer"
+                | "upgrade"
+        ) {
+            continue;
+        }
+        outbound.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+    }
+    outbound.extend_from_slice(format!("Host: {host_header}\r\nConnection: close\r\n\r\n").as_bytes());
+    outbound.extend_from_slice(body);
+    outbound
+}
+
+fn host_header_value(host: &str, port: u16, scheme: &str) -> String {
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    if port == default_port {
+        host
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+async fn read_request_body<S>(
+    stream: &mut S,
+    head: &ParsedHead,
+    rest: Vec<u8>,
+    max_body: usize,
+) -> Result<Vec<u8>>
+where
+    S: AsyncRead + Unpin,
+{
+    if let Some(encoding) = head.header("transfer-encoding") {
+        if !encoding.eq_ignore_ascii_case("identity") {
+            bail!("暂不支持 Transfer-Encoding: {encoding}");
+        }
+    }
+    let length = match head.header("content-length") {
+        Some(value) => value
+            .trim()
+            .parse::<usize>()
+            .with_context(|| format!("无效的 Content-Length: {value}"))?,
+        None => 0,
+    };
+    if length > max_body {
+        bail!("请求体 {length} 字节超过上限 {max_body}");
+    }
+    let mut body = rest;
+    body.truncate(length);
+    while body.len() < length {
+        let remaining = length - body.len();
+        let mut chunk = [0u8; 16 * 1024];
+        let want = remaining.min(chunk.len());
+        let read = stream
+            .read(&mut chunk[..want])
+            .await
+            .context("读取请求体失败")?;
+        if read == 0 {
+            bail!("请求体提前结束");
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    Ok(body)
+}
+
+async fn read_head<S>(stream: &mut S, max_header_bytes: usize) -> Result<(ParsedHead, Vec<u8>)>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut buffer = Vec::with_capacity(8 * 1024);
+    loop {
+        let mut chunk = [0u8; 4096];
+        let read = stream.read(&mut chunk).await.context("读取请求头失败")?;
+        if read == 0 {
+            bail!("连接在请求头完成前关闭");
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(end) = header_end(&buffer) {
+            if end > max_header_bytes {
+                bail!("请求头 {end} 字节超过上限 {max_header_bytes}");
+            }
+            let head = parse_head(&buffer[..end])?;
+            return Ok((head, buffer[end..].to_vec()));
+        }
+        if buffer.len() > max_header_bytes {
+            bail!("请求头超过上限 {max_header_bytes} 字节");
+        }
+    }
+}
+
+fn header_end(buffer: &[u8]) -> Option<usize> {
+    buffer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|position| position + 4)
+}
+
+fn parse_head(buffer: &[u8]) -> Result<ParsedHead> {
+    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut request = httparse::Request::new(&mut headers);
+    match request.parse(buffer).context("HTTP 请求头解析失败")? {
+        httparse::Status::Complete(_) => {}
+        httparse::Status::Partial => bail!("HTTP 请求头不完整"),
+    }
+    let method = request.method.context("缺少 HTTP 方法")?.to_string();
+    let target = request.target.context("缺少请求目标")?.to_string();
+    let headers = request
+        .headers
+        .iter()
+        .map(|header| {
+            (
+                header.name.to_string(),
+                String::from_utf8_lossy(header.value).trim().to_string(),
+            )
+        })
+        .collect();
+    Ok(ParsedHead {
+        method,
+        target,
+        headers,
+    })
+}
+
+fn parse_request_target(
+    head: &ParsedHead,
+    fallback_scheme: &str,
+    fallback_host: Option<&str>,
+    fallback_port: u16,
+) -> Result<RequestTarget> {
+    if head.target.starts_with("http://") || head.target.starts_with("https://") {
+        let url = Url::parse(&head.target)
+            .with_context(|| format!("无法解析绝对 URL `{}`", head.target))?;
+        let host = url
+            .host_str()
+            .context("绝对 URL 缺少主机名")?
+            .to_string();
+        let host = normalize_host(&host);
+        let port = url
+            .port_or_known_default()
+            .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
+        let mut path = url.path().to_string();
+        if path.is_empty() {
+            path.push('/');
+        }
+        if let Some(query) = url.query() {
+            path.push('?');
+            path.push_str(query);
+        }
+        return Ok(RequestTarget {
+            scheme: url.scheme().to_string(),
+            host,
+            port,
+            path,
+        });
+    }
+
+    if !head.target.starts_with('/') && head.target != "*" {
+        bail!("不支持的请求目标 `{}`", head.target);
+    }
+    let (host, port) = if let Some(host_header) = head.header("host") {
+        split_host_port(host_header, fallback_port)?
+    } else if let Some(host) = fallback_host {
+        (host.to_string(), fallback_port)
+    } else {
+        bail!("请求缺少 Host 头，且不是绝对 URL 形式");
+    };
+    let mut path = head.target.clone();
+    if path.is_empty() {
+        path.push('/');
+    }
+    Ok(RequestTarget {
+        scheme: fallback_scheme.to_string(),
+        host: normalize_host(&host),
+        port,
+        path,
+    })
+}
+
+fn split_host_port(input: &str, default_port: u16) -> Result<(String, u16)> {
+    let input = input.trim();
+    if input.is_empty() {
+        bail!("主机为空");
+    }
+    if let Some(rest) = input.strip_prefix('[') {
+        let end = rest.find(']').context("IPv6 主机缺少 `]`")?;
+        let host = rest[..end].to_string();
+        let remainder = &rest[end + 1..];
+        let port = if let Some(port) = remainder.strip_prefix(':') {
+            port.parse::<u16>().context("无效的端口")?
+        } else if remainder.is_empty() {
+            default_port
+        } else {
+            bail!("IPv6 主机后的内容无效");
+        };
+        return Ok((host, port));
+    }
+    if let Some((host, port)) = input.rsplit_once(':') {
+        if !port.is_empty() && port.chars().all(|ch| ch.is_ascii_digit()) {
+            return Ok((
+                host.to_string(),
+                port.parse::<u16>().context("无效的端口")?,
+            ));
+        }
+    }
+    Ok((input.to_string(), default_port))
+}
+
+fn parse_status_code(buffer: &[u8]) -> Option<u16> {
+    let line_end = buffer
+        .windows(2)
+        .position(|window| window == b"\r\n")
+        .unwrap_or(buffer.len());
+    let line = std::str::from_utf8(&buffer[..line_end]).ok()?;
+    let mut parts = line.split_whitespace();
+    let _version = parts.next()?;
+    parts.next()?.parse::<u16>().ok()
+}
+
+fn text_headers() -> Vec<(&'static str, String)> {
+    vec![("Content-Type", "text/plain; charset=utf-8".to_string())]
+}
+
+async fn write_simple_response<S>(
+    stream: &mut S,
+    status: u16,
+    reason: &str,
+    headers: &[(&str, String)],
+    body: &[u8],
+) -> Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    let mut response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (name, value) in headers {
+        response.push_str(&format!("{name}: {value}\r\n"));
+    }
+    response.push_str("\r\n");
+    stream.write_all(response.as_bytes()).await?;
+    if !body.is_empty() {
+        stream.write_all(body).await?;
+    }
+    stream.flush().await?;
+    Ok(())
+}
+
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        413 => "Payload Too Large",
+        418 => "I'm a teapot",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Response",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_traffic(
+    stats: &Stats,
+    method: &str,
+    host: &str,
+    path: &str,
+    action: &str,
+    outcome: Outcome,
+    rule_id: Option<String>,
+    status: Option<u16>,
+    started: Instant,
+    bytes: u64,
+    error: Option<String>,
+) {
+    stats.record(TrafficRecord {
+        seq: 0,
+        at: String::new(),
+        method: method.to_string(),
+        host: host.to_string(),
+        path: path.to_string(),
+        action: action.to_string(),
+        outcome,
+        rule_id,
+        status,
+        latency_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+        bytes,
+        error,
+    });
+}
+
+fn build_client_configs() -> Result<(TlsConnector, TlsConnector)> {
+    let provider = crypto_provider();
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let secure = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let insecure = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoCertificateVerification(provider)))
+        .with_no_client_auth();
+    Ok((
+        TlsConnector::from(Arc::new(secure)),
+        TlsConnector::from(Arc::new(insecure)),
+    ))
+}
+
+#[derive(Debug)]
+struct NoCertificateVerification(Arc<rustls::crypto::CryptoProvider>);
+
+impl ServerCertVerifier for NoCertificateVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::Rule;
+    use std::{
+        fs,
+        io::{Read, Write},
+        net::TcpListener as StdTcpListener,
+        thread,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    fn temp_home() -> std::path::PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("ds-core-proxy-{}-{nonce}", std::process::id()))
+    }
+
+    fn free_port() -> u16 {
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    fn rule(id: &str, host: &str, path: &str, action: Action) -> Rule {
+        Rule {
+            id: id.into(),
+            name: id.into(),
+            description: String::new(),
+            enabled: true,
+            host: host.into(),
+            path: path.into(),
+            action,
+        }
+    }
+
+    fn test_config(rules: Vec<Rule>) -> Config {
+        let mut config = Config::default();
+        config.server.port = free_port();
+        config.system_proxy.auto_enable = false;
+        config.rules = rules;
+        config
+    }
+
+    fn raw_http(addr: SocketAddr, request: &str) -> String {
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        String::from_utf8_lossy(&response).to_string()
+    }
+
+    #[test]
+    fn redirect_mock_and_rewrite_work_over_plain_http() {
+        let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_thread = thread::spawn(move || {
+            let (mut socket, _) = origin.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request);
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\nhello from local",
+                )
+                .unwrap();
+        });
+
+        let rules = vec![
+            rule(
+                "mirror",
+                "github.test",
+                "^/[^/]+/[^/]+/releases/download/.+",
+                Action::Redirect {
+                    to: "https://mirror.example/https://github.test".into(),
+                    status: 302,
+                },
+            ),
+            rule(
+                "mock",
+                "collector.test",
+                "^/github/collect(\\?.*)?$",
+                Action::Mock {
+                    status: 204,
+                    content_type: "text/plain".into(),
+                    body: String::new(),
+                },
+            ),
+            rule(
+                "rewrite",
+                "origin.test",
+                ".*",
+                Action::RewriteHost {
+                    host: "127.0.0.1".into(),
+                    port: Some(origin_port),
+                    sni: None,
+                    insecure: false,
+                },
+            ),
+        ];
+        let config = test_config(rules);
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+
+        let redirect = raw_http(
+            proxy.local_addr(),
+            "GET http://github.test/o/r/releases/download/v1/a.zip?token=x HTTP/1.1\r\nHost: github.test\r\nConnection: close\r\n\r\n",
+        );
+        assert!(redirect.starts_with("HTTP/1.1 302"), "{redirect}");
+        assert!(redirect.contains(
+            "Location: https://mirror.example/https://github.test/o/r/releases/download/v1/a.zip?token=x"
+        ));
+
+        let mocked = raw_http(
+            proxy.local_addr(),
+            "GET http://collector.test/github/collect?x=1 HTTP/1.1\r\nHost: collector.test\r\nConnection: close\r\n\r\n",
+        );
+        assert!(mocked.starts_with("HTTP/1.1 204"), "{mocked}");
+
+        let rewritten = raw_http(
+            proxy.local_addr(),
+            "GET http://origin.test/hello?x=1 HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n",
+        );
+        assert!(rewritten.contains("hello from local"), "{rewritten}");
+        origin_thread.join().unwrap();
+
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 3);
+        assert_eq!(snapshot.redirected, 1);
+        assert_eq!(snapshot.mocked, 1);
+        assert_eq!(snapshot.forwarded, 1);
+        assert_eq!(snapshot.recent[0].path, "/o/r/releases/download/v1/a.zip");
+        assert_eq!(snapshot.recent[2].status, Some(200));
+        let _ = fs::remove_dir_all(home);
+    }
+}

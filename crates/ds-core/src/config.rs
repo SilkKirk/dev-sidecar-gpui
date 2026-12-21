@@ -1,0 +1,250 @@
+use std::{
+    env, fs,
+    net::IpAddr,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::rules::{Rule, RuleSet};
+
+pub const APP_DIR_NAME: &str = ".dev-sidecar";
+pub const DEFAULT_CONFIG_SOURCE: &str = include_str!("../resources/default-config.json5");
+
+/// Root configuration persisted as JSON5 in the dev-sidecar home directory.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Config {
+    pub version: u32,
+    pub server: ServerConfig,
+    pub system_proxy: SystemProxyConfig,
+    pub rules: Vec<Rule>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        json5::from_str(DEFAULT_CONFIG_SOURCE).expect("the embedded default config must be valid")
+    }
+}
+
+impl Config {
+    /// Check values that would otherwise turn into obscure runtime errors.
+    pub fn validate(&self) -> Result<()> {
+        if self.version == 0 {
+            bail!("配置 version 必须大于 0");
+        }
+        if self.server.host.trim().is_empty() {
+            bail!("server.host 不能为空");
+        }
+        self.server
+            .host
+            .parse::<IpAddr>()
+            .with_context(|| format!("server.host `{}` 不是有效的 IP 地址", self.server.host))?;
+        if self.server.port == 0 {
+            bail!("server.port 必须在 1..=65535 之间");
+        }
+        if self.server.default_timeout_ms < 100 {
+            bail!("server.default_timeout_ms 不能小于 100");
+        }
+        if self.rules.len() > 1024 {
+            bail!("规则数量不能超过 1024");
+        }
+
+        let mut ids = std::collections::HashSet::new();
+        for rule in &self.rules {
+            if rule.id.trim().is_empty() {
+                bail!("规则 id 不能为空");
+            }
+            if !ids.insert(rule.id.as_str()) {
+                bail!("规则 id 重复: {}", rule.id);
+            }
+            if rule.name.trim().is_empty() {
+                bail!("规则 `{}` 的名称不能为空", rule.id);
+            }
+        }
+        RuleSet::compile(&self.rules).context("规则编译失败")?;
+        Ok(())
+    }
+
+    /// Number of rules the user has enabled.
+    pub fn enabled_rule_count(&self) -> usize {
+        self.rules.iter().filter(|rule| rule.enabled).count()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+    pub intercept: bool,
+    pub verify_upstream_tls: bool,
+    pub default_timeout_ms: u64,
+    pub max_request_body_bytes: usize,
+    pub max_header_bytes: usize,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".into(),
+            port: 31181,
+            intercept: true,
+            verify_upstream_tls: true,
+            default_timeout_ms: 20_000,
+            max_request_body_bytes: 32 * 1024 * 1024,
+            max_header_bytes: 64 * 1024,
+        }
+    }
+}
+
+impl ServerConfig {
+    /// Address that local applications should use. Wildcard binds are reached over loopback.
+    pub fn client_address(&self) -> String {
+        let host = match self.host.as_str() {
+            "0.0.0.0" => "127.0.0.1",
+            "::" => "::1",
+            other => other,
+        };
+        if host.contains(':') {
+            format!("[{host}]:{}", self.port)
+        } else {
+            format!("{host}:{}", self.port)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SystemProxyConfig {
+    pub auto_enable: bool,
+    pub bypass: Vec<String>,
+}
+
+impl Default for SystemProxyConfig {
+    fn default() -> Self {
+        Self {
+            auto_enable: true,
+            bypass: vec![
+                "localhost".into(),
+                "127.*".into(),
+                "10.*".into(),
+                "172.16.*".into(),
+                "192.168.*".into(),
+                "<local>".into(),
+            ],
+        }
+    }
+}
+
+/// The dev-sidecar home directory, overridable with `DEVSIDECAR_HOME`.
+pub fn default_home() -> PathBuf {
+    if let Some(custom) = env::var_os("DEVSIDECAR_HOME") {
+        return PathBuf::from(custom);
+    }
+    env::var_os("USERPROFILE")
+        .or_else(|| env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(APP_DIR_NAME)
+}
+
+#[derive(Debug, Clone)]
+pub struct ConfigStore {
+    home: PathBuf,
+}
+
+impl ConfigStore {
+    pub fn new(home: impl Into<PathBuf>) -> Self {
+        Self { home: home.into() }
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    pub fn config_path(&self) -> PathBuf {
+        self.home.join("config.json5")
+    }
+
+    pub fn ca_dir(&self) -> PathBuf {
+        self.home.join("ca")
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.home.join("logs")
+    }
+
+    pub fn traffic_log_path(&self) -> PathBuf {
+        self.logs_dir().join("traffic.jsonl")
+    }
+
+    /// Load an existing config or materialise the embedded defaults on first run.
+    /// A malformed existing file is never overwritten; the error is returned to the caller.
+    pub fn load_or_init(&self) -> Result<Config> {
+        let path = self.config_path();
+        if path.exists() {
+            let text = fs::read_to_string(&path)
+                .with_context(|| format!("无法读取配置文件 {}", path.display()))?;
+            let config: Config = json5::from_str(&text)
+                .with_context(|| format!("配置文件不是有效的 JSON5: {}", path.display()))?;
+            config
+                .validate()
+                .with_context(|| format!("配置文件校验失败: {}", path.display()))?;
+            Ok(config)
+        } else {
+            let config = Config::default();
+            config.validate()?;
+            self.save(&config)?;
+            Ok(config)
+        }
+    }
+
+    pub fn save(&self, config: &Config) -> Result<()> {
+        config.validate()?;
+        fs::create_dir_all(&self.home)
+            .with_context(|| format!("无法创建数据目录 {}", self.home.display()))?;
+        let text = serde_json::to_string_pretty(config)? + "\n";
+        fs::write(self.config_path(), text)
+            .with_context(|| format!("无法写入 {}", self.config_path().display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_default_config_is_valid() {
+        let config = Config::default();
+        config.validate().unwrap();
+        assert_eq!(config.server.port, 31181);
+        assert_eq!(config.server.host, "127.0.0.1");
+        assert!(config.rules.len() >= 7);
+        assert!(config.enabled_rule_count() >= 5);
+    }
+
+    #[test]
+    fn invalid_port_is_rejected() {
+        let mut config = Config::default();
+        config.server.port = 0;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn duplicate_rule_ids_are_rejected() {
+        let mut config = Config::default();
+        let duplicate = config.rules[0].clone();
+        config.rules.push(duplicate);
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn wildcard_bind_uses_loopback_for_clients() {
+        let mut server = ServerConfig::default();
+        server.host = "0.0.0.0".into();
+        assert_eq!(server.client_address(), "127.0.0.1:31181");
+    }
+}
+

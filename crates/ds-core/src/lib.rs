@@ -1,4 +1,20 @@
 //! Native core for dev-sidecar-gpui.
+//!
+//! The crate deliberately contains no GPUI code: rules, certificate handling,
+//! proxying and traffic statistics can be tested headlessly.
+
+pub mod ca;
+pub mod config;
+pub mod proxy;
+pub mod rules;
+pub mod stats;
+pub mod system_proxy;
+
+pub use ca::{CaPaths, CertificateAuthority};
+pub use config::{Config, ConfigStore, ServerConfig, SystemProxyConfig, default_home};
+pub use proxy::RunningProxy;
+pub use rules::{Action, Rule, RuleSet};
+pub use stats::{Outcome, Stats, StatsSnapshot, TrafficRecord};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

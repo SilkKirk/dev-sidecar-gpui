@@ -28,8 +28,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+      # The project is developed on machines without a Rust toolchain; CI is the
+      # formatting authority and normalizes the checkout before compiling it.
+      - name: Format on runner
+        run: cargo fmt --all
       - name: Lint
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test

@@ -1,0 +1,149 @@
+//! Current-user system proxy integration.
+//!
+//! Windows is implemented through HKCU Internet Settings. Other platforms report
+//! `supported = false`; the desktop UI then explains how to configure them manually.
+
+use anyhow::Result;
+
+#[derive(Debug, Clone, Default)]
+pub struct SystemProxyStatus {
+    pub supported: bool,
+    pub enabled: bool,
+    pub server: Option<String>,
+}
+
+pub fn is_supported() -> bool {
+    cfg!(windows)
+}
+
+#[cfg(windows)]
+mod platform {
+    use anyhow::{Context, Result};
+    use winreg::{
+        RegKey,
+        enums::{HKEY_CURRENT_USER, KEY_READ},
+    };
+
+    use super::SystemProxyStatus;
+
+    const INTERNET_SETTINGS: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+    pub fn status() -> SystemProxyStatus {
+        let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(INTERNET_SETTINGS, KEY_READ)
+        else {
+            return SystemProxyStatus {
+                supported: true,
+                ..Default::default()
+            };
+        };
+        let enabled = key.get_value::<u32, _>("ProxyEnable").unwrap_or(0) != 0;
+        let server = key
+            .get_value::<String, _>("ProxyServer")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        SystemProxyStatus {
+            supported: true,
+            enabled,
+            server,
+        }
+    }
+
+    pub fn enable(address: &str, bypass: &[String]) -> Result<()> {
+        let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
+            .create_subkey(INTERNET_SETTINGS)
+            .context("无法打开当前用户的 Internet Settings 注册表项")?;
+        key.set_value("ProxyEnable", &1u32)
+            .context("无法启用系统代理")?;
+        key.set_value("ProxyServer", &address.to_string())
+            .context("无法写入系统代理地址")?;
+        if !bypass.is_empty() {
+            key.set_value("ProxyOverride", &bypass.join(";"))
+                .context("无法写入系统代理绕过列表")?;
+        }
+        notify_change();
+        Ok(())
+    }
+
+    pub fn disable() -> Result<()> {
+        let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
+            .create_subkey(INTERNET_SETTINGS)
+            .context("无法打开当前用户的 Internet Settings 注册表项")?;
+        key.set_value("ProxyEnable", &0u32)
+            .context("无法关闭系统代理")?;
+        notify_change();
+        Ok(())
+    }
+
+    fn notify_change() {
+        use windows_sys::Win32::Networking::WinInet::{
+            INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED, InternetSetOptionW,
+        };
+        // Null handles are documented for these per-user notification options.
+        unsafe {
+            InternetSetOptionW(
+                std::ptr::null_mut(),
+                INTERNET_OPTION_SETTINGS_CHANGED,
+                std::ptr::null_mut(),
+                0,
+            );
+            InternetSetOptionW(
+                std::ptr::null_mut(),
+                INTERNET_OPTION_REFRESH,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod platform {
+    use anyhow::{Result, bail};
+
+    use super::SystemProxyStatus;
+
+    pub fn status() -> SystemProxyStatus {
+        SystemProxyStatus::default()
+    }
+
+    pub fn enable(_address: &str, _bypass: &[String]) -> Result<()> {
+        bail!("当前平台暂不支持自动设置系统代理，请手动把 HTTP 与 HTTPS 代理指向本应用地址")
+    }
+
+    pub fn disable() -> Result<()> {
+        bail!("当前平台暂不支持自动恢复系统代理")
+    }
+}
+
+pub fn status() -> SystemProxyStatus {
+    platform::status()
+}
+
+/// Point the current user's HTTP and HTTPS proxy at `address` (for example `127.0.0.1:31181`).
+pub fn enable(address: &str, bypass: &[String]) -> Result<()> {
+    platform::enable(address, bypass)
+}
+
+/// Restore direct access for the current user. Other proxy settings are left untouched.
+pub fn disable() -> Result<()> {
+    platform::disable()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn support_flag_matches_the_build_target() {
+        assert_eq!(is_supported(), cfg!(windows));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unsupported_platform_returns_an_actionable_error() {
+        let error = enable("127.0.0.1:31181", &[]).unwrap_err().to_string();
+        assert!(error.contains("手动"));
+    }
+}
+
