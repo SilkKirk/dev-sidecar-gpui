@@ -80,9 +80,13 @@
 
 ## 下载已发布版本
 
-已发布版本：[**DevSidecar GPUI v0.1.0 · Windows x64**](https://github.com/SilkKirk/dev-sidecar-gpui/releases/tag/v0.1.0)。
+最新版本：[**DevSidecar GPUI v0.1.1 · Windows x64（无黑窗）**](https://github.com/SilkKirk/dev-sidecar-gpui/releases/tag/v0.1.1)。
 
-直接下载：[`dev-sidecar-gpui-windows-x64.exe`](https://github.com/SilkKirk/dev-sidecar-gpui/releases/download/v0.1.0/dev-sidecar-gpui-windows-x64.exe)（16,830,464 字节，无需安装 Rust 或 Node.js）。
+直接下载：[`dev-sidecar-gpui-windows-x64.exe`](https://github.com/SilkKirk/dev-sidecar-gpui/releases/download/v0.1.1/dev-sidecar-gpui-windows-x64.exe)（16,830,464 字节，无需安装 Rust 或 Node.js）。
+
+`v0.1.1` 修复了 release 程序启动时出现黑色控制台窗口的问题；`v0.1.0` 旧版仍保留用于追溯，Windows 用户请下载 `v0.1.1`。
+
+`v0.1.1` SHA-256：`379092fa16baa093898c3f63219b72ae4bc9eb096eb1378e8d67cdcc48bc2d0f`。
 
 > 仓库为公开仓库，Release 附件可直接下载。可执行文件未做代码签名，Windows SmartScreen 可能提示未知发布者；请核对下文 SHA-256。
 
@@ -207,6 +211,9 @@ CI 日志是测试结果的权威来源。
 
 ### 构建验证记录
 
+- **2026-12-21 · v0.1.1**：构建源码提交 `1a6e4d1d0c29a23d8158f4d58b5585f2d23a30ab` 的 GitHub Actions run [`50766433752`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50766433752) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（16 passed / 0 failed）、release 构建、新增 PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）与产物上传。
+- Release `v0.1.1` 附件由该成功运行的 `dev-sidecar-gpui-windows-x64` 产物解压后原样上传：16,830,464 字节，PE 头 `4D 5A`，SHA-256：`379092fa16baa093898c3f63219b72ae4bc9eb096eb1378e8d67cdcc48bc2d0f`；GitHub Release API 报告状态 `uploaded`，附件 `sha256` 摘要与上传前文件一致。后续 `main` 提交 `27876ca9a9f6a6de93b8a50eaae164f3d633a768` 仅同步 CI 生成的 `Cargo.lock` 版本为 `0.1.1`，对应 CI 同样成功。本版按用户要求未再做发布后的下载校验，由用户自行下载运行验证。
+- **v0.1.0（历史）**：以下为上一版记录，其可执行文件启动时会出现黑色控制台窗口。
 - **2026-12-21**，最终源码提交 `96984bb2fc948dbe294783e3bee5399499832c5b` 的 GitHub Actions run [`50758535968`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50758535968) 在 `windows-latest` 上全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（16 项全部通过，0 失败；含 HTTPS MITM 端到端测试）、release 构建、产物上传。
 - Release `v0.1.0` 附件为本次成功构建上传的 Actions 产物，重命名为 `dev-sidecar-gpui-windows-x64.exe`：16,830,464 字节，PE 头 `4D 5A`，SHA-256：`afc0b5c6b33eabe60482fd793d36650fe5ea98cc56f82d659928894bfebe48b1`。GitHub Release API 报告的附件状态为 `uploaded`，其 `sha256` 摘要与上传前从 CI 产物解压后计算的值一致。
 - Actions 归档 `dev-sidecar-gpui-windows-x64`：6,662,325 字节，SHA-256：`16a176247749db61cfcc55910a0799496e94cb6c1a312fa268fa840ea3330cb8`。
