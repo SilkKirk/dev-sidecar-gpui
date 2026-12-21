@@ -605,9 +605,9 @@ where
             rest,
         )
     } else {
-        let body =
-            match read_request_body(stream, head, rest, state.options.max_request_body_bytes).await
-            {
+        let body = match read_request_body(stream, head, rest, state.options.max_request_body_bytes)
+            .await
+        {
             Ok(body) => body,
             Err(error) => {
                 let message = format!("{error:#}");
@@ -1092,11 +1092,10 @@ fn is_websocket_upgrade(head: &ParsedHead) -> bool {
     if !head.method.eq_ignore_ascii_case("GET") {
         return false;
     }
-    if head
-        .headers
-        .iter()
-        .any(|(name, _)| name.eq_ignore_ascii_case("content-length") || name.eq_ignore_ascii_case("transfer-encoding"))
-    {
+    if head.headers.iter().any(|(name, _)| {
+        name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("transfer-encoding")
+    }) {
         return false;
     }
     let connection_upgrade = head
@@ -1157,9 +1156,14 @@ fn build_upstream_request(
         }
         outbound.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
     }
-    let connection = if websocket_upgrade { "Upgrade" } else { "close" };
-    outbound
-        .extend_from_slice(format!("Host: {host_header}\r\nConnection: {connection}\r\n").as_bytes());
+    let connection = if websocket_upgrade {
+        "Upgrade"
+    } else {
+        "close"
+    };
+    outbound.extend_from_slice(
+        format!("Host: {host_header}\r\nConnection: {connection}\r\n").as_bytes(),
+    );
     if body.had_body_framing {
         outbound.extend_from_slice(format!("Content-Length: {}\r\n", body_bytes.len()).as_bytes());
     }
@@ -2482,10 +2486,7 @@ mod tests {
                 let read = socket.read(&mut buffer).unwrap();
                 assert!(read > 0, "origin closed before WebSocket handshake");
                 received.extend_from_slice(&buffer[..read]);
-                if let Some(end) = received
-                    .windows(4)
-                    .position(|window| window == b"\r\n\r\n")
-                {
+                if let Some(end) = received.windows(4).position(|window| window == b"\r\n\r\n") {
                     break end + 4;
                 }
             };
@@ -2569,14 +2570,27 @@ mod tests {
             upstream_text.starts_with("GET /socket HTTP/1.1\r\n"),
             "{upstream_text}"
         );
-        assert!(upstream_text.contains("\r\nConnection: Upgrade\r\n"), "{upstream_text}");
-        assert!(upstream_text.contains("\r\nUpgrade: websocket\r\n"), "{upstream_text}");
+        assert!(
+            upstream_text.contains("\r\nConnection: Upgrade\r\n"),
+            "{upstream_text}"
+        );
+        assert!(
+            upstream_text.contains("\r\nUpgrade: websocket\r\n"),
+            "{upstream_text}"
+        );
         assert!(
             upstream_text.contains("\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"),
             "{upstream_text}"
         );
-        assert!(upstream_text.contains("\r\nSec-WebSocket-Version: 13\r\n"), "{upstream_text}");
-        assert!(!upstream_text.to_ascii_lowercase().contains("proxy-connection"));
+        assert!(
+            upstream_text.contains("\r\nSec-WebSocket-Version: 13\r\n"),
+            "{upstream_text}"
+        );
+        assert!(
+            !upstream_text
+                .to_ascii_lowercase()
+                .contains("proxy-connection")
+        );
         assert!(!upstream_text.contains("\r\nConnection: close\r\n"));
 
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -2637,11 +2651,20 @@ mod tests {
             proxy.local_addr(),
             "GET http://origin.test/socket HTTP/1.1\r\nHost: origin.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
         );
-        assert!(response.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{response}");
+        assert!(
+            response.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "{response}"
+        );
         assert!(response.ends_with("\r\n\r\ndeny"), "{response}");
         let upstream = origin_thread.join().unwrap();
-        assert!(upstream.contains("\r\nConnection: Upgrade\r\n"), "{upstream}");
-        assert!(upstream.contains("\r\nUpgrade: websocket\r\n"), "{upstream}");
+        assert!(
+            upstream.contains("\r\nConnection: Upgrade\r\n"),
+            "{upstream}"
+        );
+        assert!(
+            upstream.contains("\r\nUpgrade: websocket\r\n"),
+            "{upstream}"
+        );
 
         let deadline = Instant::now() + Duration::from_secs(3);
         while stats.snapshot().total < 1 && Instant::now() < deadline {
