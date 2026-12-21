@@ -54,6 +54,11 @@ struct RequestTarget {
     path: String,
 }
 
+struct BufferedRequestBody {
+    bytes: Vec<u8>,
+    had_body_framing: bool,
+}
+
 struct ProxyOptions {
     intercept: bool,
     verify_upstream_tls: bool,
@@ -902,10 +907,11 @@ fn build_upstream_request(
     target: &RequestTarget,
     upstream_host: &str,
     upstream_port: u16,
-    body: &[u8],
+    body: &BufferedRequestBody,
 ) -> Vec<u8> {
     let host_header = host_header_value(upstream_host, upstream_port, &target.scheme);
-    let mut outbound = Vec::with_capacity(512 + body.len());
+    let body_bytes = &body.bytes;
+    let mut outbound = Vec::with_capacity(512 + body_bytes.len());
     outbound.extend_from_slice(format!("{} {} HTTP/1.1\r\n", head.method, target.path).as_bytes());
     for (name, value) in &head.headers {
         let lower = name.to_ascii_lowercase();
@@ -917,7 +923,9 @@ fn build_upstream_request(
                 | "proxy-authorization"
                 | "proxy-authenticate"
                 | "keep-alive"
+                | "content-length"
                 | "transfer-encoding"
+                | "expect"
                 | "te"
                 | "trailer"
                 | "upgrade"
@@ -926,9 +934,12 @@ fn build_upstream_request(
         }
         outbound.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
     }
-    outbound
-        .extend_from_slice(format!("Host: {host_header}\r\nConnection: close\r\n\r\n").as_bytes());
-    outbound.extend_from_slice(body);
+    outbound.extend_from_slice(format!("Host: {host_header}\r\nConnection: close\r\n").as_bytes());
+    if body.had_body_framing {
+        outbound.extend_from_slice(format!("Content-Length: {}\r\n", body_bytes.len()).as_bytes());
+    }
+    outbound.extend_from_slice(b"\r\n");
+    outbound.extend_from_slice(body_bytes);
     outbound
 }
 
@@ -951,22 +962,68 @@ async fn read_request_body<S>(
     head: &ParsedHead,
     rest: Vec<u8>,
     max_body: usize,
-) -> Result<Vec<u8>>
+) -> Result<BufferedRequestBody>
 where
-    S: AsyncRead + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
 {
-    if let Some(encoding) = head.header("transfer-encoding")
-        && !encoding.eq_ignore_ascii_case("identity")
+    let encodings = head
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"))
+        .flat_map(|(_, value)| value.split(','))
+        .map(|token| token.trim().to_ascii_lowercase())
+        .filter(|token| !token.is_empty())
+        .collect::<Vec<_>>();
+    let chunked = if encodings.is_empty()
+        || encodings.iter().all(|encoding| encoding == "identity")
     {
-        bail!("暂不支持 Transfer-Encoding: {encoding}");
-    }
-    let length = match head.header("content-length") {
-        Some(value) => value
-            .trim()
-            .parse::<usize>()
-            .with_context(|| format!("无效的 Content-Length: {value}"))?,
-        None => 0,
+        false
+    } else if encodings.len() == 1 && encodings[0] == "chunked" {
+        true
+    } else {
+        bail!(
+            "仅支持 Transfer-Encoding: chunked（收到：{}）",
+            encodings.join(", ")
+        );
     };
+
+    let declared_length = if chunked {
+        if head
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        {
+            bail!("请求不能同时使用 Transfer-Encoding: chunked 与 Content-Length");
+        }
+        None
+    } else {
+        request_content_length(head)?
+    };
+    let expects_continue = head
+        .header("expect")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("100-continue"));
+    if expects_continue && (chunked || declared_length.unwrap_or(0) > 0) {
+        stream
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await
+            .context("向客户端发送 100 Continue 失败")?;
+        stream
+            .flush()
+            .await
+            .context("刷新 100 Continue 失败")?;
+    }
+
+    if chunked {
+        let bytes = ChunkedBodyReader::new(stream, rest)
+            .read_body(max_body)
+            .await?;
+        return Ok(BufferedRequestBody {
+            bytes,
+            had_body_framing: true,
+        });
+    }
+
+    let length = declared_length.unwrap_or(0);
     if length > max_body {
         bail!("请求体 {length} 字节超过上限 {max_body}");
     }
@@ -985,7 +1042,155 @@ where
         }
         body.extend_from_slice(&chunk[..read]);
     }
-    Ok(body)
+    Ok(BufferedRequestBody {
+        bytes: body,
+        had_body_framing: declared_length.is_some(),
+    })
+}
+
+fn request_content_length(head: &ParsedHead) -> Result<Option<usize>> {
+    let mut length = None;
+    for (_, value) in head
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+    {
+        let parsed = value
+            .trim()
+            .parse::<usize>()
+            .with_context(|| format!("无效的 Content-Length: {value}"))?;
+        if let Some(previous) = length
+            && previous != parsed
+        {
+            bail!("冲突的 Content-Length: {previous} 与 {parsed}");
+        }
+        length = Some(parsed);
+    }
+    Ok(length)
+}
+
+const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
+const MAX_TRAILER_BYTES: usize = 64 * 1024;
+
+struct ChunkedBodyReader<'a, S> {
+    stream: &'a mut S,
+    buffer: Vec<u8>,
+    position: usize,
+}
+
+impl<S> ChunkedBodyReader<'_, S>
+where
+    S: AsyncRead + Unpin,
+{
+    fn new(stream: &mut S, initial: Vec<u8>) -> ChunkedBodyReader<'_, S> {
+        ChunkedBodyReader {
+            stream,
+            buffer: initial,
+            position: 0,
+        }
+    }
+
+    fn compact(&mut self) {
+        if self.position > 0 {
+            self.buffer.drain(..self.position);
+            self.position = 0;
+        }
+    }
+
+    async fn read_more(&mut self) -> Result<bool> {
+        self.compact();
+        let mut chunk = [0u8; 16 * 1024];
+        let read = self
+            .stream
+            .read(&mut chunk)
+            .await
+            .context("读取 chunked 请求体失败")?;
+        if read == 0 {
+            return Ok(false);
+        }
+        self.buffer.extend_from_slice(&chunk[..read]);
+        Ok(true)
+    }
+
+    async fn read_line(&mut self, max_line: usize, label: &str) -> Result<Vec<u8>> {
+        loop {
+            let line_end = self.buffer[self.position..]
+                .windows(2)
+                .position(|window| window == b"\r\n");
+            if let Some(end) = line_end {
+                if end > max_line {
+                    bail!("{label}超过上限 {max_line} 字节");
+                }
+                let line = self.buffer[self.position..self.position + end].to_vec();
+                self.position += end + 2;
+                return Ok(line);
+            }
+            if self.buffer.len() - self.position > max_line {
+                bail!("{label}超过上限 {max_line} 字节");
+            }
+            if !self.read_more().await? {
+                bail!("chunked 请求体提前结束（等待{label}）");
+            }
+        }
+    }
+
+    async fn ensure_bytes(&mut self, needed: usize) -> Result<()> {
+        while self.buffer.len() - self.position < needed {
+            if !self.read_more().await? {
+                bail!("chunked 请求体提前结束");
+            }
+        }
+        Ok(())
+    }
+
+    async fn read_body(mut self, max_body: usize) -> Result<Vec<u8>> {
+        let mut body = Vec::new();
+        loop {
+            let line = self.read_line(MAX_CHUNK_LINE_BYTES, "分块长度行").await?;
+            let size_part = line.split(|byte| *byte == b';').next().unwrap_or(&line);
+            let size_text = std::str::from_utf8(size_part)
+                .context("chunked 分块长度不是 ASCII")?
+                .trim();
+            if size_text.is_empty()
+                || !size_text
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit())
+            {
+                bail!(
+                    "无效的 chunked 分块长度: {}",
+                    String::from_utf8_lossy(size_part)
+                );
+            }
+            let size = usize::from_str_radix(size_text, 16)
+                .with_context(|| format!("无效的 chunked 分块长度: {size_text}"))?;
+            if size == 0 {
+                let mut trailer_bytes = 0usize;
+                loop {
+                    let trailer = self.read_line(MAX_CHUNK_LINE_BYTES, "trailer 行").await?;
+                    if trailer.is_empty() {
+                        break;
+                    }
+                    trailer_bytes = trailer_bytes.saturating_add(trailer.len());
+                    if trailer_bytes > MAX_TRAILER_BYTES {
+                        bail!("chunked trailer 超过上限 {MAX_TRAILER_BYTES} 字节");
+                    }
+                }
+                break;
+            }
+            if size > max_body.saturating_sub(body.len()) {
+                bail!("chunked 请求体超过上限 {max_body} 字节");
+            }
+            let needed = size.checked_add(2).context("chunked 分块长度过大")?;
+            self.ensure_bytes(needed).await?;
+            let data_end = self.position + size;
+            if self.buffer.get(data_end..data_end + 2) != Some(b"\r\n".as_slice()) {
+                bail!("chunked 数据块末尾缺少 CRLF");
+            }
+            body.extend_from_slice(&self.buffer[self.position..data_end]);
+            self.position = data_end + 2;
+        }
+        Ok(body)
+    }
 }
 
 async fn read_head<S>(stream: &mut S, max_header_bytes: usize) -> Result<(ParsedHead, Vec<u8>)>
@@ -1569,6 +1774,229 @@ mod tests {
             snapshot.recent[0].rule_id.as_deref(),
             Some("local-tls-origin")
         );
+        let _ = fs::remove_dir_all(home);
+    }
+
+    fn body_test_runtime() -> Runtime {
+        Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn request_head(extra: &[(&str, &str)]) -> ParsedHead {
+        let mut headers = vec![("host".to_string(), "origin.test".to_string())];
+        headers.extend(
+            extra
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string())),
+        );
+        ParsedHead {
+            method: "POST".into(),
+            target: "/upload".into(),
+            headers,
+        }
+    }
+
+    #[test]
+    fn chunked_request_body_decodes_fragmented_chunks_extensions_and_trailers() {
+        body_test_runtime().block_on(async {
+            let (mut client, mut server) = tokio::io::duplex(8);
+            let writer = tokio::spawn(async move {
+                for part in [
+                    b"ki\r\n".as_slice(),
+                    b"5;ext=1\r\n".as_slice(),
+                    b"pedia\r\n0\r\n".as_slice(),
+                    b"X-Test: ignored\r\n\r\n".as_slice(),
+                ] {
+                    server.write_all(part).await.unwrap();
+                }
+                server.flush().await.unwrap();
+            });
+            let head = request_head(&[("Transfer-Encoding", "chunked")]);
+            let body = read_request_body(&mut client, &head, b"4\r\nWi".to_vec(), 1024)
+                .await
+                .unwrap();
+            writer.await.unwrap();
+            assert!(body.had_body_framing);
+            assert_eq!(body.bytes, b"Wikipedia");
+        });
+    }
+
+    #[test]
+    fn chunked_request_body_rejects_oversize_and_malformed_frames() {
+        body_test_runtime().block_on(async {
+            let head = request_head(&[("Transfer-Encoding", "chunked")]);
+            for (wire, max_body, expected) in [
+                (
+                    b"5\r\nhello\r\n0\r\n\r\n".as_slice(),
+                    4,
+                    "超过上限",
+                ),
+                (b"zz\r\n".as_slice(), 1024, "无效的 chunked 分块长度"),
+                (b"3\r\nabcX\r\n0\r\n\r\n".as_slice(), 1024, "缺少 CRLF"),
+                (b"5\r\nhel".as_slice(), 1024, "提前结束"),
+                (b"3\r\nabc\r\n".as_slice(), 1024, "提前结束"),
+                (
+                    b"1\r\nx\r\nzzzzzzzzzz\r\n".as_slice(),
+                    1024,
+                    "无效的 chunked 分块长度",
+                ),
+            ] {
+                let (mut client, mut server) = tokio::io::duplex(4096);
+                server.write_all(wire).await.unwrap();
+                drop(server);
+                let error = read_request_body(&mut client, &head, Vec::new(), max_body)
+                    .await
+                    .unwrap_err();
+                let rendered = format!("{error:#}");
+                assert!(rendered.contains(expected), "{rendered}");
+            }
+        });
+    }
+
+    #[test]
+    fn request_framing_rejects_conflicts_and_unknown_encodings() {
+        body_test_runtime().block_on(async {
+            let cases = [
+                (
+                    vec![
+                        ("Transfer-Encoding", "gzip, chunked"),
+                        ("Content-Length", "5"),
+                    ],
+                    "仅支持 Transfer-Encoding: chunked",
+                ),
+                (
+                    vec![("Transfer-Encoding", "chunked"), ("Content-Length", "5")],
+                    "不能同时使用",
+                ),
+                (
+                    vec![("Content-Length", "5"), ("Content-Length", "6")],
+                    "冲突的 Content-Length",
+                ),
+                (
+                    vec![("Transfer-Encoding", "chunked"), ("Transfer-Encoding", "chunked")],
+                    "仅支持 Transfer-Encoding: chunked",
+                ),
+            ];
+            for (headers, expected) in cases {
+                let head = request_head(&headers);
+                let (mut client, _server) = tokio::io::duplex(64);
+                let error = read_request_body(&mut client, &head, Vec::new(), 1024)
+                    .await
+                    .unwrap_err();
+                assert!(format!("{error:#}").contains(expected));
+            }
+        });
+    }
+
+    #[test]
+    fn expect_100_continue_and_fixed_length_body_are_handled() {
+        body_test_runtime().block_on(async {
+            let (mut client, mut server) = tokio::io::duplex(4096);
+            server.write_all(b"3\r\nabc\r\n0\r\n\r\n").await.unwrap();
+            server.shutdown().await.unwrap();
+            let head = request_head(&[
+                ("Transfer-Encoding", "chunked"),
+                ("Expect", "100-continue"),
+            ]);
+            let body = read_request_body(&mut client, &head, Vec::new(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(body.bytes, b"abc");
+            let mut interim = [0u8; 25];
+            server.read_exact(&mut interim).await.unwrap();
+            assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+
+            let (mut client, mut server) = tokio::io::duplex(4096);
+            server.write_all(b"fixed body").await.unwrap();
+            drop(server);
+            let head = request_head(&[
+                ("Content-Length", "10"),
+                ("Expect", "100-continue"),
+            ]);
+            let body = read_request_body(&mut client, &head, b"fix".to_vec(), 1024)
+                .await
+                .unwrap();
+            assert!(body.had_body_framing);
+            assert_eq!(body.bytes, b"fixed body");
+        });
+    }
+
+    #[test]
+    fn chunked_post_is_decoded_and_forwarded_with_content_length() {
+        let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_thread = thread::spawn(move || {
+            let (mut socket, _) = origin.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                let read = socket.read(&mut buffer).unwrap();
+                assert!(read > 0, "upstream request ended before its body");
+                request.extend_from_slice(&buffer[..read]);
+                if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&request[..end]);
+                    let length = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Content-Length: "))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if request.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 201 Created\r\nContent-Length: 9\r\nConnection: close\r\n\r\nstored ok",
+                )
+                .unwrap();
+            request
+        });
+
+        let config = test_config(vec![rule(
+            "local-http-origin",
+            "origin.test",
+            ".*",
+            Action::RewriteHost {
+                host: "127.0.0.1".into(),
+                port: Some(origin_port),
+                sni: None,
+                insecure: false,
+            },
+        )]);
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        let response = raw_http(
+            proxy.local_addr(),
+            "POST http://origin.test/upload HTTP/1.1\r\nHost: origin.test\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n4\r\nWiki\r\n5;ext=1\r\npedia\r\n0\r\nX-Trailer: ignored\r\n\r\n",
+        );
+        assert!(response.starts_with("HTTP/1.1 100 Continue\r\n\r\n"), "{response}");
+        assert!(response.contains("HTTP/1.1 201 Created"), "{response}");
+        assert!(response.ends_with("stored ok"), "{response}");
+
+        let upstream = origin_thread.join().unwrap();
+        let upstream = String::from_utf8(upstream).unwrap();
+        assert!(upstream.starts_with("POST /upload HTTP/1.1\r\n"), "{upstream}");
+        assert!(upstream.contains("\r\nContent-Length: 9\r\n"), "{upstream}");
+        assert!(upstream.contains("\r\nContent-Type: text/plain\r\n"), "{upstream}");
+        assert!(!upstream.to_ascii_lowercase().contains("transfer-encoding"));
+        assert!(!upstream.to_ascii_lowercase().contains("\r\nexpect:"));
+        assert!(upstream.ends_with("\r\n\r\nWikipedia"), "{upstream}");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.forwarded, 1);
+        assert_eq!(snapshot.recent[0].status, Some(201));
         let _ = fs::remove_dir_all(home);
     }
 }
