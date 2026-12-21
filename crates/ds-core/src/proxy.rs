@@ -960,78 +960,90 @@ where
 
     // Forwarded responses normally stay close-delimited because upstream gets Connection: close.
     // When the client is eligible and the complete upstream head is already in the first read,
-    // reuse the client connection by framing the response ourselves: either forward exactly
-    // Content-Length bytes, or relay chunked framing through its terminal trailer and drop the
-    // upstream connection. Unknown-length responses keep the old close-delimited path.
+    // keep the client connection alive by framing the response ourselves: forward exactly
+    // Content-Length bytes, relay upstream chunked framing through its terminal trailer, or
+    // convert a close-delimited body to chunked framing up to upstream EOF. The upstream
+    // connection is still dropped after each forwarded response.
     if allow_local_keep_alive
         && !websocket_upgrade
         && let Some(head_end) = header_end(&first[..first_len])
+        && let Some(reuse) = reusable_forwarded_response(&first[..head_end])
     {
         let raw_head = &first[..head_end];
-        let fixed_body_len = fixed_response_body_length(raw_head);
-        let chunked_body =
-            fixed_body_len.is_none() && chunked_response_keep_alive_allowed(raw_head);
-        if fixed_body_len.is_some() || chunked_body {
-            let head = match rewrite_keep_alive_response_head(raw_head, &response_header_edits) {
-                Ok(head) => head,
-                Err(error) => {
-                    return upstream_failure(
-                        stream,
-                        state,
-                        &method,
-                        &target.host,
-                        &log_path,
-                        &action_label,
-                        rule_id,
-                        started,
-                        format!("重写可复用上游响应头失败: {error:#}"),
-                        502,
-                        "Bad Gateway",
-                    )
-                    .await;
-                }
-            };
-            let body_prefix = &first[head_end..first_len];
-            let relay = if let Some(body_len) = fixed_body_len {
+        let head = match reuse {
+            ForwardedResponseReuse::CloseDelimited => {
+                rewrite_reframed_chunked_response_head(raw_head, &response_header_edits)
+            }
+            ForwardedResponseReuse::FixedLength(_) | ForwardedResponseReuse::Chunked => {
+                rewrite_keep_alive_response_head(raw_head, &response_header_edits)
+            }
+        };
+        let head = match head {
+            Ok(head) => head,
+            Err(error) => {
+                return upstream_failure(
+                    stream,
+                    state,
+                    &method,
+                    &target.host,
+                    &log_path,
+                    &action_label,
+                    rule_id,
+                    started,
+                    format!("重写可复用上游响应头失败: {error:#}"),
+                    502,
+                    "Bad Gateway",
+                )
+                .await;
+            }
+        };
+        let body_prefix = &first[head_end..first_len];
+        let relay = match reuse {
+            ForwardedResponseReuse::FixedLength(body_len) => {
                 write_fixed_response_body(stream, &mut upstream, &head, body_prefix, body_len).await
-            } else {
+            }
+            ForwardedResponseReuse::Chunked => {
                 write_chunked_response_body(stream, &mut upstream, &head, body_prefix).await
-            };
-            match relay {
-                Ok(written_bytes) => {
-                    let _ = stream.flush().await;
-                    *keep_alive = true;
-                    record_traffic(
-                        &state.stats,
-                        &method,
-                        &target.host,
-                        &log_path,
-                        &action_label,
-                        Outcome::Forwarded,
-                        rule_id,
-                        upstream_status,
-                        started,
-                        written_bytes,
-                        None,
-                    );
-                    return Ok(());
-                }
-                Err((written, message)) => {
-                    record_traffic(
-                        &state.stats,
-                        &method,
-                        &target.host,
-                        &log_path,
-                        &action_label,
-                        Outcome::Failed,
-                        rule_id.clone(),
-                        upstream_status,
-                        started,
-                        written,
-                        Some(message),
-                    );
-                    return Ok(());
-                }
+            }
+            ForwardedResponseReuse::CloseDelimited => {
+                write_reframed_chunked_response_body(stream, &mut upstream, &head, body_prefix)
+                    .await
+            }
+        };
+        match relay {
+            Ok(written_bytes) => {
+                let _ = stream.flush().await;
+                *keep_alive = true;
+                record_traffic(
+                    &state.stats,
+                    &method,
+                    &target.host,
+                    &log_path,
+                    &action_label,
+                    Outcome::Forwarded,
+                    rule_id,
+                    upstream_status,
+                    started,
+                    written_bytes,
+                    None,
+                );
+                return Ok(());
+            }
+            Err((written, message)) => {
+                record_traffic(
+                    &state.stats,
+                    &method,
+                    &target.host,
+                    &log_path,
+                    &action_label,
+                    Outcome::Failed,
+                    rule_id.clone(),
+                    upstream_status,
+                    started,
+                    written,
+                    Some(message),
+                );
+                return Ok(());
             }
         }
     }
@@ -1253,6 +1265,47 @@ fn chunked_response_keep_alive_allowed(raw_head: &[u8]) -> bool {
         .is_ok_and(|value| value.trim().eq_ignore_ascii_case("chunked"))
 }
 
+fn close_delimited_response_keep_alive_allowed(raw_head: &[u8]) -> bool {
+    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut response = httparse::Response::new(&mut headers);
+    if !matches!(response.parse(raw_head), Ok(httparse::Status::Complete(_)))
+        || response.version != Some(1)
+    {
+        return false;
+    }
+    let Some(status) = response.code else {
+        return false;
+    };
+    if !(200..=599).contains(&status) || matches!(status, 204 | 205 | 304) {
+        return false;
+    }
+    !response.headers.iter().any(|header| {
+        !header.name.is_empty()
+            && (header.name.eq_ignore_ascii_case("content-length")
+                || header.name.eq_ignore_ascii_case("transfer-encoding"))
+    })
+}
+
+#[derive(Clone, Copy)]
+enum ForwardedResponseReuse {
+    FixedLength(u64),
+    Chunked,
+    CloseDelimited,
+}
+
+fn reusable_forwarded_response(raw_head: &[u8]) -> Option<ForwardedResponseReuse> {
+    if let Some(body_len) = fixed_response_body_length(raw_head) {
+        return Some(ForwardedResponseReuse::FixedLength(body_len));
+    }
+    if chunked_response_keep_alive_allowed(raw_head) {
+        return Some(ForwardedResponseReuse::Chunked);
+    }
+    if close_delimited_response_keep_alive_allowed(raw_head) {
+        return Some(ForwardedResponseReuse::CloseDelimited);
+    }
+    None
+}
+
 fn rewrite_keep_alive_response_head(
     raw_head: &[u8],
     user_edits: &BTreeMap<String, Option<String>>,
@@ -1260,6 +1313,18 @@ fn rewrite_keep_alive_response_head(
     let mut edits = user_edits.clone();
     edits.insert("Connection".into(), Some("keep-alive".into()));
     edits.insert("Proxy-Connection".into(), None);
+    rewrite_response_header_block(raw_head, &edits)
+}
+
+fn rewrite_reframed_chunked_response_head(
+    raw_head: &[u8],
+    user_edits: &BTreeMap<String, Option<String>>,
+) -> Result<Vec<u8>> {
+    let mut edits = user_edits.clone();
+    edits.insert("Connection".into(), Some("keep-alive".into()));
+    edits.insert("Proxy-Connection".into(), None);
+    edits.insert("Transfer-Encoding".into(), Some("chunked".into()));
+    edits.insert("Trailer".into(), None);
     rewrite_response_header_block(raw_head, &edits)
 }
 
@@ -1436,6 +1501,70 @@ where
         };
         pending.extend_from_slice(&chunk[..read]);
     }
+}
+
+async fn write_reframed_chunked_response_body<C, U>(
+    client: &mut C,
+    upstream: &mut U,
+    head: &[u8],
+    body_prefix: &[u8],
+) -> std::result::Result<u64, (u64, String)>
+where
+    C: AsyncWrite + Unpin,
+    U: AsyncRead + Unpin,
+{
+    let mut written = 0u64;
+    if let Err(error) = client.write_all(head).await {
+        return Err((written, format!("向客户端写入响应头失败: {error}")));
+    }
+    written = written.saturating_add(head.len() as u64);
+
+    if !body_prefix.is_empty() {
+        match write_reframed_chunk(client, body_prefix).await {
+            Ok(bytes) => written = written.saturating_add(bytes),
+            Err(error) => {
+                return Err((written, format!("向客户端写入分块响应体失败: {error}")));
+            }
+        }
+    }
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        match upstream.read(&mut buffer).await {
+            Ok(0) => {
+                if let Err(error) = client.write_all(b"0\r\n\r\n").await {
+                    return Err((
+                        written,
+                        format!("向客户端写入 chunked 终止块失败: {error}"),
+                    ));
+                }
+                written = written.saturating_add(5);
+                return Ok(written);
+            }
+            Ok(read) => match write_reframed_chunk(client, &buffer[..read]).await {
+                Ok(bytes) => written = written.saturating_add(bytes),
+                Err(error) => {
+                    return Err((written, format!("向客户端写入分块响应体失败: {error}")));
+                }
+            },
+            Err(error) => {
+                return Err((written, format!("读取上游无长度响应体失败: {error}")));
+            }
+        }
+    }
+}
+
+async fn write_reframed_chunk<C>(
+    client: &mut C,
+    data: &[u8],
+) -> std::result::Result<u64, std::io::Error>
+where
+    C: AsyncWrite + Unpin,
+{
+    let header = format!("{:x}\r\n", data.len());
+    client.write_all(header.as_bytes()).await?;
+    client.write_all(data).await?;
+    client.write_all(b"\r\n").await?;
+    Ok(header.len() as u64 + data.len() as u64 + 2)
 }
 
 async fn write_fixed_response_body<S>(
@@ -2359,6 +2488,87 @@ mod tests {
         let mut response = Vec::new();
         stream.read_to_end(&mut response).unwrap();
         String::from_utf8_lossy(&response).to_string()
+    }
+
+    fn read_chunked_response(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let head_text = String::from_utf8(head).unwrap();
+        assert!(!head_text.to_ascii_lowercase().contains("content-length"));
+        let mut body = Vec::new();
+        loop {
+            let mut line = Vec::new();
+            loop {
+                stream.read_exact(&mut byte).unwrap();
+                line.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            body.extend_from_slice(&line);
+            let size_part = &line[..line.len() - 2];
+            let size_text = std::str::from_utf8(size_part)
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .trim();
+            let size = usize::from_str_radix(size_text, 16).unwrap();
+            if size == 0 {
+                loop {
+                    let mut trailer = Vec::new();
+                    loop {
+                        stream.read_exact(&mut byte).unwrap();
+                        trailer.push(byte[0]);
+                        if byte[0] == b'\n' {
+                            break;
+                        }
+                    }
+                    body.extend_from_slice(&trailer);
+                    if trailer == b"\r\n" {
+                        break;
+                    }
+                }
+                break;
+            }
+            let mut data = vec![0u8; size];
+            stream.read_exact(&mut data).unwrap();
+            body.extend_from_slice(&data);
+            let mut crlf = [0u8; 2];
+            stream.read_exact(&mut crlf).unwrap();
+            assert_eq!(crlf, *b"\r\n");
+            body.extend_from_slice(&crlf);
+        }
+        (head_text, body)
+    }
+
+    fn decode_generated_chunked_body(raw: &[u8]) -> Vec<u8> {
+        let mut decoded = Vec::new();
+        let mut position = 0usize;
+        loop {
+            let line_end = raw[position..]
+                .windows(2)
+                .position(|window| window == b"\r\n")
+                .expect("chunk size line CRLF")
+                + position;
+            let size_text = std::str::from_utf8(&raw[position..line_end])
+                .unwrap()
+                .trim();
+            let size = usize::from_str_radix(size_text, 16).unwrap();
+            position = line_end + 2;
+            if size == 0 {
+                assert_eq!(&raw[position..], b"\r\n", "expected empty terminal trailer");
+                return decoded;
+            }
+            let data_end = position + size;
+            assert_eq!(raw.get(data_end..data_end + 2), Some(b"\r\n".as_slice()));
+            decoded.extend_from_slice(&raw[position..data_end]);
+            position = data_end + 2;
+        }
     }
 
     #[test]
@@ -3805,62 +4015,6 @@ mod tests {
 
     #[test]
     fn forwarded_chunked_response_reuses_client_connection_after_editing() {
-        fn read_response(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
-            let mut head = Vec::new();
-            let mut byte = [0u8; 1];
-            while !head.ends_with(b"\r\n\r\n") {
-                stream.read_exact(&mut byte).unwrap();
-                head.push(byte[0]);
-            }
-            let head_text = String::from_utf8(head).unwrap();
-            assert!(!head_text.to_ascii_lowercase().contains("content-length"));
-            let mut body = Vec::new();
-            loop {
-                let mut line = Vec::new();
-                loop {
-                    stream.read_exact(&mut byte).unwrap();
-                    line.push(byte[0]);
-                    if byte[0] == b'\n' {
-                        break;
-                    }
-                }
-                body.extend_from_slice(&line);
-                let size_part = &line[..line.len() - 2];
-                let size_text = std::str::from_utf8(size_part)
-                    .unwrap()
-                    .split(';')
-                    .next()
-                    .unwrap()
-                    .trim();
-                let size = usize::from_str_radix(size_text, 16).unwrap();
-                if size == 0 {
-                    loop {
-                        let mut trailer = Vec::new();
-                        loop {
-                            stream.read_exact(&mut byte).unwrap();
-                            trailer.push(byte[0]);
-                            if byte[0] == b'\n' {
-                                break;
-                            }
-                        }
-                        body.extend_from_slice(&trailer);
-                        if trailer == b"\r\n" {
-                            break;
-                        }
-                    }
-                    break;
-                }
-                let mut data = vec![0u8; size];
-                stream.read_exact(&mut data).unwrap();
-                body.extend_from_slice(&data);
-                let mut crlf = [0u8; 2];
-                stream.read_exact(&mut crlf).unwrap();
-                assert_eq!(crlf, *b"\r\n");
-                body.extend_from_slice(&crlf);
-            }
-            (head_text, body)
-        }
-
         let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
         let origin_port = origin.local_addr().unwrap().port();
         let origin_thread = thread::spawn(move || {
@@ -3926,7 +4080,7 @@ mod tests {
             )
             .unwrap();
         client.flush().unwrap();
-        let (first_head, first_body) = read_response(&mut client);
+        let (first_head, first_body) = read_chunked_response(&mut client);
         assert!(
             first_head.starts_with("HTTP/1.1 200 OK\r\n"),
             "{first_head}"
@@ -3993,6 +4147,295 @@ mod tests {
         assert_eq!(
             forwarded.bytes,
             (first_head.len() + first_body.len()) as u64
+        );
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn forwarded_close_delimited_keep_alive_requires_http11_without_length_or_encoding() {
+        assert!(close_delimited_response_keep_alive_allowed(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(close_delimited_response_keep_alive_allowed(
+            b"HTTP/1.1 404 Not Found\r\nServer: origin\r\n\r\n"
+        ));
+        for invalid in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "HTTP/1.1 204 No Content\r\n\r\n",
+            "HTTP/1.1 205 Reset Content\r\n\r\n",
+            "HTTP/1.1 304 Not Modified\r\n\r\n",
+            "HTTP/1.1 101 Switching Protocols\r\n\r\n",
+            "HTTP/1.0 200 OK\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n",
+        ] {
+            assert!(
+                !close_delimited_response_keep_alive_allowed(invalid.as_bytes()),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn close_delimited_response_reframing_streams_chunks_and_terminates() {
+        body_test_runtime().block_on(async {
+            let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
+            let bodies = [
+                b"".as_slice(),
+                b"hello close-delimited world".as_slice(),
+                b"\x00\x01\r\n0\r\n\r\nbinary\r\n".as_slice(),
+            ];
+            for body in bodies {
+                for step in [1usize, 2, 3, 7, 64] {
+                    let (mut upstream_writer, mut upstream_reader) = tokio::io::duplex(8);
+                    let wire = body.to_vec();
+                    let writer = tokio::spawn(async move {
+                        for part in wire.chunks(step) {
+                            upstream_writer.write_all(part).await.unwrap();
+                        }
+                        upstream_writer.flush().await.unwrap();
+                    });
+                    let (mut client_writer, mut client_reader) = tokio::io::duplex(4096);
+                    let written = write_reframed_chunked_response_body(
+                        &mut client_writer,
+                        &mut upstream_reader,
+                        head,
+                        b"",
+                    )
+                    .await
+                    .unwrap();
+                    writer.await.unwrap();
+                    drop(client_writer);
+                    let mut output = Vec::new();
+                    client_reader.read_to_end(&mut output).await.unwrap();
+                    assert!(output.starts_with(head));
+                    let decoded = decode_generated_chunked_body(&output[head.len()..]);
+                    assert_eq!(decoded.as_slice(), body, "step {step}");
+                    assert_eq!(written, output.len() as u64, "step {step}");
+                }
+            }
+        });
+    }
+
+    struct FailsAfterData {
+        data: Vec<u8>,
+        position: usize,
+    }
+
+    impl tokio::io::AsyncRead for FailsAfterData {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            if this.position < this.data.len() {
+                let start = this.position;
+                let take = (this.data.len() - start).min(buf.remaining());
+                buf.put_slice(&this.data[start..start + take]);
+                this.position += take;
+                std::task::Poll::Ready(Ok(()))
+            } else {
+                std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "simulated upstream reset",
+                )))
+            }
+        }
+    }
+
+    #[test]
+    fn close_delimited_response_reframing_fails_closed_on_io_errors() {
+        body_test_runtime().block_on(async {
+            let head =
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
+            let mut upstream = FailsAfterData {
+                data: b"hello".to_vec(),
+                position: 0,
+            };
+            let (mut client_writer, mut client_reader) = tokio::io::duplex(1024);
+            let (written, message) = write_reframed_chunked_response_body(
+                &mut client_writer,
+                &mut upstream,
+                head,
+                b"",
+            )
+            .await
+            .unwrap_err();
+            assert!(message.contains("读取上游无长度响应体失败"), "{message}");
+            drop(client_writer);
+            let mut output = Vec::new();
+            client_reader.read_to_end(&mut output).await.unwrap();
+            assert!(output.starts_with(head));
+            assert!(output.ends_with(b"5\r\nhello\r\n"), "{output:?}");
+            assert!(!output.ends_with(b"0\r\n\r\n"));
+            assert_eq!(written, output.len() as u64);
+
+            let (mut upstream_writer, mut upstream_reader) = tokio::io::duplex(64);
+            upstream_writer.write_all(b"hello").await.unwrap();
+            drop(upstream_writer);
+            let (mut client_writer, client_reader) = tokio::io::duplex(8);
+            drop(client_reader);
+            let (written, message) = write_reframed_chunked_response_body(
+                &mut client_writer,
+                &mut upstream_reader,
+                head,
+                b"",
+            )
+            .await
+            .unwrap_err();
+            assert!(message.contains("向客户端写入"), "{message}");
+            assert_eq!(written, 0);
+        });
+    }
+
+    #[test]
+    fn forwarded_close_delimited_response_reuses_client_connection_after_editing() {
+        let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_thread = thread::spawn(move || {
+            let (mut socket, _) = origin.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = socket.read(&mut buffer).unwrap();
+                assert!(read > 0, "origin closed before receiving request");
+                request.extend_from_slice(&buffer[..read]);
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Origin: keep\r\nTrailer: X-Ignored\r\nConnection: close\r\n\r\nhello ",
+                )
+                .unwrap();
+            socket.flush().unwrap();
+            socket.write_all(b"close-delimited world").unwrap();
+            socket.flush().unwrap();
+            String::from_utf8(request).unwrap()
+        });
+
+        let config = test_config(vec![
+            rule(
+                "editable-close-delimited-forward",
+                "origin.test",
+                "^/stream$",
+                Action::RewriteHost {
+                    host: "127.0.0.1".into(),
+                    port: Some(origin_port),
+                    sni: None,
+                    insecure: false,
+                    request_headers: BTreeMap::new(),
+                    response_headers: BTreeMap::from([("X-Rewritten".into(), Some("yes".into()))]),
+                },
+            ),
+            rule(
+                "local-after-close-delimited-forward",
+                "local.test",
+                "^/next$",
+                Action::Mock {
+                    status: 200,
+                    content_type: "text/plain".into(),
+                    body: "local".into(),
+                    headers: BTreeMap::new(),
+                },
+            ),
+        ]);
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        let mut client = std::net::TcpStream::connect(proxy.local_addr()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+
+        client
+            .write_all(
+                b"GET http://origin.test/stream HTTP/1.1\r\nHost: origin.test\r\nConnection: keep-alive\r\n\r\n",
+            )
+            .unwrap();
+        client.flush().unwrap();
+        let (first_head, first_wire_body) = read_chunked_response(&mut client);
+        assert!(
+            first_head.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{first_head}"
+        );
+        assert!(
+            first_head.contains("\r\nConnection: keep-alive\r\n"),
+            "{first_head}"
+        );
+        assert!(
+            first_head.contains("\r\nTransfer-Encoding: chunked\r\n"),
+            "{first_head}"
+        );
+        assert!(
+            first_head.contains("\r\nX-Rewritten: yes\r\n"),
+            "{first_head}"
+        );
+        assert!(
+            first_head.contains("\r\nX-Origin: keep\r\n"),
+            "{first_head}"
+        );
+        assert_eq!(first_head.matches("Connection:").count(), 1);
+        assert_eq!(first_head.matches("Transfer-Encoding:").count(), 1);
+        assert!(
+            !first_head.to_ascii_lowercase().contains("\r\ntrailer:"),
+            "{first_head}"
+        );
+        assert_eq!(
+            decode_generated_chunked_body(&first_wire_body).as_slice(),
+            b"hello close-delimited world"
+        );
+        let upstream_request = origin_thread.join().unwrap();
+        assert!(
+            upstream_request.contains("\r\nConnection: close\r\n"),
+            "{upstream_request}"
+        );
+        assert!(
+            !upstream_request.contains("keep-alive"),
+            "{upstream_request}"
+        );
+
+        client
+            .write_all(
+                b"GET http://local.test/next HTTP/1.1\r\nHost: local.test\r\nConnection: keep-alive\r\n\r\n",
+            )
+            .unwrap();
+        client.flush().unwrap();
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        let mut second = Vec::new();
+        client.read_to_end(&mut second).unwrap();
+        let second = String::from_utf8(second).unwrap();
+        assert!(second.starts_with("HTTP/1.1 200 OK\r\n"), "{second}");
+        assert!(
+            second.contains("\r\nConnection: keep-alive\r\n"),
+            "{second}"
+        );
+        assert!(second.ends_with("\r\n\r\nlocal"), "{second}");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 2);
+        assert_eq!(snapshot.forwarded, 1);
+        assert_eq!(snapshot.mocked, 1);
+        let forwarded = snapshot
+            .recent
+            .iter()
+            .find(|record| record.outcome == Outcome::Forwarded)
+            .unwrap();
+        assert_eq!(forwarded.status, Some(200));
+        assert_eq!(
+            forwarded.bytes,
+            (first_head.len() + first_wire_body.len()) as u64
         );
         let _ = fs::remove_dir_all(home);
     }
