@@ -1,0 +1,16 @@
+[package]
+name = "ds-gpui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native GPUI desktop application for dev-sidecar"
+
+[[bin]]
+name = "dev-sidecar-gpui"
+path = "src/main.rs"
+
+[dependencies]
+ds-core = { path = "../ds-core" }
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
+
