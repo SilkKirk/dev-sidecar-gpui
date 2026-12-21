@@ -57,6 +57,24 @@
 - 对将被转发的非空请求（含 chunked），若客户端发送 `Expect: 100-continue`，代理先回复 `HTTP/1.1 100 Continue`，再读取并转发。重定向、阻断、Mock 等本地动作直接返回最终响应，不读取请求体。上游已改为立即发送缓冲正文，因此不会把 `Expect` 头转发给上游。
 - 仅请求方向支持 chunked；上游响应原本就按块从上游流式复制到客户端，不整体缓存。请求与响应均未实现 gzip/deflate 自动解压；HTTPS 内的同样请求体规则仅进入按需 MITM 的流量，未命中规则的 CONNECT 隧道保持原样透传。
 
+### WebSocket 升级（HTTP/1.1 Upgrade）
+
+没有新增配置字段。该行为适用于会被转发的 `ws://` 请求，以及进入按需 MITM 的 HTTPS 连接内层 HTTP/1.1 请求（`server.intercept = true` 且主机命中启用的非 `pass` 规则）；未命中规则的外层 CONNECT 本来就是不透明双向隧道，自然可承载 `wss://`。Redirect/Block/Mock 等本地动作仍在读取升级前直接返回自身响应，不建立上游隧道。
+
+满足以下全部条件才识别为标准 WebSocket 升级，否则沿用普通请求处理并移除 `Connection`/`Upgrade` 等逐跳头：
+
+- 方法为 `GET`，且请求不带 `Content-Length` 或 `Transfer-Encoding`；
+- 所有 `Connection` 头按逗号拆 token 后包含 `upgrade`（不区分大小写）；
+- 恰好一个 `Upgrade` 头，其值为 `websocket`（不区分大小写）。
+
+启用后，上游请求由代理重新生成 `Connection: Upgrade` 与 `Upgrade: websocket`；`Host` 指向改写后的目标，保留 `Sec-WebSocket-Key`、`Sec-WebSocket-Version`、`Sec-WebSocket-Protocol`、`Sec-WebSocket-Extensions` 等握手头，`rewrite_host.request_headers` 仍可设置/删除非受保护头。代理不解析或改写 WebSocket 帧、掩码、压缩扩展或关闭握手；`permessage-deflate` 等协商后的扩展按原始字节端到端传递。
+
+- 请求头结束后若客户端已经附带后续字节（例如提前发送的帧），在等待上游响应前原样转发给上游；`read_head` 的多余缓冲不会丢失。
+- 上游状态为 `101 Switching Protocols` 时，将响应头（若规则配置 `response_headers`，先按同一受保护头规则编辑）和已经读取到的响应缓冲字节写给客户端，随后客户端与上游之间执行 `copy_bidirectional` 原始字节转发，直到任一侧 EOF 或出错。`Connection`、`Upgrade` 与全部 `Sec-WebSocket-*` 握手头列为受保护头，头编辑不能破坏升级语义。
+- 上游返回任何非 101 状态（如 403）时，不进入隧道，按普通的一次性 HTTP 响应把完整结果返回客户端；连接仍按 `Connection: close` 结束。
+- `default_timeout_ms` 仍约束 TCP 连接、TLS 握手与首次读取上游响应；升级为 101 后隧道是长连接，不再受该读超时或 `max_request_body_bytes` 限制。停止代理/退出应用会关闭运行时与连接（短 grace period），不保证发送 WebSocket Close 帧。隧道期间不解析业务流量，也不写请求/响应内容日志；隧道结束时只记录一条 `TrafficRecord`，状态为 101、结果 `Forwarded`，字节数包含已写的握手/缓冲与双向隧道字节。
+- 不支持 HTTP/2 Extended CONNECT、非 HTTP/1.1 的升级、`h2c` 等其他 Upgrade 协议，也不对 WebSocket 消息做内容过滤、空闲超时或重连。
+
 ### `system_proxy`
 
 | 字段 | 默认值 | 说明 |
@@ -161,8 +179,8 @@ TCP 连接到改写后的 `host:port`，Host 头随之改写，出站 TLS 使用
 
 头名必须是合法 HTTP token，值只能是可见 ASCII（`0x20`–`0x7E`）或制表符，不能包含 CR/LF 或其他控制字符；否则规则校验失败并报告规则 ID。以下影响消息帧、连接语义、内容编码或代理协议的头禁止出现在请求或响应映射中，尝试设置/删除都会被拒绝：
 
-- 请求：`Host`、`Content-Length`、`Transfer-Encoding`、`Connection`、`Proxy-Connection`、`Proxy-Authorization`、`Proxy-Authenticate`、`Keep-Alive`、`TE`、`Trailer`、`Upgrade`、`Expect`、`HTTP2-Settings`、`Content-Encoding`。
-- 响应：`Content-Length`、`Transfer-Encoding`、`Connection`、`Proxy-Connection`、`Proxy-Authorization`、`Proxy-Authenticate`、`Keep-Alive`、`TE`、`Trailer`、`Upgrade`、`HTTP2-Settings`、`Content-Encoding`。
+- 请求：`Host`、`Content-Length`、`Transfer-Encoding`、`Connection`、`Proxy-Connection`、`Proxy-Authorization`、`Proxy-Authenticate`、`Keep-Alive`、`TE`、`Trailer`、`Upgrade`、`Expect`、`HTTP2-Settings`、`Content-Encoding`、`Sec-WebSocket-Key`、`Sec-WebSocket-Version`、`Sec-WebSocket-Protocol`、`Sec-WebSocket-Extensions`、`Sec-WebSocket-Accept`。
+- 响应：`Content-Length`、`Transfer-Encoding`、`Connection`、`Proxy-Connection`、`Proxy-Authorization`、`Proxy-Authenticate`、`Keep-Alive`、`TE`、`Trailer`、`Upgrade`、`HTTP2-Settings`、`Content-Encoding`、`Sec-WebSocket-Accept`、`Sec-WebSocket-Protocol`、`Sec-WebSocket-Extensions`、`Sec-WebSocket-Key`、`Sec-WebSocket-Version`。
 
 请求头编辑发生在剥离客户端逐跳头/`Expect`、完成 chunked 解码并重写 `Content-Length` 之后；即使设置 `Connection` 为自定义值也已被校验阻止，上游连接仍固定 `Connection: close`。响应编辑只有在收到完整上游响应头后才进行，保留原始状态行、其余未修改头与 `Content-Length`/`Transfer-Encoding` 帧边界；正文仍按原流程流式复制，不会为头改写而整体缓冲。启用响应头编辑时，若上游响应头超过 `max_header_bytes` 或在完成前关闭，则记录失败并返回 502。
 

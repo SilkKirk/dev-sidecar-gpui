@@ -94,6 +94,14 @@ Windows 上应用通过 HKCU `Internet Settings` 写入 `ProxyEnable`、`ProxySe
 - 需要设置诸如静态 `Authorization` 等秘密时，值会以明文保存在 `config.json5`、保存时的配置和可能的备份中；不要把长期高权限令牌写入规则。删除请求头只阻止该请求经此规则继续携带，不改变本机流量日志（日志本来就不记录头）。
 - 启用响应头编辑时，代理必须等完整上游响应头到达并受 `max_header_bytes` 限制后才向客户端开始写响应；它保留原始状态行和未编辑头，不修改消息体或 `Content-Encoding`，正文仍流式转发。若上游头和正文本身已有歧义/攻击性内容，本功能不提供内容清洗。
 
+## WebSocket 升级隧道边界
+
+- 仅对满足严格条件的转发请求开启：`GET`、无请求体帧头、`Connection` token 含 `Upgrade`、只有一个 `Upgrade: websocket`。全 `Sec-WebSocket-*` 握手头与 `Connection`/`Upgrade` 一样禁止由 `request_headers`/`response_headers` 静态编辑覆盖，避免握手被配置意外破坏或降级。非标准/未知 Upgrade 不被当作 WebSocket，按普通请求剥离逐跳头处理。
+- 代理重建去往上游的 `Host`、`Connection: Upgrade` 与 `Upgrade: websocket`；保留客户端的 `Sec-WebSocket-Key`/`Version`/`Protocol`/`Extensions` 与任何头过滤后的普通头。上游仍按当前规则做 TLS 证书校验；命中 `rewrite_host.insecure` 时仍沿用该规则的已知风险。
+- 只有上游返回 `101 Switching Protocols` 才进入原始双向复制；其他状态作为普通响应返回并关闭。101 后代理不再解析帧、不验证 WebSocket 掩码/消息、不做内容过滤、不提供空闲超时或消息大小限制；双方可传递任意原始字节，带宽/长连接由 TCP 与客户端/上游自行管理。这意味着接受升级的上游可在该连接上持续交换数据，策略控制和日志可观测性下降（仅记录单条 101 流量摘要）。
+- 初始 `read_head` 剩余字节和客户端在等待响应前发送的数据会先转发给上游，随后才等待响应；这些字节与隧道双向字节可能包含任意应用数据，不会写入日志。隧道较长且跨代理停止时，运行时的短 grace period 会终止任务，不保证发送 WebSocket Close 帧，客户端应实现重连。
+- 尚不支持 HTTP/2 Extended CONNECT、其他 Upgrade 协议、帧级访问控制、压缩/掩码策略检查或 WebSocket 专用错误响应；不要将未加密的 `ws://` 用于敏感数据，`wss://` 的端到端 TLS 在按需 MITM 场景下由本地 CA 终止并需要信任。
+
 ## 配置与规则的安全边界
 
 - 只加载本地 `config.json5`；不自动从 URL 拉取规则，也不执行脚本。
