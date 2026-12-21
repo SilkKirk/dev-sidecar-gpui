@@ -9,11 +9,13 @@ pub mod proxy;
 pub mod rules;
 pub mod stats;
 pub mod system_proxy;
+pub mod toolchain;
 
 pub use ca::{CaPaths, CertificateAuthority};
 pub use config::{Config, ConfigStore, ServerConfig, SystemProxyConfig, default_home};
 pub use proxy::RunningProxy;
 pub use rules::{Action, Rule, RuleSet};
 pub use stats::{Outcome, Stats, StatsSnapshot, TrafficRecord};
+pub use toolchain::{Tool, ToolchainManager, ToolchainState, ToolchainStatus};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -1,0 +1,867 @@
+//! Explicit, reversible proxy configuration for local developer tools.
+//!
+//! Only user-level configuration is managed: `~/.gitconfig` (through `git config
+//! --file`), `~/.npmrc`, and the per-user pip INI file. Every apply stores a snapshot
+//! in the dev-sidecar home directory so restore can put back exactly what existed
+//! before. If a managed file is edited after apply, restore refuses to overwrite it.
+
+use std::{
+    env, fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Mutex, OnceLock},
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use url::Url;
+
+const STATE_VERSION: u32 = 1;
+const NPM_KEYS: [&str; 2] = ["proxy", "https-proxy"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    Git,
+    Npm,
+    Pip,
+}
+
+impl Tool {
+    pub const ALL: [Self; 3] = [Self::Git, Self::Npm, Self::Pip];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Git => "git",
+            Self::Npm => "npm",
+            Self::Pip => "pip",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolchainState {
+    /// No backing configuration snapshot exists.
+    NotApplied,
+    /// The configuration still exactly matches what this app wrote.
+    Applied,
+    /// The file matches neither the applied content nor the original snapshot.
+    Modified,
+    /// The managed state or current config could not be inspected safely.
+    Invalid(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolchainStatus {
+    pub tool: Tool,
+    pub config_path: PathBuf,
+    pub state: ToolchainState,
+    pub applied_proxy: Option<String>,
+    pub config_exists: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ToolchainPaths {
+    git_config: PathBuf,
+    npmrc: PathBuf,
+    pip_config: PathBuf,
+}
+
+impl ToolchainPaths {
+    fn for_current_user() -> Self {
+        let home = env::var_os("USERPROFILE")
+            .filter(|value| !value.is_empty())
+            .or_else(|| env::var_os("HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        #[cfg(windows)]
+        let pip_config = env::var_os("APPDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join("AppData").join("Roaming"))
+            .join("pip")
+            .join("pip.ini");
+
+        #[cfg(not(windows))]
+        let pip_config = env::var_os("XDG_CONFIG_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"))
+            .join("pip")
+            .join("pip.conf");
+
+        Self {
+            git_config: home.join(".gitconfig"),
+            npmrc: home.join(".npmrc"),
+            pip_config,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolState {
+    version: u32,
+    tool: String,
+    config_path: String,
+    proxy_url: String,
+    /// Exact text before the first apply; `None` means the file did not exist.
+    original: Option<String>,
+    applied_sha256: String,
+}
+
+/// Manages the user-level proxy settings of Git, npm and pip.
+#[derive(Debug, Clone)]
+pub struct ToolchainManager {
+    state_dir: PathBuf,
+    paths: ToolchainPaths,
+}
+
+impl ToolchainManager {
+    /// Create a manager whose snapshots live under `<app_home>/toolchain`.
+    pub fn new(app_home: impl Into<PathBuf>) -> Self {
+        Self {
+            state_dir: app_home.into().join("toolchain"),
+            paths: ToolchainPaths::for_current_user(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_paths(app_home: PathBuf, paths: ToolchainPaths) -> Self {
+        Self {
+            state_dir: app_home.join("toolchain"),
+            paths,
+        }
+    }
+
+    pub fn config_path(&self, tool: Tool) -> &Path {
+        match tool {
+            Tool::Git => &self.paths.git_config,
+            Tool::Npm => &self.paths.npmrc,
+            Tool::Pip => &self.paths.pip_config,
+        }
+    }
+
+    fn state_path(&self, tool: Tool) -> PathBuf {
+        self.state_dir.join(format!("{}.json", tool.key()))
+    }
+
+    pub fn inspect_all(&self) -> Vec<ToolchainStatus> {
+        Tool::ALL
+            .into_iter()
+            .map(|tool| self.inspect(tool))
+            .collect()
+    }
+
+    /// Inspect a tool without changing files. An unreadable snapshot is surfaced as
+    /// `Invalid` rather than treated as an empty state.
+    pub fn inspect(&self, tool: Tool) -> ToolchainStatus {
+        let config_path = self.config_path(tool).to_path_buf();
+        let config_exists = config_path.exists();
+        let (state, applied_proxy) = match self.load_state(tool) {
+            Err(error) => (ToolchainState::Invalid(format!("{error:#}")), None),
+            Ok(None) => (ToolchainState::NotApplied, None),
+            Ok(Some(saved)) => match read_config(&config_path) {
+                Err(error) => (ToolchainState::Invalid(format!("{error:#}")), None),
+                Ok(current) => {
+                    let current_hash = current.as_deref().map(|text| sha256_hex(text.as_bytes()));
+                    if current_hash.as_deref() == Some(saved.applied_sha256.as_str()) {
+                        (ToolchainState::Applied, Some(saved.proxy_url))
+                    } else if snapshots_equal(&current, &saved.original) {
+                        // The user already put the file back (or apply was a no-op).
+                        (ToolchainState::NotApplied, None)
+                    } else {
+                        (ToolchainState::Modified, Some(saved.proxy_url))
+                    }
+                }
+            },
+        };
+        ToolchainStatus {
+            tool,
+            config_path,
+            state,
+            applied_proxy,
+            config_exists,
+        }
+    }
+
+    /// Write the local proxy into one tool's user-level configuration.
+    ///
+    /// The first successful apply records the original text. A later apply may update
+    /// the proxy address (for example after changing the listening port), but only while
+    /// the file still matches either the previous applied content or the original.
+    pub fn apply(&self, tool: Tool, proxy_url: &str) -> Result<()> {
+        let proxy_url = normalize_proxy_url(proxy_url)?;
+        let _guard = lock_operations();
+        let path = self.config_path(tool).to_path_buf();
+        let before = read_config(&path)?;
+        let existing = self.load_state(tool)?;
+
+        let original = match existing {
+            None => before.clone(),
+            Some(saved) => {
+                let current_matches_applied = before
+                    .as_deref()
+                    .map(|text| sha256_hex(text.as_bytes()))
+                    .as_deref()
+                    == Some(saved.applied_sha256.as_str());
+                if current_matches_applied {
+                    saved.original
+                } else if snapshots_equal(&before, &saved.original) {
+                    before.clone()
+                } else {
+                    bail!(
+                        "{} 的配置在应用后已被修改，未覆盖。请先检查该文件；确认后可手动移除其中的代理项并删除快照 {} 再重试",
+                        path.display(),
+                        self.state_path(tool).display()
+                    );
+                }
+            }
+        };
+
+        if let Err(error) = self.write_proxy(tool, &path, before.as_deref(), &proxy_url) {
+            return Err(rollback_error(&path, before.as_deref(), error));
+        }
+
+        let after = match read_config(&path) {
+            Ok(Some(text)) => text,
+            Ok(None) => {
+                let error = anyhow!("{} 写入后未找到配置文件", path.display());
+                return Err(rollback_error(&path, before.as_deref(), error));
+            }
+            Err(error) => return Err(rollback_error(&path, before.as_deref(), error)),
+        };
+
+        let saved = ToolState {
+            version: STATE_VERSION,
+            tool: tool.key().to_string(),
+            config_path: path.to_string_lossy().into_owned(),
+            proxy_url,
+            original: original.clone(),
+            applied_sha256: sha256_hex(after.as_bytes()),
+        };
+        if let Err(error) = self.save_state(tool, &saved) {
+            return Err(rollback_error(&path, before.as_deref(), error));
+        }
+        Ok(())
+    }
+
+    /// Restore exactly what existed before the first apply. Refuses to overwrite a
+    /// configuration that was changed outside this app after apply.
+    pub fn restore(&self, tool: Tool) -> Result<()> {
+        let _guard = lock_operations();
+        let Some(saved) = self.load_state(tool)? else {
+            bail!("没有找到可恢复的工具配置快照，无需恢复");
+        };
+        let path = self.config_path(tool).to_path_buf();
+        let current = read_config(&path)?;
+
+        if snapshots_equal(&current, &saved.original) {
+            // Already at the original content (for example after a manual cleanup).
+            self.remove_state(tool)?;
+            return Ok(());
+        }
+
+        let current_hash = current.as_deref().map(|text| sha256_hex(text.as_bytes()));
+        if current_hash.as_deref() != Some(saved.applied_sha256.as_str()) {
+            bail!(
+                "{} 在应用后已被修改，未自动覆盖。请检查该文件并手动移除其中的本地代理项，再删除快照 {}",
+                path.display(),
+                self.state_path(tool).display()
+            );
+        }
+
+        write_snapshot(&path, saved.original.as_deref())
+            .with_context(|| format!("恢复 {} 失败", path.display()))?;
+        self.remove_state(tool)
+            .context("配置文件已恢复，但清理工具配置快照失败；请保留快照并重试")
+    }
+
+    fn write_proxy(
+        &self,
+        tool: Tool,
+        path: &Path,
+        before: Option<&str>,
+        proxy_url: &str,
+    ) -> Result<()> {
+        match tool {
+            Tool::Git => {
+                write_git_setting(path, "http.proxy", proxy_url)?;
+                write_git_setting(path, "https.proxy", proxy_url)
+            }
+            Tool::Npm => {
+                let updated = set_npmrc_proxy(before.unwrap_or(""), proxy_url);
+                write_text_config(path, &updated)
+            }
+            Tool::Pip => {
+                let updated = set_pip_proxy(before.unwrap_or(""), proxy_url);
+                write_text_config(path, &updated)
+            }
+        }
+    }
+
+    fn load_state(&self, tool: Tool) -> Result<Option<ToolState>> {
+        let path = self.state_path(tool);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).with_context(|| format!("无法读取工具配置快照 {}", path.display()));
+            }
+        };
+        let saved: ToolState = serde_json::from_str(&text)
+            .with_context(|| format!("工具配置快照不是有效的 JSON: {}", path.display()))?;
+        if saved.version != STATE_VERSION {
+            bail!(
+                "工具配置快照版本不受支持: {}（期望 {}）",
+                saved.version,
+                STATE_VERSION
+            );
+        }
+        if saved.tool != tool.key() {
+            bail!("工具配置快照类型不匹配: {}", path.display());
+        }
+        let expected_path = self.config_path(tool).to_string_lossy();
+        if saved.config_path.as_str() != expected_path.as_ref() {
+            bail!(
+                "工具配置快照记录的路径与当前配置路径不一致（{}）；为避免误改，请检查或移走 {}",
+                expected_path,
+                path.display()
+            );
+        }
+        Ok(Some(saved))
+    }
+
+    fn save_state(&self, tool: Tool, saved: &ToolState) -> Result<()> {
+        fs::create_dir_all(&self.state_dir)
+            .with_context(|| format!("无法创建工具配置快照目录 {}", self.state_dir.display()))?;
+        let path = self.state_path(tool);
+        let mut text = serde_json::to_string_pretty(saved).context("无法序列化工具配置快照")?;
+        text.push('\n');
+        fs::write(&path, text)
+            .with_context(|| format!("无法写入工具配置快照 {}", path.display()))?;
+        restrict_private_permissions(&path);
+        Ok(())
+    }
+
+    fn remove_state(&self, tool: Tool) -> Result<()> {
+        let path = self.state_path(tool);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => {
+                Err(error).with_context(|| format!("无法删除工具配置快照 {}", path.display()))
+            }
+        }
+    }
+}
+
+fn lock_operations() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn normalize_proxy_url(proxy_url: &str) -> Result<String> {
+    let trimmed = proxy_url.trim();
+    if trimmed.is_empty() {
+        bail!("本地代理地址不能为空");
+    }
+    if trimmed
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
+        bail!("本地代理地址不能包含空白或控制字符");
+    }
+    let parsed = Url::parse(trimmed).context("本地代理地址不是有效的 URL")?;
+    if parsed.scheme() != "http" {
+        bail!("工具代理配置仅支持本地 HTTP 地址（http://主机:端口）");
+    }
+    if parsed.host_str().is_none() || parsed.port().is_none() {
+        bail!("本地代理地址必须包含主机和端口");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("本地代理地址不接受内嵌用户名或密码");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        bail!("本地代理地址不能包含查询串或片段");
+    }
+    if !parsed.path().is_empty() && parsed.path() != "/" {
+        bail!("本地代理地址不能包含路径");
+    }
+    Ok(trimmed.trim_end_matches('/').to_string())
+}
+
+fn read_config(path: &Path) -> Result<Option<String>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("无法读取配置文件 {}", path.display()));
+        }
+    };
+    let text = String::from_utf8(bytes)
+        .map_err(|_| anyhow!("配置文件不是有效的 UTF-8 文本: {}", path.display()))?;
+    Ok(Some(text))
+}
+
+fn snapshots_equal(left: &Option<String>, right: &Option<String>) -> bool {
+    left == right
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn write_text_config(path: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("无法创建配置目录 {}", parent.display()))?;
+    }
+    fs::write(path, content).with_context(|| format!("无法写入配置文件 {}", path.display()))
+}
+
+fn write_snapshot(path: &Path, snapshot: Option<&str>) -> Result<()> {
+    match snapshot {
+        Some(content) => write_text_config(path, content),
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => {
+                Err(error).with_context(|| format!("无法删除新建的配置文件 {}", path.display()))
+            }
+        },
+    }
+}
+
+fn rollback_error(path: &Path, before: Option<&str>, cause: anyhow::Error) -> anyhow::Error {
+    match write_snapshot(path, before) {
+        Ok(()) => cause.context(format!("操作未完成，已回滚 {}", path.display())),
+        Err(rollback) => anyhow!(
+            "操作失败且回滚 {} 失败：{cause:#}；回滚错误：{rollback:#}",
+            path.display()
+        ),
+    }
+}
+
+fn write_git_setting(path: &Path, key: &str, value: &str) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("无法创建 Git 配置目录 {}", parent.display()))?;
+    }
+    let mut command = Command::new("git");
+    command
+        .arg("config")
+        .arg("--file")
+        .arg(path)
+        .arg("--replace-all")
+        .arg(key)
+        .arg(value)
+        .stdin(Stdio::null());
+    hide_console(&mut command);
+    let output = command.output().map_err(|error| {
+        if error.kind() == ErrorKind::NotFound {
+            anyhow!("未检测到 git 命令，请先安装 Git 并加入 PATH，配置尚未修改")
+        } else {
+            anyhow!(error).context("无法启动 git config")
+        }
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        bail!(
+            "git config 写入 {key} 失败（退出码 {}）{}",
+            output
+                .status
+                .code()
+                .map_or_else(|| "unknown".to_string(), |code| code.to_string()),
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!("：{detail}")
+            }
+        );
+    }
+    Ok(())
+}
+
+fn hide_console(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW: keep helper processes from flashing a console behind the GUI.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
+fn split_line_ending(line: &str) -> (&str, &str) {
+    if let Some(content) = line.strip_suffix("\r\n") {
+        (content, "\r\n")
+    } else if let Some(content) = line.strip_suffix('\n') {
+        (content, "\n")
+    } else {
+        (line, "")
+    }
+}
+
+fn set_npmrc_proxy(original: &str, proxy_url: &str) -> String {
+    let eol = if original.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut seen = [false; NPM_KEYS.len()];
+    let mut output = String::with_capacity(original.len() + 128);
+
+    for line in original.split_inclusive('\n') {
+        let (content, ending) = split_line_ending(line);
+        let trimmed = content.trim_start();
+        let managed = if trimmed.starts_with('#') || trimmed.starts_with(';') {
+            None
+        } else {
+            content.split_once('=').and_then(|(key, _)| {
+                let key = key.trim().to_ascii_lowercase();
+                NPM_KEYS.iter().position(|candidate| *candidate == key)
+            })
+        };
+        if let Some(index) = managed {
+            // Keep one canonical entry and drop later duplicates so the last value
+            // cannot silently undo the proxy we write.
+            if !seen[index] {
+                output.push_str(NPM_KEYS[index]);
+                output.push('=');
+                output.push_str(proxy_url);
+                output.push_str(ending);
+                seen[index] = true;
+            }
+        } else {
+            output.push_str(line);
+        }
+    }
+
+    for (index, key) in NPM_KEYS.iter().enumerate() {
+        if !seen[index] {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push_str(eol);
+            }
+            output.push_str(key);
+            output.push('=');
+            output.push_str(proxy_url);
+            output.push_str(eol);
+        }
+    }
+    output
+}
+
+fn pip_key(content: &str) -> Option<&str> {
+    let trimmed = content.trim_start();
+    let delimiter = trimmed.find(|character| character == '=' || character == ':')?;
+    Some(trimmed[..delimiter].trim())
+}
+
+fn set_pip_proxy(original: &str, proxy_url: &str) -> String {
+    let eol = if original.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut output = String::with_capacity(original.len() + 128);
+    let mut section = String::new();
+    let mut inserted = false;
+    let mut saw_global = false;
+
+    for line in original.split_inclusive('\n') {
+        let (content, ending) = split_line_ending(line);
+        let trimmed = content.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            output.push_str(line);
+            if section == "global" && !saw_global {
+                saw_global = true;
+                if ending.is_empty() {
+                    output.push_str(eol);
+                }
+                output.push_str("proxy = ");
+                output.push_str(proxy_url);
+                output.push_str(eol);
+                inserted = true;
+            }
+            continue;
+        }
+
+        let is_comment = trimmed.starts_with('#') || trimmed.starts_with(';');
+        if section == "global"
+            && !is_comment
+            && pip_key(content).is_some_and(|key| key.eq_ignore_ascii_case("proxy"))
+        {
+            if !inserted {
+                output.push_str("proxy = ");
+                output.push_str(proxy_url);
+                if ending.is_empty() {
+                    output.push_str(eol);
+                } else {
+                    output.push_str(ending);
+                }
+                inserted = true;
+            }
+            continue;
+        }
+        output.push_str(line);
+    }
+
+    if !inserted {
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push_str(eol);
+        }
+        if !output.is_empty() {
+            output.push_str(eol);
+        }
+        output.push_str("[global]");
+        output.push_str(eol);
+        output.push_str("proxy = ");
+        output.push_str(proxy_url);
+        output.push_str(eol);
+    }
+    output
+}
+
+#[cfg(unix)]
+fn restrict_private_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn restrict_private_permissions(_path: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_root() -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = env::temp_dir().join(format!(
+            "ds-core-toolchain-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn manager_for(root: &Path) -> ToolchainManager {
+        ToolchainManager::with_paths(
+            root.join("app-home"),
+            ToolchainPaths {
+                git_config: root.join(".gitconfig"),
+                npmrc: root.join(".npmrc"),
+                pip_config: root.join("AppData").join("pip").join("pip.ini"),
+            },
+        )
+    }
+
+    fn write_file(path: &Path, content: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn npmrc_preserves_unrelated_entries_and_restores_exact_original() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::Npm).to_path_buf();
+        let original = "; keep this comment\r\nregistry=https://registry.npmjs.org/\r\nproxy=http://old.proxy:8080\r\n# proxy=commented\r\naudit=false\r\nproxy=http://duplicate:1\r\n";
+        write_file(&path, original);
+
+        let proxy = "http://127.0.0.1:45678";
+        manager.apply(Tool::Npm, proxy).unwrap();
+        let applied = fs::read_to_string(&path).unwrap();
+        assert!(applied.contains("proxy=http://127.0.0.1:45678\r\n"));
+        assert!(applied.contains("https-proxy=http://127.0.0.1:45678\r\n"));
+        assert!(applied.contains("registry=https://registry.npmjs.org/\r\n"));
+        assert!(applied.contains("# proxy=commented\r\n"));
+        assert!(!applied.contains("old.proxy"));
+        assert!(!applied.contains("duplicate:1"));
+        assert!(matches!(
+            manager.inspect(Tool::Npm).state,
+            ToolchainState::Applied
+        ));
+
+        manager.restore(Tool::Npm).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(manager.inspect(Tool::Npm).state, ToolchainState::NotApplied);
+        assert!(!manager.state_path(Tool::Npm).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pip_config_creates_missing_file_and_restore_removes_it() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::Pip).to_path_buf();
+        let proxy = "http://127.0.0.1:45679";
+
+        manager.apply(Tool::Pip, proxy).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[global]\nproxy = http://127.0.0.1:45679\n"
+        );
+        assert!(matches!(
+            manager.inspect(Tool::Pip).state,
+            ToolchainState::Applied
+        ));
+
+        manager.restore(Tool::Pip).unwrap();
+        assert!(!path.exists());
+        assert_eq!(manager.inspect(Tool::Pip).state, ToolchainState::NotApplied);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pip_config_only_touches_global_proxy_and_restores_exact_original() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::Pip).to_path_buf();
+        let original = "# pip config\r\n[global]\r\nindex-url = https://example.invalid/simple\r\nproxy = http://old.proxy:1\r\n\r\n[install]\r\nproxy = http://install-only:2\r\n";
+        write_file(&path, original);
+
+        manager.apply(Tool::Pip, "http://127.0.0.1:45680").unwrap();
+        let applied = fs::read_to_string(&path).unwrap();
+        assert!(applied.contains("[install]\r\nproxy = http://install-only:2\r\n"));
+        assert_eq!(applied.matches("proxy = http://127.0.0.1:45680").count(), 1);
+        assert!(!applied.contains("old.proxy"));
+        assert!(applied.contains("index-url = https://example.invalid/simple\r\n"));
+
+        manager.restore(Tool::Pip).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reapply_updates_proxy_but_restore_returns_to_first_snapshot() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::Npm).to_path_buf();
+
+        manager.apply(Tool::Npm, "http://127.0.0.1:45681").unwrap();
+        manager.apply(Tool::Npm, "http://127.0.0.1:45682").unwrap();
+        let applied = fs::read_to_string(&path).unwrap();
+        assert!(!applied.contains("45681"));
+        assert_eq!(applied.matches("45682").count(), 2);
+        let status = manager.inspect(Tool::Npm);
+        assert_eq!(status.state, ToolchainState::Applied);
+        assert_eq!(
+            status.applied_proxy.as_deref(),
+            Some("http://127.0.0.1:45682")
+        );
+
+        manager.restore(Tool::Npm).unwrap();
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn restore_refuses_to_overwrite_a_file_modified_after_apply() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::Npm).to_path_buf();
+        write_file(&path, "registry=https://registry.npmjs.org/\n");
+
+        manager.apply(Tool::Npm, "http://127.0.0.1:45683").unwrap();
+        let mut applied = fs::read_to_string(&path).unwrap();
+        applied.push_str("audit=false\n");
+        fs::write(&path, &applied).unwrap();
+        assert_eq!(manager.inspect(Tool::Npm).state, ToolchainState::Modified);
+
+        let error = manager.restore(Tool::Npm).unwrap_err();
+        assert!(format!("{error:#}").contains("已被修改"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), applied);
+        assert!(manager.state_path(Tool::Npm).exists());
+
+        let error = manager.apply(Tool::Npm, "http://127.0.0.1:45684").unwrap_err();
+        assert!(format!("{error:#}").contains("已被修改"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), applied);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn invalid_proxy_urls_are_rejected_without_touching_config() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::Npm).to_path_buf();
+        let original = "registry=https://registry.npmjs.org/\n";
+        write_file(&path, original);
+
+        for invalid in [
+            "",
+            "https://127.0.0.1:45685",
+            "http://127.0.0.1",
+            "http://user:secret@127.0.0.1:45685",
+            "http://127.0.0.1:45685\r\nproxy=http://evil.invalid:1",
+            "http://127.0.0.1:45685/path",
+        ] {
+            assert!(manager.apply(Tool::Npm, invalid).is_err(), "{invalid}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            assert_eq!(manager.inspect(Tool::Npm).state, ToolchainState::NotApplied);
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn corrupt_state_is_reported_and_never_overwritten() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let state_path = manager.state_path(Tool::Pip);
+        write_file(&state_path, "{ not valid json");
+
+        assert!(matches!(
+            manager.inspect(Tool::Pip).state,
+            ToolchainState::Invalid(_)
+        ));
+        assert!(manager.apply(Tool::Pip, "http://127.0.0.1:45686").is_err());
+        assert_eq!(fs::read_to_string(&state_path).unwrap(), "{ not valid json");
+        assert!(!manager.config_path(Tool::Pip).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn git_config_roundtrip_uses_an_isolated_file() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::Git).to_path_buf();
+        let original = "[user]\n\tname = Test User\n[http]\n\tsslVerify = true\n";
+        write_file(&path, original);
+
+        let proxy = "http://127.0.0.1:45687";
+        manager.apply(Tool::Git, proxy).unwrap();
+        let applied = fs::read_to_string(&path).unwrap();
+        assert!(applied.contains("sslVerify = true"));
+        assert!(applied.contains("name = Test User"));
+        assert_eq!(applied.matches(proxy).count(), 2);
+        let status = manager.inspect(Tool::Git);
+        assert_eq!(status.state, ToolchainState::Applied);
+        assert_eq!(status.applied_proxy.as_deref(), Some(proxy));
+
+        manager.restore(Tool::Git).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(!manager.state_path(Tool::Git).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+}
