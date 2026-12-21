@@ -1267,26 +1267,30 @@ impl DevSidecarApp {
                 for finding in &findings {
                     let (finding_fg, finding_bg) = match finding.kind {
                         RuleAuditKind::Shadowed => (MUTED, PANEL_ALT),
-                        RuleAuditKind::CatchAllInterception
-                        | RuleAuditKind::InsecureUpstream => (DANGER, DANGER_SOFT),
+                        RuleAuditKind::CatchAllInterception | RuleAuditKind::InsecureUpstream => {
+                            (DANGER, DANGER_SOFT)
+                        }
                     };
                     panel = panel.child(
                         div()
                             .flex()
                             .items_start()
                             .gap_2()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .child(pill(finding.kind.label(), finding_fg, finding_bg)),
-                            )
+                            .child(div().flex_none().child(pill(
+                                finding.kind.label(),
+                                finding_fg,
+                                finding_bg,
+                            )))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .text_sm()
                                     .text_color(rgb(TEXT_SOFT))
-                                    .child(format!("规则 `{}`：{}", finding.rule_id, finding.message)),
+                                    .child(format!(
+                                        "规则 `{}`：{}",
+                                        finding.rule_id, finding.message
+                                    )),
                             ),
                     );
                 }

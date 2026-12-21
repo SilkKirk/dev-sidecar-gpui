@@ -364,13 +364,7 @@ impl RuleSet {
                 });
             }
 
-            if matches!(
-                &rule.action,
-                Action::RewriteHost {
-                    insecure: true,
-                    ..
-                }
-            ) {
+            if matches!(&rule.action, Action::RewriteHost { insecure: true, .. }) {
                 findings.push(RuleAuditFinding {
                     rule_id: rule.id.clone(),
                     kind: RuleAuditKind::InsecureUpstream,
@@ -404,7 +398,9 @@ fn is_catch_all_host_pattern(pattern: &str) -> bool {
     if pattern.is_empty() {
         return false;
     }
-    let is_glob_only = pattern.chars().all(|character| matches!(character, '*' | '?'))
+    let is_glob_only = pattern
+        .chars()
+        .all(|character| matches!(character, '*' | '?'))
         && pattern.contains('*');
     is_glob_only
         || matches!(
@@ -710,7 +706,9 @@ mod tests {
 
     #[test]
     fn audit_flags_enabled_catch_all_interception_but_not_pass_or_disabled() {
-        for host in ["*", "**", "?*", "^.*$", "^.*", "^.+$", "^.+", "^(.+)$", "^(.*)$"] {
+        for host in [
+            "*", "**", "?*", "^.*$", "^.*", "^.+$", "^.+", "^(.+)$", "^(.*)$",
+        ] {
             let rule = sample_rule(
                 "broad",
                 host,
@@ -801,14 +799,24 @@ mod tests {
         let set = RuleSet::compile(&rules).unwrap();
         let findings = set.audit();
         assert_eq!(findings.len(), 2, "{findings:?}");
-        assert!(findings.iter().all(|finding| finding.kind == RuleAuditKind::Shadowed));
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.kind == RuleAuditKind::Shadowed)
+        );
         assert_eq!(findings[0].rule_id, "duplicate");
         assert!(findings[0].message.contains("`first`"));
         assert_eq!(findings[1].rule_id, "catch-all-path-duplicate");
         assert!(findings[1].message.contains("`catch-all-path`"));
 
-        assert_eq!(set.match_request("example.com", "/api/x").unwrap().id, "first");
-        assert_eq!(set.match_request("order.test", "/x").unwrap().id, "enabled-second");
+        assert_eq!(
+            set.match_request("example.com", "/api/x").unwrap().id,
+            "first"
+        );
+        assert_eq!(
+            set.match_request("order.test", "/x").unwrap().id,
+            "enabled-second"
+        );
         assert_eq!(
             set.match_request("other.test", "/").unwrap().id,
             "catch-all-path"
