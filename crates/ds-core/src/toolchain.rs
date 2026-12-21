@@ -400,6 +400,13 @@ impl ToolchainManager {
                 let legacy: LegacyToolStateV1 = serde_json::from_str(&text).with_context(|| {
                     format!("旧版工具配置快照不是有效的 v1 JSON: {}", path.display())
                 })?;
+                if legacy.version != LEGACY_STATE_VERSION {
+                    bail!(
+                        "旧版工具配置快照版本不一致: {}（期望 {}）",
+                        legacy.version,
+                        LEGACY_STATE_VERSION
+                    );
+                }
                 ToolState {
                     version: STATE_VERSION,
                     tool: legacy.tool,
