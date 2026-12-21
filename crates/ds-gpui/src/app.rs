@@ -496,9 +496,7 @@ impl DevSidecarApp {
             .into_iter()
             .find(|template| template.key == template_key)
         else {
-            self.notice = Some(Notice::error(format!(
-                "未找到规则模板：{template_key}"
-            )));
+            self.notice = Some(Notice::error(format!("未找到规则模板：{template_key}")));
             cx.notify();
             return;
         };
@@ -1322,9 +1320,7 @@ impl DevSidecarApp {
                     .child("模板仅包含本地静态 host、path 与动作定义，不联网、不执行脚本；添加后默认停用，不会自动改变正在运行的规则。启用前请阅读说明并确认第三方镜像风险。"),
             );
         for template in templates {
-            let present = template
-                .existing_rule(&rules)
-                .map(|rule| rule.id.clone());
+            let present = template.existing_rule(&rules).map(|rule| rule.id.clone());
             let action_label = template.rule.action_label();
             let (action_fg, action_bg) = action_colors(&template.rule.action);
             let key = template.key;
@@ -1378,9 +1374,7 @@ impl DevSidecarApp {
                         ),
                 );
             if let Some(existing_id) = present {
-                row = row.child(
-                    pill(format!("已存在 · {existing_id}"), MUTED, PANEL).flex_none(),
-                );
+                row = row.child(pill(format!("已存在 · {existing_id}"), MUTED, PANEL).flex_none());
             } else {
                 row = row.child(
                     button("添加模板", ButtonKind::Secondary)

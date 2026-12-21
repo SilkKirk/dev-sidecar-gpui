@@ -1512,7 +1512,9 @@ mod tests {
         assert!(release.existing_rule(&[]).is_none());
         let existing = vec![release.rule.clone()];
         assert_eq!(
-            release.existing_rule(&existing).map(|rule| rule.id.as_str()),
+            release
+                .existing_rule(&existing)
+                .map(|rule| rule.id.as_str()),
             Some(release.key)
         );
         let added = release.instantiate(&existing);
