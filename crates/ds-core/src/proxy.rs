@@ -1534,16 +1534,22 @@ mod tests {
             .build()
             .unwrap();
         let response = runtime.block_on(async move {
-            let tcp = tokio::net::TcpStream::from_std(client).unwrap();
-            let server_name = ServerName::try_from("origin.test".to_string()).unwrap();
-            let mut tls = connector.connect(server_name, tcp).await.unwrap();
-            tls.write_all(b"GET /hello HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n")
+            tokio::time::timeout(Duration::from_secs(12), async move {
+                let tcp = tokio::net::TcpStream::from_std(client).unwrap();
+                let server_name = ServerName::try_from("origin.test".to_string()).unwrap();
+                let mut tls = connector.connect(server_name, tcp).await.unwrap();
+                tls.write_all(
+                    b"GET /hello HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n",
+                )
                 .await
                 .unwrap();
-            tls.flush().await.unwrap();
-            let mut response = Vec::new();
-            tls.read_to_end(&mut response).await.unwrap();
-            String::from_utf8_lossy(&response).to_string()
+                tls.flush().await.unwrap();
+                let mut response = Vec::new();
+                tls.read_to_end(&mut response).await.unwrap();
+                String::from_utf8_lossy(&response).to_string()
+            })
+            .await
+            .expect("HTTPS MITM 测试在 12 秒内未完成")
         });
         assert!(response.contains("hello from tls"), "{response}");
         origin_thread.join().unwrap();

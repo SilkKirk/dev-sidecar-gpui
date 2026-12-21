@@ -10,6 +10,12 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 json5.workspace = true
+# json5 0.4 uses pest. pest 2.9.1+ added a native stack guard that falsely
+# reports "stack limit reached" on Windows debug test threads, so keep the
+# parser on the last compatible 2.8.x release until json5 is updated.
+pest = "=2.8.8"
+pest_derive = "=2.8.8"
+pest_generator = "=2.8.8"
 chrono = { version = "0.4", features = ["clock"] }
 httparse = "1"
 rcgen = { version = "0.14.12", features = ["ring", "pem", "x509-parser"] }
