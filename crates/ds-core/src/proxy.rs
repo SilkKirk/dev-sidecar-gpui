@@ -1532,10 +1532,7 @@ where
         match upstream.read(&mut buffer).await {
             Ok(0) => {
                 if let Err(error) = client.write_all(b"0\r\n\r\n").await {
-                    return Err((
-                        written,
-                        format!("向客户端写入 chunked 终止块失败: {error}"),
-                    ));
+                    return Err((written, format!("向客户端写入 chunked 终止块失败: {error}")));
                 }
                 written = written.saturating_add(5);
                 return Ok(written);
@@ -4181,7 +4178,8 @@ mod tests {
     #[test]
     fn close_delimited_response_reframing_streams_chunks_and_terminates() {
         body_test_runtime().block_on(async {
-            let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
+            let head =
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
             let bodies = [
                 b"".as_slice(),
                 b"hello close-delimited world".as_slice(),
@@ -4256,14 +4254,10 @@ mod tests {
                 position: 0,
             };
             let (mut client_writer, mut client_reader) = tokio::io::duplex(1024);
-            let (written, message) = write_reframed_chunked_response_body(
-                &mut client_writer,
-                &mut upstream,
-                head,
-                b"",
-            )
-            .await
-            .unwrap_err();
+            let (written, message) =
+                write_reframed_chunked_response_body(&mut client_writer, &mut upstream, head, b"")
+                    .await
+                    .unwrap_err();
             assert!(message.contains("读取上游无长度响应体失败"), "{message}");
             drop(client_writer);
             let mut output = Vec::new();
