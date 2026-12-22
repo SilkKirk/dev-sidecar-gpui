@@ -20,7 +20,7 @@ pub mod toolchain;
 pub use autostart::{
     AutostartPlan, AutostartRegistry, AutostartState, apply as apply_autostart, classify,
     command_line, is_supported as autostart_supported, plan as plan_autostart,
-    state as autostart_state,
+    registry as autostart_registry, state as autostart_state,
 };
 pub use ca::{CaPaths, CertificateAuthority};
 pub use config::{Config, ConfigStore, ServerConfig, SystemProxyConfig, default_home};

@@ -14,10 +14,9 @@ use ds_core::{
     ExitDecision, ExitGuardState, ImportFindingKind, ImportOutcome, Outcome, RepairPlan, Rule,
     RuleAuditKind, RuleSet, RunningProxy, Stats, StatsSnapshot, Tool, ToolchainManager,
     ToolchainState, ToolchainStatus, apply_autostart, apply_decision, apply_plan,
-    block_after_failure, blocked_message, command_line, convert_rule_text, default_home,
-    is_supported as autostart_supported, plan_autostart, plan_from_finding,
-    registry as autostart_registry, rule_templates, run_github_diagnostics_blocking, system_proxy,
-    undo_plan,
+    autostart_registry, autostart_supported, block_after_failure, blocked_message, command_line,
+    convert_rule_text, default_home, plan_autostart, plan_from_finding, rule_templates,
+    run_github_diagnostics_blocking, system_proxy, undo_plan,
 };
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement, PathPromptOptions, Render,
