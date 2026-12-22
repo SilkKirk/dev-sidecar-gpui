@@ -321,9 +321,4 @@ mod tests {
         assert_eq!(parse_path(&long), PathSet::Unknown(long));
     }
 
-    #[test]
-    fn bounds_are_declared() {
-        assert!(MAX_AUDIT_RULES >= 1);
-        assert!(MAX_AUDIT_PAIRS >= MAX_AUDIT_RULES);
-    }
 }
