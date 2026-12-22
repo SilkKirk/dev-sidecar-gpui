@@ -21,6 +21,11 @@ pub struct Config {
     pub server: ServerConfig,
     #[serde(default)]
     pub system_proxy: SystemProxyConfig,
+    /// Whether the application registers a per-user run-at-login entry.
+    /// Stored so the UI reflects the intended state; the actual registry entry
+    /// is written only when the user explicitly toggles it.
+    #[serde(default)]
+    pub autostart: bool,
     #[serde(default)]
     pub rules: Vec<Rule>,
 }

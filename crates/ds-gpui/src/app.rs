@@ -9,13 +9,15 @@ use std::{
 };
 
 use ds_core::{
-    Action, CertificateAuthority, CheckStatus, Config, ConfigStore, DIAGNOSTIC_PORT,
+    Action, AutostartPlan, CertificateAuthority, CheckStatus, Config, ConfigStore, DIAGNOSTIC_PORT,
     DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage, DiagnosticStageKind, DiagnosticsOptions,
     ExitDecision, ExitGuardState, ImportFindingKind, ImportOutcome, Outcome, RepairPlan, Rule,
     RuleAuditKind, RuleSet, RunningProxy, Stats, StatsSnapshot, Tool, ToolchainManager,
-    ToolchainState, ToolchainStatus, apply_decision, apply_plan, block_after_failure,
-    blocked_message, convert_rule_text, default_home, plan_from_finding, rule_templates,
-    run_github_diagnostics_blocking, system_proxy, undo_plan,
+    ToolchainState, ToolchainStatus, apply_autostart, apply_decision, apply_plan,
+    block_after_failure, blocked_message, command_line, convert_rule_text, default_home,
+    is_supported as autostart_supported, plan_autostart, plan_from_finding,
+    registry as autostart_registry, rule_templates, run_github_diagnostics_blocking, system_proxy,
+    undo_plan,
 };
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement, PathPromptOptions, Render,
@@ -949,6 +951,68 @@ impl DevSidecarApp {
             )),
             Err(error) => Notice::error(format!("保存设置失败：{error:#}")),
         });
+        cx.notify();
+    }
+
+    /// Toggle the per-user run-at-login entry. The registry write is explicit
+    /// and only made after computing the desired command line; a mismatched
+    /// existing entry is reported rather than silently overwritten.
+    fn toggle_autostart(&mut self, cx: &mut Context<Self>) {
+        if !autostart_supported() {
+            self.notice = Some(Notice::error("当前平台不支持开机自启（仅 Windows 用户级 Run 项）"));
+            cx.notify();
+            return;
+        }
+        let exe = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(error) => {
+                self.notice = Some(Notice::error(format!("无法获取当前可执行文件路径：{error}")));
+                cx.notify();
+                return;
+            }
+        };
+        let exe_display = exe.to_string_lossy().to_string();
+        let desired = match command_line(&exe_display, &[]) {
+            Ok(line) => line,
+            Err(error) => {
+                self.notice = Some(Notice::error(format!("无法构造自启命令：{error:#}")));
+                cx.notify();
+                return;
+            }
+        };
+        let registry = autostart_registry();
+        let current = match ds_core::AutostartRegistry::read(&registry) {
+            Ok(value) => value,
+            Err(error) => {
+                self.notice = Some(Notice::error(format!("读取自启项失败：{error:#}")));
+                cx.notify();
+                return;
+            }
+        };
+        let want_enabled = !self.config.autostart;
+        let plan = plan_autostart(current.as_deref(), &desired, want_enabled);
+        if let AutostartPlan::Overwrite { existing } = &plan {
+            self.notice = Some(Notice::error(format!(
+                "已存在指向其他路径的自启项（当前：{existing}），为避免覆盖，未自动修改；请先在系统设置中移除旧项"
+            )));
+            cx.notify();
+            return;
+        }
+        match apply_autostart(&registry, &plan, &desired) {
+            Ok(()) => {
+                self.config.autostart = want_enabled;
+                self.notice = Some(match self.store.save(&self.config) {
+                    Ok(()) => Notice::ok(format!(
+                        "开机自启已{}",
+                        if want_enabled { "开启" } else { "关闭" }
+                    )),
+                    Err(error) => Notice::error(format!("自启已修改，但保存配置失败：{error:#}")),
+                });
+            }
+            Err(error) => {
+                self.notice = Some(Notice::error(format!("修改开机自启失败：{error:#}")));
+            }
+        }
         cx.notify();
     }
 
@@ -2711,6 +2775,14 @@ impl DevSidecarApp {
                 false,
                 "toggle-auto-system-proxy",
                 cx.listener(|this, _, _, cx| this.toggle_auto_system_proxy(cx)),
+            ))
+            .child(setting_toggle_row(
+                "开机自启",
+                "仅写入当前用户 Run 项（无管理员权限）；开启后登录系统时自动启动本应用。",
+                self.config.autostart,
+                !autostart_supported(),
+                "toggle-autostart",
+                cx.listener(|this, _, _, cx| this.toggle_autostart(cx)),
             ));
         if running {
             settings = settings.child(

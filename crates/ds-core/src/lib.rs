@@ -3,6 +3,7 @@
 //! The crate deliberately contains no GPUI code: rules, certificate handling,
 //! proxying and traffic statistics can be tested headlessly.
 
+pub mod autostart;
 pub mod ca;
 pub mod config;
 pub mod diagnostics;
@@ -16,6 +17,11 @@ pub mod stats;
 pub mod system_proxy;
 pub mod toolchain;
 
+pub use autostart::{
+    AutostartPlan, AutostartRegistry, AutostartState, apply as apply_autostart, classify,
+    command_line, is_supported as autostart_supported, plan as plan_autostart,
+    state as autostart_state,
+};
 pub use ca::{CaPaths, CertificateAuthority};
 pub use config::{Config, ConfigStore, ServerConfig, SystemProxyConfig, default_home};
 pub use diagnostics::{
