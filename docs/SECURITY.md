@@ -98,8 +98,18 @@ Windows 上应用通过 HKCU `Internet Settings` 写入 `ProxyEnable`、`ProxySe
 - 普通 HTTP 转发以及命中规则的 HTTPS 解密请求都执行相同的请求体规则。`max_request_body_bytes`（默认 32 MiB）限制解码后的实际正文；`Transfer-Encoding: chunked` 在流式读取每个分块时检查累计字节数，超限立即返回 400，不连接上游、不把超限数据继续转发。
 - 为降低请求走私/歧义风险，同时出现 `Transfer-Encoding: chunked` 与 `Content-Length` 时直接拒绝；只有一个精确的 `chunked` 编码才接受，其他未知/多层编码拒绝；冲突的 `Content-Length` 拒绝。分块长度仅接受 ASCII 十六进制，数据块后必须紧跟 CRLF，长度行/trailer 长度和提前 EOF 都有显式上限或错误。
 - 分块扩展只用于解析边界，内容被忽略；trailer 会被有界读取但不转发。上游请求移除 `Transfer-Encoding`、`Trailer`、`Expect` 和原 `Content-Length`，再按解码后的字节数重写 `Content-Length` 并附上正文，避免上游按错误帧长解释。
-- 请求体整块缓冲在内存中，最坏约为每个并发转发连接 32 MiB（另加有限解析开销）。本应用仍无速率限制、并发上限或流量配额，不要在不可信网络开放监听端口（见顶部威胁模型）。响应体不会因请求支持 chunked 而整体缓冲，仍从上游流式复制到客户端；chunked 响应复用路径只保留有界的长度行/trailer 计数，close-delimited 重分帧路径每次仅读取最多 16 KiB 并立即编码写出，不整体缓存响应正文。
+- 默认 `server.stream_request_body = false` 时，请求体整块缓冲在内存中，最坏约为每个并发转发连接 32 MiB（另加有限解析开销）。本应用仍无速率限制、并发上限或流量配额，不要在不可信网络开放监听端口（见顶部威胁模型）。响应体不会因请求支持 chunked 而整体缓冲，仍从上游流式复制到客户端；chunked 响应复用路径只保留有界的长度行/trailer 计数，close-delimited 重分帧路径每次仅读取最多 16 KiB 并立即编码写出，不整体缓存响应正文。
 - `Expect: 100-continue` 仅在请求将被转发且确实有正文帧时先向客户端发送中间 100 响应；畸形或超限请求在读取阶段失败并记录为失败请求，不会到达上游。诊断模块的 chunked 响应读取上限独立且更小，不能用于代理请求。
+
+## 可选请求体流式转发边界（`server.stream_request_body`）
+
+`server.stream_request_body` 默认 false，需用户显式开启并在下次启动代理时生效；开启后仍不放宽证书校验、头限制或 `max_request_body_bytes`。
+
+- 首版仅对将被转发（不是本地 Redirect/Block/Mock，也不是 WebSocket）且具有已知正数 `Content-Length` 的请求启用流式。`Content-Length > max_request_body_bytes`、重复/冲突/非法长度、非法 `Transfer-Encoding`、TE 与 CL 共存等 framing 错误仍在上游建连前按 400/Failed 拒绝。`Transfer-Encoding: chunked`（含 trailer）、`Content-Length: 0` 与无体请求继续既有有界整块缓冲路径，本增量没有流式化 chunked。
+- 流式路径不再把正文整块驻留内存：先按统一构造器发送上游头（移除原逐跳头与原 framing 头，重建单个等于声明长度的 `Content-Length`，强制上游 `Connection: close`，再应用静态 `request_headers` 编辑），随后把已随请求头读到的 `rest`（最多声明长度）以及后续正文按每次最多 16 KiB 从客户端读取并写入上游。始终只发送声明的字节数，多余字节不转发。每次客户端读取、上游写入/flush 与等待响应都受 `default_timeout_ms` 限制；未增加独立总上传计时器。
+- `Expect: 100-continue` 仍由代理向客户端回本地 100 后读取正文，不向上游发送 `Expect`；其他 Expect 不承诺支持。流式请求始终 `Connection: close`，不取用/放回上游池、不自动重试、不启用客户端 keep-alive；响应头编辑与响应体按非复用/关闭路径流式处理。
+- 风险：客户端可以慢速发送正文，从而按每次至少一个字节/超时时间拉长单次上传，但声明长度仍受 `max_request_body_bytes` 上限；应用仍无并发/速率配额。检测到流式正文错误时可能已有部分字节发给上游且无法撤回，因此代理立即丢弃上游连接、尽量向客户端写 400/502/504 并关闭，不重试也不放池；一次请求只记录一条 `TrafficRecord`。上游可能已观察到不完整请求的部分正文；应用协议必须自行保证不能依据不完整上传产生副作用。该功能仅在可信网络中使用，不构成公网加固上传网关。
+- 测试只使用回环 socket/内存通道，不访问公网；必须证明客户端尚未发完后半正文时上游已收到前半、`Expect: 100-continue`、请求头编辑、Content-Length framing、上限前拒绝和 chunked 继续缓冲。
 
 ## `rewrite_host` 头编辑的信任边界
 

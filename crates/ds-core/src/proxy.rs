@@ -70,6 +70,7 @@ struct ProxyOptions {
     timeout_ms: u64,
     max_request_body_bytes: usize,
     max_header_bytes: usize,
+    stream_request_body: bool,
 }
 
 const UPSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -195,6 +196,7 @@ impl RunningProxy {
             timeout_ms: config.server.default_timeout_ms,
             max_request_body_bytes: config.server.max_request_body_bytes,
             max_header_bytes: config.server.max_header_bytes,
+            stream_request_body: config.server.stream_request_body,
         };
         let runtime_state = Arc::new(ProxyRuntime {
             rules: rules.clone(),
@@ -784,6 +786,136 @@ async fn send_upstream_request(
     }
 }
 
+/// Stream a fixed-length client body to an upstream connection.
+///
+/// The outbound head already carries the original Content-Length (after
+/// protected headers were stripped/rebuilt), and exactly that many bytes are
+/// relayed in bounded chunks. The entire body is never buffered; each client
+/// read and upstream write is bounded by `timeout_duration`. Streaming
+/// requests never use the upstream pool or automatic retry.
+#[allow(clippy::too_many_arguments)]
+async fn send_streaming_upstream_request<S>(
+    upstream: &mut Box<dyn IoStream>,
+    outbound_head: &[u8],
+    client: &mut S,
+    initial_body: &[u8],
+    body_length: usize,
+    timeout_duration: Duration,
+    upstream_host: &str,
+    upstream_port: u16,
+    first: &mut [u8],
+) -> std::result::Result<usize, (String, u16, &'static str)>
+where
+    S: AsyncRead + Unpin,
+{
+    match timeout(timeout_duration, upstream.write_all(outbound_head)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            return Err((format!("向上游发送请求失败: {error}"), 502, "Bad Gateway"));
+        }
+        Err(_) => {
+            return Err((
+                format!("向上游发送请求超时: {upstream_host}:{upstream_port}"),
+                504,
+                "Gateway Timeout",
+            ));
+        }
+    }
+    match timeout(timeout_duration, upstream.flush()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            return Err((format!("刷新上游连接失败: {error}"), 502, "Bad Gateway"));
+        }
+        Err(_) => {
+            return Err((
+                format!("刷新上游连接超时: {upstream_host}:{upstream_port}"),
+                504,
+                "Gateway Timeout",
+            ));
+        }
+    }
+
+    let mut remaining = body_length;
+    let initial_take = initial_body.len().min(remaining);
+    if initial_take > 0 {
+        match timeout(
+            timeout_duration,
+            upstream.write_all(&initial_body[..initial_take]),
+        )
+        .await
+        {
+            Ok(Ok(())) => remaining -= initial_take,
+            Ok(Err(error)) => {
+                return Err((format!("向上游发送请求体失败: {error}"), 502, "Bad Gateway"));
+            }
+            Err(_) => {
+                return Err((
+                    format!("向上游发送请求体超时: {upstream_host}:{upstream_port}"),
+                    504,
+                    "Gateway Timeout",
+                ));
+            }
+        }
+    }
+    let mut buffer = [0u8; 16 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(buffer.len());
+        let read = match timeout(timeout_duration, client.read(&mut buffer[..want])).await {
+            Ok(Ok(0)) => return Err(("请求体提前结束".to_string(), 400, "Bad Request")),
+            Ok(Ok(read)) => read,
+            Ok(Err(error)) => {
+                return Err((format!("读取客户端请求体失败: {error}"), 400, "Bad Request"));
+            }
+            Err(_) => {
+                return Err((
+                    format!(
+                        "等待客户端请求体超时（{} ms）",
+                        timeout_duration.as_millis()
+                    ),
+                    400,
+                    "Bad Request",
+                ));
+            }
+        };
+        match timeout(timeout_duration, upstream.write_all(&buffer[..read])).await {
+            Ok(Ok(())) => remaining -= read,
+            Ok(Err(error)) => {
+                return Err((format!("向上游发送请求体失败: {error}"), 502, "Bad Gateway"));
+            }
+            Err(_) => {
+                return Err((
+                    format!("向上游发送请求体超时: {upstream_host}:{upstream_port}"),
+                    504,
+                    "Gateway Timeout",
+                ));
+            }
+        }
+    }
+    match timeout(timeout_duration, upstream.flush()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            return Err((format!("刷新上游请求体失败: {error}"), 502, "Bad Gateway"));
+        }
+        Err(_) => {
+            return Err((
+                format!("刷新上游请求体超时: {upstream_host}:{upstream_port}"),
+                504,
+                "Gateway Timeout",
+            ));
+        }
+    }
+    match timeout(timeout_duration, upstream.read(first)).await {
+        Ok(Ok(0)) => Err(("上游返回了空响应".to_string(), 502, "Bad Gateway")),
+        Ok(Ok(read)) => Ok(read),
+        Ok(Err(error)) => Err((format!("读取上游响应失败: {error}"), 502, "Bad Gateway")),
+        Err(_) => Err((
+            format!("等待上游响应超时: {upstream_host}:{upstream_port}"),
+            504,
+            "Gateway Timeout",
+        )),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_http_exchange<S>(
     stream: &mut S,
@@ -997,6 +1129,16 @@ where
     }
 
     let websocket_upgrade = is_websocket_upgrade(head);
+    let streaming_length = if !websocket_upgrade && state.options.stream_request_body {
+        // Invalid framing falls back to read_request_body so the existing
+        // 400 path validates and reports it before any upstream connection.
+        plan_streaming_request_body(head, state.options.max_request_body_bytes)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let mut streaming_upload: Option<(usize, Vec<u8>)> = None;
     let (body, pending_upgrade_bytes) = if websocket_upgrade {
         (
             BufferedRequestBody {
@@ -1004,6 +1146,50 @@ where
                 had_body_framing: false,
             },
             rest,
+        )
+    } else if let Some(length) = streaming_length {
+        if request_expects_continue(head) {
+            let sent = async {
+                stream
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    .await
+                    .context("向客户端发送 100 Continue 失败")?;
+                stream.flush().await.context("刷新 100 Continue 失败")
+            }
+            .await;
+            if let Err(error) = sent {
+                let message = format!("{error:#}");
+                let _ = write_simple_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &text_headers(),
+                    message.as_bytes(),
+                )
+                .await;
+                record_traffic(
+                    &state.stats,
+                    &method,
+                    &target.host,
+                    &log_path,
+                    &action_label,
+                    Outcome::Failed,
+                    rule_id,
+                    Some(400),
+                    started,
+                    message.len() as u64,
+                    Some(message),
+                );
+                return Ok(());
+            }
+        }
+        streaming_upload = Some((length, rest));
+        (
+            BufferedRequestBody {
+                bytes: Vec::new(),
+                had_body_framing: true,
+            },
+            Vec::new(),
         )
     } else {
         let body = match read_request_body(stream, head, rest, state.options.max_request_body_bytes)
@@ -1077,15 +1263,27 @@ where
     } else {
         UpstreamConnectionMode::Close
     };
-    let outbound = build_upstream_request(
-        head,
-        &target,
-        &upstream_host,
-        upstream_port,
-        &body,
-        &request_header_edits,
-        connection_mode,
-    );
+    let outbound = if let Some((body_length, _)) = &streaming_upload {
+        build_streaming_upstream_request_head(
+            head,
+            &target,
+            &upstream_host,
+            upstream_port,
+            &request_header_edits,
+            connection_mode,
+            *body_length,
+        )
+    } else {
+        build_upstream_request(
+            head,
+            &target,
+            &upstream_host,
+            upstream_port,
+            &body,
+            &request_header_edits,
+            connection_mode,
+        )
+    };
     let mut pooled = if upstream_pool_request_eligible {
         state.upstream_pool.take(&upstream_key, Instant::now())
     } else {
@@ -1129,17 +1327,32 @@ where
                 }
             },
         };
-        match send_upstream_request(
-            &mut candidate,
-            &outbound,
-            &pending_upgrade_bytes,
-            timeout_duration,
-            &upstream_host,
-            upstream_port,
-            &mut first,
-        )
-        .await
-        {
+        let send_result = if let Some((body_length, initial_body)) = streaming_upload.as_mut() {
+            send_streaming_upstream_request(
+                &mut candidate,
+                &outbound,
+                stream,
+                initial_body,
+                *body_length,
+                timeout_duration,
+                &upstream_host,
+                upstream_port,
+                &mut first,
+            )
+            .await
+        } else {
+            send_upstream_request(
+                &mut candidate,
+                &outbound,
+                &pending_upgrade_bytes,
+                timeout_duration,
+                &upstream_host,
+                upstream_port,
+                &mut first,
+            )
+            .await
+        };
+        match send_result {
             Ok(first_len) => break (candidate, first_len),
             Err((message, status, reason)) => {
                 drop(candidate);
@@ -2236,9 +2449,50 @@ fn build_upstream_request(
     header_edits: &BTreeMap<String, Option<String>>,
     connection_mode: UpstreamConnectionMode,
 ) -> Vec<u8> {
+    let mut outbound = build_upstream_request_head(
+        head,
+        target,
+        upstream_host,
+        upstream_port,
+        header_edits,
+        connection_mode,
+        body.had_body_framing.then_some(body.bytes.len()),
+    );
+    outbound.extend_from_slice(&body.bytes);
+    outbound
+}
+
+fn build_streaming_upstream_request_head(
+    head: &ParsedHead,
+    target: &RequestTarget,
+    upstream_host: &str,
+    upstream_port: u16,
+    header_edits: &BTreeMap<String, Option<String>>,
+    connection_mode: UpstreamConnectionMode,
+    body_length: usize,
+) -> Vec<u8> {
+    build_upstream_request_head(
+        head,
+        target,
+        upstream_host,
+        upstream_port,
+        header_edits,
+        connection_mode,
+        Some(body_length),
+    )
+}
+
+fn build_upstream_request_head(
+    head: &ParsedHead,
+    target: &RequestTarget,
+    upstream_host: &str,
+    upstream_port: u16,
+    header_edits: &BTreeMap<String, Option<String>>,
+    connection_mode: UpstreamConnectionMode,
+    body_length: Option<usize>,
+) -> Vec<u8> {
     let host_header = host_header_value(upstream_host, upstream_port, &target.scheme);
-    let body_bytes = &body.bytes;
-    let mut outbound = Vec::with_capacity(512 + body_bytes.len());
+    let mut outbound = Vec::with_capacity(512 + body_length.unwrap_or(0));
     outbound.extend_from_slice(format!("{} {} HTTP/1.1\r\n", head.method, target.path).as_bytes());
     for (name, value) in &head.headers {
         let lower = name.to_ascii_lowercase();
@@ -2274,8 +2528,8 @@ fn build_upstream_request(
     outbound.extend_from_slice(
         format!("Host: {host_header}\r\nConnection: {connection}\r\n").as_bytes(),
     );
-    if body.had_body_framing {
-        outbound.extend_from_slice(format!("Content-Length: {}\r\n", body_bytes.len()).as_bytes());
+    if let Some(body_length) = body_length {
+        outbound.extend_from_slice(format!("Content-Length: {body_length}\r\n").as_bytes());
     }
     for (name, value) in header_edits {
         if let Some(value) = value {
@@ -2283,7 +2537,6 @@ fn build_upstream_request(
         }
     }
     outbound.extend_from_slice(b"\r\n");
-    outbound.extend_from_slice(body_bytes);
     outbound
 }
 
@@ -2454,6 +2707,59 @@ fn host_header_value(host: &str, port: u16, scheme: &str) -> String {
     } else {
         format!("{host}:{port}")
     }
+}
+
+/// Decide whether an opt-in streaming upload can handle this request.
+///
+/// The first streaming increment intentionally supports only a known positive
+/// Content-Length. Chunked bodies (including trailers), absent bodies and
+/// zero-length bodies keep the existing bounded buffering path. Invalid
+/// framing returns an error so the caller preserves the existing 400 response
+/// without opening an upstream connection.
+fn plan_streaming_request_body(head: &ParsedHead, max_body: usize) -> Result<Option<usize>> {
+    let encodings = head
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"))
+        .flat_map(|(_, value)| value.split(','))
+        .map(|token| token.trim().to_ascii_lowercase())
+        .filter(|token| !token.is_empty())
+        .collect::<Vec<_>>();
+    let chunked = if encodings.is_empty() || encodings.iter().all(|encoding| encoding == "identity")
+    {
+        false
+    } else if encodings.len() == 1 && encodings[0] == "chunked" {
+        true
+    } else {
+        bail!(
+            "仅支持 Transfer-Encoding: chunked（收到：{}）",
+            encodings.join(", ")
+        );
+    };
+    if chunked {
+        if head
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        {
+            bail!("请求不能同时使用 Transfer-Encoding: chunked 与 Content-Length");
+        }
+        return Ok(None);
+    }
+    match request_content_length(head)? {
+        Some(length) if length > 0 => {
+            if length > max_body {
+                bail!("请求体 {length} 字节超过上限 {max_body}");
+            }
+            Ok(Some(length))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn request_expects_continue(head: &ParsedHead) -> bool {
+    head.header("expect")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("100-continue"))
 }
 
 async fn read_request_body<S>(
@@ -6407,6 +6713,247 @@ mod tests {
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.total, 2);
         assert_eq!(snapshot.forwarded, 2);
+        assert_eq!(snapshot.failed, 0);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn streaming_request_body_plan_only_accepts_positive_fixed_content_length_within_limit() {
+        fn request(headers: &[(&str, &str)]) -> ParsedHead {
+            ParsedHead {
+                method: "POST".into(),
+                target: "/upload".into(),
+                headers: headers
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect(),
+                http11: true,
+            }
+        }
+        assert_eq!(
+            plan_streaming_request_body(&request(&[("Content-Length", "5")]), 10).unwrap(),
+            Some(5)
+        );
+        assert_eq!(
+            plan_streaming_request_body(&request(&[("Content-Length", "10")]), 10).unwrap(),
+            Some(10)
+        );
+        assert!(plan_streaming_request_body(&request(&[("Content-Length", "11")]), 10).is_err());
+        assert_eq!(
+            plan_streaming_request_body(&request(&[]), 10).unwrap(),
+            None
+        );
+        assert_eq!(
+            plan_streaming_request_body(&request(&[("Content-Length", "0")]), 10).unwrap(),
+            None
+        );
+        assert_eq!(
+            plan_streaming_request_body(&request(&[("Transfer-Encoding", "chunked")]), 10).unwrap(),
+            None
+        );
+        assert!(
+            plan_streaming_request_body(
+                &request(&[("Transfer-Encoding", "chunked"), ("Content-Length", "5"),]),
+                10
+            )
+            .is_err()
+        );
+        assert!(plan_streaming_request_body(&request(&[("Content-Length", "1, 1")]), 10).is_err());
+        assert_eq!(
+            plan_streaming_request_body(
+                &request(&[("Transfer-Encoding", "identity"), ("Content-Length", "5")]),
+                10
+            )
+            .unwrap(),
+            Some(5)
+        );
+    }
+
+    fn read_test_origin_head_and_extra(socket: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+        let mut received = Vec::new();
+        let mut buffer = [0u8; 1024];
+        let head_end = loop {
+            if let Some(end) = header_end(&received) {
+                break end;
+            }
+            let read = socket.read(&mut buffer).unwrap();
+            assert!(read > 0, "origin closed before receiving request headers");
+            received.extend_from_slice(&buffer[..read]);
+        };
+        let head = String::from_utf8(received[..head_end].to_vec()).unwrap();
+        (head, received[head_end..].to_vec())
+    }
+
+    #[test]
+    fn fixed_length_request_body_streams_before_client_finishes_and_applies_header_edits() {
+        let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let (first_half_tx, first_half_rx) = std::sync::mpsc::channel();
+        let origin_thread = thread::spawn(move || {
+            let (mut socket, _) = origin.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let (head, mut body) = read_test_origin_head_and_extra(&mut socket);
+            let mut buffer = [0u8; 1024];
+            while body.len() < 5 {
+                let read = socket.read(&mut buffer).unwrap();
+                assert!(read > 0, "origin closed before first body half");
+                body.extend_from_slice(&buffer[..read]);
+            }
+            first_half_tx.send(()).unwrap();
+            while body.len() < 10 {
+                let read = socket.read(&mut buffer).unwrap();
+                assert!(read > 0, "origin closed before second body half");
+                body.extend_from_slice(&buffer[..read]);
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+            socket.flush().unwrap();
+            (head, String::from_utf8(body[..10].to_vec()).unwrap())
+        });
+
+        let mut config = test_config(vec![rule(
+            "stream-fixed-upload",
+            "origin.test",
+            ".*",
+            Action::RewriteHost {
+                host: "127.0.0.1".into(),
+                port: Some(origin_port),
+                sni: None,
+                insecure: false,
+                request_headers: BTreeMap::from([("X-Added".to_string(), Some("yes".to_string()))]),
+                response_headers: BTreeMap::new(),
+            },
+        )]);
+        config.server.stream_request_body = true;
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        let mut client = std::net::TcpStream::connect(proxy.local_addr()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        client
+            .write_all(
+                b"POST http://origin.test/upload HTTP/1.1\r\nHost: origin.test\r\nConnection: keep-alive\r\nContent-Length: 10\r\n\r\nhello",
+            )
+            .unwrap();
+        client.flush().unwrap();
+        // The origin must observe the first half while the client is still
+        // holding the second half. A buffering proxy would time out here.
+        first_half_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("origin did not receive streamed first body half");
+        client.write_all(b"world").unwrap();
+        client.flush().unwrap();
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        let response = String::from_utf8(response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(response.ends_with("\r\n\r\nok"), "{response}");
+        let (head, body) = origin_thread.join().unwrap();
+        assert!(head.starts_with("POST /upload HTTP/1.1\r\n"), "{head}");
+        assert!(head.contains("\r\nContent-Length: 10\r\n"), "{head}");
+        assert!(head.contains("\r\nConnection: close\r\n"), "{head}");
+        assert!(head.contains("\r\nX-Added: yes\r\n"), "{head}");
+        assert!(!head.contains("\r\nTransfer-Encoding:"), "{head}");
+        assert_eq!(body, "helloworld");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.forwarded, 1);
+        assert_eq!(snapshot.failed, 0);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn streamed_fixed_body_with_expect_sends_local_100_and_strips_expect_upstream() {
+        let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_thread = thread::spawn(move || {
+            let (mut socket, _) = origin.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let (head, mut body) = read_test_origin_head_and_extra(&mut socket);
+            let mut buffer = [0u8; 1024];
+            while body.len() < 5 {
+                let read = socket.read(&mut buffer).unwrap();
+                assert!(read > 0, "origin closed before request body");
+                body.extend_from_slice(&buffer[..read]);
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+            socket.flush().unwrap();
+            (head, String::from_utf8(body[..5].to_vec()).unwrap())
+        });
+        let mut config = test_config(vec![rule(
+            "stream-expect-upload",
+            "origin.test",
+            ".*",
+            Action::RewriteHost {
+                host: "127.0.0.1".into(),
+                port: Some(origin_port),
+                sni: None,
+                insecure: false,
+                request_headers: BTreeMap::new(),
+                response_headers: BTreeMap::new(),
+            },
+        )]);
+        config.server.stream_request_body = true;
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        let mut client = std::net::TcpStream::connect(proxy.local_addr()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        client
+            .write_all(
+                b"POST http://origin.test/expect HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n",
+            )
+            .unwrap();
+        client.flush().unwrap();
+        let mut interim = Vec::new();
+        let mut byte = [0u8; 1];
+        while !interim.ends_with(b"\r\n\r\n") {
+            client.read_exact(&mut byte).unwrap();
+            interim.push(byte[0]);
+        }
+        assert_eq!(interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+        client.write_all(b"hello").unwrap();
+        client.flush().unwrap();
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        let response = String::from_utf8(response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(response.ends_with("\r\n\r\nok"), "{response}");
+        let (head, body) = origin_thread.join().unwrap();
+        assert!(head.starts_with("POST /expect HTTP/1.1\r\n"), "{head}");
+        assert!(head.contains("\r\nContent-Length: 5\r\n"), "{head}");
+        assert!(!head.to_ascii_lowercase().contains("\r\nexpect:"), "{head}");
+        assert_eq!(body, "hello");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.forwarded, 1);
         assert_eq!(snapshot.failed, 0);
         let _ = fs::remove_dir_all(home);
     }

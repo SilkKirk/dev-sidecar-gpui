@@ -7,7 +7,8 @@
     "verify_upstream_tls": true,
     "default_timeout_ms": 20000,
     "max_request_body_bytes": 33554432,
-    "max_header_bytes": 65536
+    "max_header_bytes": 65536,
+    "stream_request_body": false
   },
   "system_proxy": {
     "auto_enable": true,
