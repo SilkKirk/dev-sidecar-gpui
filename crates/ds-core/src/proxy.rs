@@ -1195,9 +1195,7 @@ where
     } else {
         None
     };
-    let response_prefix: &[u8] = collected_response
-        .as_deref()
-        .unwrap_or(&first[..first_len]);
+    let response_prefix: &[u8] = collected_response.as_deref().unwrap_or(&first[..first_len]);
     let upstream_status = parse_status_code(response_prefix);
 
     // Forwarded responses normally stay close-delimited because upstream gets Connection: close.
@@ -2130,18 +2128,10 @@ where
             match response.parse(&buffer[..end]) {
                 Ok(httparse::Status::Complete(parsed)) if parsed == end => return Ok(buffer),
                 Ok(_) => {
-                    return Err((
-                        "上游响应头不完整".to_string(),
-                        502,
-                        "Bad Gateway",
-                    ));
+                    return Err(("上游响应头不完整".to_string(), 502, "Bad Gateway"));
                 }
                 Err(error) => {
-                    return Err((
-                        format!("解析上游响应头失败: {error}"),
-                        502,
-                        "Bad Gateway",
-                    ));
+                    return Err((format!("解析上游响应头失败: {error}"), 502, "Bad Gateway"));
                 }
             }
         }
@@ -2163,26 +2153,15 @@ where
         }
         match timeout(remaining, upstream.read(&mut chunk)).await {
             Ok(Ok(0)) => {
-                return Err((
-                    "上游在响应头完成前关闭连接".to_string(),
-                    502,
-                    "Bad Gateway",
-                ));
+                return Err(("上游在响应头完成前关闭连接".to_string(), 502, "Bad Gateway"));
             }
             Ok(Ok(read)) => buffer.extend_from_slice(&chunk[..read]),
             Ok(Err(error)) => {
-                return Err((
-                    format!("读取上游响应头失败: {error}"),
-                    502,
-                    "Bad Gateway",
-                ));
+                return Err((format!("读取上游响应头失败: {error}"), 502, "Bad Gateway"));
             }
             Err(_) => {
                 return Err((
-                    format!(
-                        "等待上游响应头超时（{} ms）",
-                        read_timeout.as_millis()
-                    ),
+                    format!("等待上游响应头超时（{} ms）", read_timeout.as_millis()),
                     504,
                     "Gateway Timeout",
                 ));
