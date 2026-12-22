@@ -1339,12 +1339,17 @@ where
         let body_prefix = &response_prefix[head_end..];
         let relay = match mode {
             UpstreamPoolResponseMode::FixedLength(body_len) => {
-                write_fixed_response_body(stream, &mut upstream, &client_head, body_prefix, body_len)
-                    .await
+                write_fixed_response_body(
+                    stream,
+                    &mut upstream,
+                    &client_head,
+                    body_prefix,
+                    body_len,
+                )
+                .await
             }
             UpstreamPoolResponseMode::Chunked => {
-                write_chunked_response_body(stream, &mut upstream, &client_head, body_prefix)
-                    .await
+                write_chunked_response_body(stream, &mut upstream, &client_head, body_prefix).await
             }
             UpstreamPoolResponseMode::HeadNoBody => {
                 let clean = body_prefix.is_empty();
@@ -1755,10 +1760,7 @@ fn head_response_allows_upstream_pooling(raw_head: &[u8]) -> bool {
 /// HEAD never has a message body even if Content-Length describes the
 /// corresponding GET; its caller must only pool when no extra bytes were
 /// already read past the response head.
-fn upstream_pool_response_mode(
-    method: &str,
-    raw_head: &[u8],
-) -> Option<UpstreamPoolResponseMode> {
+fn upstream_pool_response_mode(method: &str, raw_head: &[u8]) -> Option<UpstreamPoolResponseMode> {
     if !response_allows_upstream_keep_alive(raw_head) {
         return None;
     }
@@ -6026,10 +6028,7 @@ mod tests {
                 "{method}"
             );
         }
-        assert!(!request_allows_upstream_pool(
-            &head("GET", true, &[]),
-            true
-        ));
+        assert!(!request_allows_upstream_pool(&head("GET", true, &[]), true));
         for headers in [
             [("Content-Length", "0")],
             [("content-length", "4")],
@@ -6058,7 +6057,10 @@ mod tests {
             Some(UpstreamPoolResponseMode::Chunked)
         );
         assert_eq!(
-            upstream_pool_response_mode("GET", b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n\r\n"),
+            upstream_pool_response_mode(
+                "GET",
+                b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n\r\n"
+            ),
             None
         );
         assert_eq!(
@@ -6075,7 +6077,8 @@ mod tests {
             ),
             None
         );
-        let head_response = b"HTTP/1.1 200 OK\r\nContent-Length: 123\r\nConnection: keep-alive\r\n\r\n";
+        let head_response =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 123\r\nConnection: keep-alive\r\n\r\n";
         assert_eq!(
             upstream_pool_response_mode("HEAD", head_response),
             Some(UpstreamPoolResponseMode::HeadNoBody)
@@ -6152,10 +6155,7 @@ mod tests {
             );
             assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
             assert_eq!(response.matches("Connection:").count(), 1, "{response}");
-            assert!(
-                response.contains("\r\nConnection: close\r\n"),
-                "{response}"
-            );
+            assert!(response.contains("\r\nConnection: close\r\n"), "{response}");
             assert!(response.ends_with(&format!("\r\n\r\n{body}")), "{response}");
         }
         let requests = origin_thread.join().unwrap();
@@ -6394,10 +6394,7 @@ mod tests {
         assert!(requests[1].starts_with("GET /with-body HTTP/1.1\r\n"));
         assert!(requests[1].ends_with("\r\n\r\ndata"));
         for request in &requests {
-            assert!(
-                request.contains("\r\nConnection: close\r\n"),
-                "{request}"
-            );
+            assert!(request.contains("\r\nConnection: close\r\n"), "{request}");
             assert!(
                 !request.contains("\r\nConnection: keep-alive\r\n"),
                 "{request}"
