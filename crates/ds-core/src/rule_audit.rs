@@ -251,8 +251,8 @@ pub fn compare_rules(earlier: &Rule, later: &Rule) -> OverlapVerdict {
     // `^/api/.*$` vs `/api/.*` are equivalent in practice and flagging them
     // would flood the audit with non-actionable hints. Only host regexes get a
     // "needs review" hint, and only when the paths are provable and overlapping.
-    let unknown_path = matches!(path_a, PathSet::Unknown(_))
-        || matches!(path_b, PathSet::Unknown(_));
+    let unknown_path =
+        matches!(path_a, PathSet::Unknown(_)) || matches!(path_b, PathSet::Unknown(_));
     if unknown_path {
         return OverlapVerdict::NoFinding;
     }
@@ -293,7 +293,10 @@ mod tests {
         assert_eq!(parse_host("Example.com"), parse_host("example.com"));
         assert_eq!(parse_host("*"), HostSet::Any);
         assert_eq!(parse_host("^.*$"), HostSet::Any);
-        assert_eq!(parse_host("^example\\.com$"), HostSet::Unknown("^example\\.com$".into()));
+        assert_eq!(
+            parse_host("^example\\.com$"),
+            HostSet::Unknown("^example\\.com$".into())
+        );
         assert!(parse_host("*").contains(&parse_host("example.com")));
         assert!(parse_host("*.example.com").contains(&parse_host("a.example.com")));
         assert!(!parse_host("example.com").contains(&parse_host("*.example.com")));
@@ -315,7 +318,10 @@ mod tests {
     #[test]
     fn unreachable_partial_disjoint_and_review_are_distinguished() {
         assert_eq!(
-            compare_rules(&rule("a", "example.com", "/api"), &rule("b", "example.com", "/api")),
+            compare_rules(
+                &rule("a", "example.com", "/api"),
+                &rule("b", "example.com", "/api")
+            ),
             OverlapVerdict::Unreachable
         );
         assert_eq!(
@@ -323,26 +329,41 @@ mod tests {
             OverlapVerdict::Unreachable
         );
         assert_eq!(
-            compare_rules(&rule("a", "example.com", "/api"), &rule("b", "example.com", "/api/v1")),
+            compare_rules(
+                &rule("a", "example.com", "/api"),
+                &rule("b", "example.com", "/api/v1")
+            ),
             OverlapVerdict::Unreachable
         );
         assert_eq!(
-            compare_rules(&rule("a", "example.com", "^/api"), &rule("b", "example.com", "^/api/v1")),
+            compare_rules(
+                &rule("a", "example.com", "^/api"),
+                &rule("b", "example.com", "^/api/v1")
+            ),
             OverlapVerdict::Unreachable
         );
         assert_eq!(
-            compare_rules(&rule("a", "example.com", "/api"), &rule("b", "example.com", "/other")),
+            compare_rules(
+                &rule("a", "example.com", "/api"),
+                &rule("b", "example.com", "/other")
+            ),
             OverlapVerdict::NoFinding
         );
         assert_eq!(
-            compare_rules(&rule("a", "example.com", "/api"), &rule("b", "other.test", "/api")),
+            compare_rules(
+                &rule("a", "example.com", "/api"),
+                &rule("b", "other.test", "/api")
+            ),
             OverlapVerdict::NoFinding
         );
         // Genuine partial overlap: prefix `/api` vs prefix `/api/v1` is a
         // containment, but prefix `/api/v` vs prefix `/api/v1` overlaps
         // without either containing the other.
         assert_eq!(
-            compare_rules(&rule("a", "example.com", "^/api/v"), &rule("b", "example.com", "^/api/v1")),
+            compare_rules(
+                &rule("a", "example.com", "^/api/v"),
+                &rule("b", "example.com", "^/api/v1")
+            ),
             OverlapVerdict::Unreachable
         );
         // Two different prefixes where neither contains the other: `^/api` and
@@ -350,13 +371,19 @@ mod tests {
         // A real partial overlap needs a prefix vs an unanchored substring
         // where the substring is not contained in the prefix.
         assert_eq!(
-            compare_rules(&rule("a", "example.com", "^/api"), &rule("b", "example.com", "v1")),
+            compare_rules(
+                &rule("a", "example.com", "^/api"),
+                &rule("b", "example.com", "v1")
+            ),
             OverlapVerdict::PartialOverlap
         );
         // NeedsReview requires a provable path intersection; an unknown host
         // with identical provable paths qualifies.
         assert_eq!(
-            compare_rules(&rule("a", "^ex.*\\.com$", "/api"), &rule("b", "example.com", "/api")),
+            compare_rules(
+                &rule("a", "^ex.*\\.com$", "/api"),
+                &rule("b", "example.com", "/api")
+            ),
             OverlapVerdict::NeedsReview
         );
     }
@@ -365,8 +392,16 @@ mod tests {
     fn default_github_rules_have_no_shared_token() {
         assert_eq!(
             compare_rules(
-                &rule("release", "github.com", "^/[^/]+/[^/]+/releases/download/.+"),
-                &rule("archive", "github.com", "^/[^/]+/[^/]+/archive/.+\\.(zip|tar\\.gz)$"),
+                &rule(
+                    "release",
+                    "github.com",
+                    "^/[^/]+/[^/]+/releases/download/.+"
+                ),
+                &rule(
+                    "archive",
+                    "github.com",
+                    "^/[^/]+/[^/]+/archive/.+\\.(zip|tar\\.gz)$"
+                ),
             ),
             OverlapVerdict::NoFinding
         );
@@ -377,5 +412,4 @@ mod tests {
         let long = "a".repeat(super::MAX_PATH_PATTERN_LEN + 1);
         assert_eq!(parse_path(&long), PathSet::Unknown(long));
     }
-
 }
