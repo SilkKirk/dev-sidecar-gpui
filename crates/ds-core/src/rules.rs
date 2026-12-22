@@ -252,13 +252,14 @@ impl RuleTemplate {
     /// Create a disabled copy with a unique id that does not collide with `rules`.
     pub fn instantiate(&self, rules: &[Rule]) -> Rule {
         let mut rule = self.rule.clone();
-        rule.id = unique_template_rule_id(&self.rule.id, rules);
+        rule.id = unique_rule_id(&self.rule.id, rules);
         rule.enabled = false;
         rule
     }
 }
 
-fn unique_template_rule_id(base: &str, rules: &[Rule]) -> String {
+/// Return `base` if unused, otherwise append `-2`, `-3`, ... until unique.
+pub fn unique_rule_id(base: &str, rules: &[Rule]) -> String {
     if !rules.iter().any(|rule| rule.id == base) {
         return base.to_string();
     }

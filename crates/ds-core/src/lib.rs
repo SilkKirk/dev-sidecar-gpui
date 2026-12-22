@@ -7,6 +7,7 @@ pub mod ca;
 pub mod config;
 pub mod diagnostics;
 pub mod proxy;
+pub mod rule_import;
 pub mod rules;
 pub mod stats;
 pub mod system_proxy;
@@ -20,6 +21,10 @@ pub use diagnostics::{
     run_github_diagnostics_blocking,
 };
 pub use proxy::RunningProxy;
+pub use rule_import::{
+    ImportFinding, ImportFindingKind, ImportOutcome, MAX_IMPORT_BYTES, MAX_IMPORT_RULES,
+    convert_rule_text,
+};
 pub use rules::{
     Action, Rule, RuleAuditFinding, RuleAuditKind, RuleSet, RuleTemplate, rule_templates,
 };

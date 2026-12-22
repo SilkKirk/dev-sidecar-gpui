@@ -11,13 +11,15 @@ use std::{
 use ds_core::{
     Action, CertificateAuthority, CheckStatus, Config, ConfigStore, DIAGNOSTIC_PORT,
     DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage, DiagnosticStageKind, DiagnosticsOptions,
+    ImportFindingKind, ImportOutcome,
     Outcome, Rule, RuleAuditKind, RuleSet, RunningProxy, Stats, StatsSnapshot, Tool,
-    ToolchainManager, ToolchainState, ToolchainStatus, default_home, rule_templates,
+    ToolchainManager, ToolchainState, ToolchainStatus, convert_rule_text, default_home,
+    rule_templates,
     run_github_diagnostics_blocking, system_proxy,
 };
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, ParentElement, Render, SharedString, Styled,
-    Window, div, prelude::*, px, rgb,
+    AnyElement, Context, FontWeight, IntoElement, ParentElement, PathPromptOptions, Render,
+    SharedString, Styled, Window, div, prelude::*, px, rgb,
 };
 
 use crate::theme::*;
@@ -114,6 +116,8 @@ pub struct DevSidecarApp {
     diagnostics_slot: Arc<Mutex<Option<DiagnosticReport>>>,
     diagnostics_running: bool,
     diagnostics_report: Option<DiagnosticReport>,
+    import_report: Option<ImportOutcome>,
+    import_error: Option<String>,
 }
 
 impl DevSidecarApp {
@@ -206,6 +210,8 @@ impl DevSidecarApp {
             diagnostics_slot,
             diagnostics_running: false,
             diagnostics_report: None,
+            import_report: None,
+            import_error: None,
         }
     }
 
@@ -549,6 +555,149 @@ impl DevSidecarApp {
                 ""
             }
         )));
+        cx.notify();
+    }
+
+    /// Convert pasted/clipboard JSON5 text into a read-only preview. Nothing is
+    /// written to config until the user explicitly confirms.
+    fn preview_import_text(&mut self, text: String, cx: &mut Context<Self>) {
+        if text.is_empty() {
+            self.import_report = None;
+            self.import_error = Some("剪贴板为空或没有可读文本".to_string());
+            cx.notify();
+            return;
+        }
+        match convert_rule_text(&text, &self.config.rules) {
+            Ok(outcome) => {
+                self.import_error = None;
+                self.import_report = Some(outcome);
+                let accepted = self
+                    .import_report
+                    .as_ref()
+                    .map(|outcome| outcome.accepted_count())
+                    .unwrap_or(0);
+                self.notice = Some(Notice::ok(format!(
+                    "导入预览已生成：{accepted} 条规则可添加（均为停用）。请检查后再点击应用"
+                )));
+            }
+            Err(error) => {
+                self.import_report = None;
+                self.import_error = Some(format!("{error:#}"));
+                self.notice = Some(Notice::error(format!("导入预览失败：{error:#}")));
+            }
+        }
+        cx.notify();
+    }
+
+    fn import_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        let text = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        self.preview_import_text(text, cx);
+    }
+
+    fn import_from_file(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择本地 JSON5 规则文件".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            match receiver.await {
+                Ok(Ok(Some(paths))) => {
+                    let text = paths
+                        .first()
+                        .and_then(|path| std::fs::read_to_string(path).ok());
+                    match text {
+                        Some(text) => {
+                            this.update(cx, |this, cx| this.preview_import_text(text, cx))
+                                .ok();
+                        }
+                        None => {
+                            this.update(cx, |this, cx| {
+                                this.import_error = Some("无法读取所选文件".to_string());
+                                this.notice = Some(Notice::error("无法读取所选文件"));
+                                cx.notify();
+                            })
+                            .ok();
+                        }
+                    }
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => {
+                    this.update(cx, |this, cx| {
+                        this.import_error = Some(format!("选择文件失败: {error}"));
+                        this.notice = Some(Notice::error(format!("选择文件失败: {error}")));
+                        cx.notify();
+                    })
+                    .ok();
+                }
+                Err(error) => {
+                    this.update(cx, |this, cx| {
+                        this.import_error = Some(format!("文件选择通道关闭: {error}"));
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Apply the reviewed import preview. All rules are disabled; compile,
+    /// hot-reload and save failures roll back the in-memory config.
+    fn apply_import(&mut self, cx: &mut Context<Self>) {
+        let Some(outcome) = self.import_report.clone() else {
+            self.notice = Some(Notice::error("请先生成导入预览"));
+            cx.notify();
+            return;
+        };
+        if outcome.rules.is_empty() {
+            self.notice = Some(Notice::error("预览中没有可添加的规则"));
+            cx.notify();
+            return;
+        }
+        let added = outcome.rules.len();
+        let previous_len = self.config.rules.len();
+        self.config.rules.extend(outcome.rules);
+
+        if let Err(error) = RuleSet::compile(&self.config.rules) {
+            self.config.rules.truncate(previous_len);
+            self.notice = Some(Notice::error(format!("导入规则编译失败，已回滚：{error:#}")));
+            cx.notify();
+            return;
+        }
+        if let Some(proxy) = &self.running
+            && let Err(error) = proxy.reload_rules(&self.config)
+        {
+            self.config.rules.truncate(previous_len);
+            let _ = proxy.reload_rules(&self.config);
+            self.notice = Some(Notice::error(format!("导入规则热更新失败，已回滚：{error:#}")));
+            cx.notify();
+            return;
+        }
+        if let Err(error) = self.store.save(&self.config) {
+            self.config.rules.truncate(previous_len);
+            if let Some(proxy) = &self.running {
+                let _ = proxy.reload_rules(&self.config);
+            }
+            self.notice = Some(Notice::error(format!("导入规则保存失败，已回滚：{error:#}")));
+            cx.notify();
+            return;
+        }
+        self.import_report = None;
+        self.import_error = None;
+        self.notice = Some(Notice::ok(format!(
+            "已添加 {added} 条导入规则（均默认停用）；请逐条审查后再启用"
+        )));
+        cx.notify();
+    }
+
+    fn clear_import(&mut self, cx: &mut Context<Self>) {
+        self.import_report = None;
+        self.import_error = None;
         cx.notify();
     }
 
@@ -1389,6 +1538,142 @@ impl DevSidecarApp {
             template_panel = template_panel.child(row);
         }
         root = root.child(template_panel);
+
+        // Local JSON5 rule import: read-only preview, explicit apply.
+        let mut import_panel = div()
+            .w_full()
+            .rounded_xl()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT))
+                            .child("导入本地 JSON5 规则"),
+                    )
+                    .child(pill("仅本地 · 不联网", BLUE, BLUE_SOFT)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("从本地文件或剪贴板读取上游 JSON5 的 server.intercepts，静态转换为停用规则。脚本、SNI 改写、关闭证书校验、动态占位符及未知字段一律拒绝，不会执行脚本或联网。确认前不会写入配置。"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        button("从本地文件读取", ButtonKind::Secondary)
+                            .id("rule-import-file")
+                            .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| this.import_from_file(cx))),
+                    )
+                    .child(
+                        button("从剪贴板读取", ButtonKind::Secondary)
+                            .id("rule-import-clipboard")
+                            .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| this.import_from_clipboard(cx))),
+                    ),
+            );
+        if let Some(error) = &self.import_error {
+            import_panel = import_panel.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(DANGER))
+                    .child(format!("导入失败：{error}")),
+            );
+        }
+        if let Some(outcome) = &self.import_report {
+            import_panel = import_panel
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(format!(
+                            "预览：可添加 {} 条停用规则，拒绝 {} 条。",
+                            outcome.accepted_count(),
+                            outcome.rejected_count()
+                        )),
+                );
+            for finding in &outcome.findings {
+                let (tone_fg, tone_bg) = match finding.kind {
+                    ImportFindingKind::Accepted => (ACCENT, ACCENT_SOFT),
+                    ImportFindingKind::Rejected => (DANGER, DANGER_SOFT),
+                    ImportFindingKind::Skipped => (MUTED, PANEL_ALT),
+                };
+                let label = finding.kind.label();
+                let detail = if finding.path.is_empty() {
+                    finding.subject.clone()
+                } else {
+                    format!("{} · {}", finding.subject, finding.path)
+                };
+                import_panel = import_panel.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .p_2()
+                        .rounded_md()
+                        .bg(rgb(PANEL_ALT))
+                        .child(pill(label, tone_fg, tone_bg).flex_none())
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(TEXT_SOFT))
+                                        .child(detail),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child(finding.reason.clone()),
+                                ),
+                        ),
+                );
+            }
+            import_panel = import_panel.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        button("应用导入", ButtonKind::Primary)
+                            .id("rule-import-apply")
+                            .hover(|style| style.bg(rgb(ACCENT_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| this.apply_import(cx))),
+                    )
+                    .child(
+                        button("清除预览", ButtonKind::Secondary)
+                            .id("rule-import-clear")
+                            .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| this.clear_import(cx))),
+                    ),
+            );
+        }
+        root = root.child(import_panel);
         if let Ok(set) = RuleSet::compile(&rules) {
             let findings = set.audit();
             if !findings.is_empty() {
