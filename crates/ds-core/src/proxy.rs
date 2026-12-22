@@ -2760,6 +2760,11 @@ fn plan_streaming_request_body(
     }
 }
 
+fn request_expects_continue(head: &ParsedHead) -> bool {
+    head.header("expect")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("100-continue"))
+}
+
 async fn read_request_body<S>(
     stream: &mut S,
     head: &ParsedHead,
