@@ -37,12 +37,13 @@
 - **开发工具代理配置**：在“开发工具”页显式把 Git、npm、pip 的用户级配置指向本地代理；保存原文快照，可手动恢复，停止代理或退出应用时只自动清除本地代理键。不关闭 TLS 校验，不写环境变量；包源切换是另一组显式按钮（见下条）。
 - **npm / pip 包源预设**：在“开发工具”页为 npm 选择官方 registry 或 npmmirror 镜像，为 pip 选择官方 PyPI 或清华镜像；只接受 HTTPS，显式点击切换。包源作为显式持久设置，停止代理或退出应用后仍保留，直到点击“恢复应用前配置”才与代理快照一起整体还原。卡片还只读显示当前文件中的包源（即使不是本应用应用），并隐藏其中内嵌凭据、查询串和片段。不写环境变量或工具信任库。
 - **GitHub 分层网络诊断**：在“网络诊断”页按需检查系统 DNS、DoH A 记录、候选 IP 的 TCP 连接延迟、TLS 握手与 HTTP 响应；只读、固定目标、不自动改 DNS 或路由，也不写入流量日志。
+- **自动 DNS 优选与用户态上游路由（opt-in）**：在“网络诊断”页对固定 GitHub 白名单目标做 DoH/系统 DNS 候选测速；只有用户显式开启并点击“应用最快 IP”后，代理才对未改写的主站/资源目标使用已通过可信 TLS 校验的 IP，保留原 Host/SNI 与证书校验，失败时淘汰并回退系统 DNS。默认关闭，不改系统 DNS/hosts；自动刷新默认关闭，仅在显式开启且代理运行时按有界间隔刷新已应用路由。
 - **原生桌面界面**：总览、代理规则、流量日志、证书中心、系统与设置、开发工具、网络诊断、关于与迁移八个页面。
 - **CI 交付**：GitHub Actions 上完成 `cargo fmt`、`clippy -D warnings`、`cargo test --workspace`、release 构建，并上传 Windows 可执行文件与解析后的 `Cargo.lock`。
 
 ### 尚未迁移
 
-上游的自动 DNS 优选与路由、远程配置同步、脚本注入、npm 镜像环境变量自动化、xget/free-eye 等扩展插件、P2P 共享、ECH、macOS/Linux 自动系统代理、托盘、自启动和自动更新尚未实现。普通 HTTP 转发仍是 HTTP/1.1，请求体整块缓冲而非流式转发，未实现响应解压或 HTTP/2/HTTP/3。上游连接复用目前仅限符合客户端复用条件、非 WebSocket 且完整读取无多余字节的 HTTP/1.1 持久定长或 chunked 响应（有界空闲池）；close-delimited 上游连接及不符合条件或非 GET 请求仍每请求新连接并关闭，未实现广谱上游连接池或跨协议复用。客户端侧顺序 keep-alive 支持本地成功 GET、上述单一定长 Content-Length 的转发 GET、恰有一个 Transfer-Encoding: chunked 且首读含完整头的转发 GET，以及首读含完整 HTTP/1.1 头、无 Content-Length 且无 Transfer-Encoding 的 close-delimited 转发 GET（重新分帧为 chunked）；响应头跨首读分块、HTTP/1.0 等不符合条件的转发响应仍关闭，且不支持流水线。升级后的 WebSocket 连接可双向持续通信，但握手仍限定 HTTP/1.1 `Upgrade`，不支持 HTTP/2 Extended CONNECT。`Transfer-Encoding` 仅支持 `chunked`，其他传输编码会被明确拒绝。头改写仅支持 `rewrite_host` 的静态键值，不含模板、脚本或动态变量。详见[迁移说明](docs/MIGRATION.md)的[后续完整开发计划](docs/MIGRATION.md#后续完整开发计划)，其中列出所有未迁移项的优先级、验收标准、设计门与当前不实施项。
+远程配置同步、脚本注入、npm 镜像环境变量自动化、xget/free-eye 等扩展插件、P2P 共享、ECH、macOS/Linux 自动系统代理、托盘和自动更新尚未实现。普通 HTTP 转发仍是 HTTP/1.1，请求体整块缓冲而非流式转发，未实现响应解压或 HTTP/2/HTTP/3。上游连接复用目前仅限符合客户端复用条件、非 WebSocket 且完整读取无多余字节的 HTTP/1.1 持久定长或 chunked 响应（有界空闲池）；close-delimited 上游连接及不符合条件或非 GET 请求仍每请求新连接并关闭，未实现广谱上游连接池或跨协议复用。客户端侧顺序 keep-alive 支持本地成功 GET、上述单一定长 Content-Length 的转发 GET、恰有一个 Transfer-Encoding: chunked 且首读含完整头的转发 GET，以及首读含完整 HTTP/1.1 头、无 Content-Length 且无 Transfer-Encoding 的 close-delimited 转发 GET（重新分帧为 chunked）；响应头跨首读分块、HTTP/1.0 等不符合条件的转发响应仍关闭，且不支持流水线。升级后的 WebSocket 连接可双向持续通信，但握手仍限定 HTTP/1.1 `Upgrade`，不支持 HTTP/2 Extended CONNECT。`Transfer-Encoding` 仅支持 `chunked`，其他传输编码会被明确拒绝。头改写仅支持 `rewrite_host` 的静态键值，不含模板、脚本或动态变量。详见[迁移说明](docs/MIGRATION.md)的[后续完整开发计划](docs/MIGRATION.md#后续完整开发计划)，其中列出所有未迁移项的优先级、验收标准、设计门与当前不实施项。
 
 ## 界面
 
@@ -180,6 +181,12 @@
 ### GitHub 连通性诊断
 
 打开**网络诊断**页并点击“开始 GitHub 诊断”，应用会在后台线程依次检查固定目标 `github.com:443`：系统 DNS 解析、DoH A 记录（地区优先：阿里云 `dns.alidns.com` → DNSPod `doh.pub` → 360 `doh.360.cn`，随后国际回退 `dns.google` → `cloudflare-dns.com`，任一成功即停止）、候选 IP 的 TCP 连接延迟（去重并优先 IPv4，最多 4 个）、最快可达地址的 TLS 握手（校验证书）以及 `HEAD /` 的 HTTP 响应。结果只保存在本次运行内存中，不写入 `traffic.jsonl`、不携带本地规则/Cookie/查询串，也不会自动修改 DNS、系统代理、规则或上游路由。完整边界见[配置参考](docs/CONFIGURATION.md#网络诊断只读)。
+
+### 自动 DNS 优选与用户态上游路由
+
+“网络诊断”页下方的“DNS 优选与用户态路由”默认关闭。点击“测速”会按固定白名单（`github.com`、`api.github.com`、`github.githubassets.com`、`avatars.githubusercontent.com`、`raw.githubusercontent.com`、`objects.githubusercontent.com`、`codeload.github.com`）分别解析系统 DNS 与 DoH 候选，并对最多 4 个去重、IPv4 优先的候选逐个做 TCP 与可信 TLS 校验。测速缓存只在本次进程内存保留 30 分钟，不写入 `traffic.jsonl`。
+
+打开“启用 DNS 路由”后点击“应用最快 IP”，只有 TLS 验证成功且未过期的目标才会进入内存路由表。代理连接原始白名单目标时改用该 IP，但仍发送原 Host/SNI 并按原主机名校验证书；被 `rewrite_host` 改写后的目标不受影响。连接失败、超时或上游 TLS/证书失败会淘汰该 IP 并透明回退一次系统 DNS；“恢复系统 DNS”只清空内存路由，不修改 Windows DNS。默认不会在启动或后台自动探测；只有显式打开“自动刷新”且代理运行时才按配置间隔刷新缓存和已应用路由。完整边界见[安全说明](docs/SECURITY.md#dns-优选与用户态上游路由dns_routing)。
 
 ## 本地源码与 GitHub 构建
 
