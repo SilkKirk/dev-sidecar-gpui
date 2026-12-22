@@ -217,7 +217,8 @@ pub async fn probe_target(target: &str, timeout_duration: Duration) -> Result<Ta
     for address in selected {
         candidates.push(probe_candidate(address, canonical, timeout_duration, &connector).await);
     }
-    let fastest = best_verified_candidate(&candidates);
+    let fastest = best_verified_candidate(&candidates)
+        .map(|candidate| (candidate.address, candidate.tls_latency_ms));
     Ok(TargetProbeReport {
         target: canonical.to_string(),
         port: ROUTING_PORT,
@@ -226,8 +227,8 @@ pub async fn probe_target(target: &str, timeout_duration: Duration) -> Result<Ta
         system_dns,
         doh,
         candidates,
-        fastest_verified: fastest.map(|candidate| candidate.address),
-        fastest_tls_latency_ms: fastest.and_then(|candidate| candidate.tls_latency_ms),
+        fastest_verified: fastest.map(|(address, _)| address),
+        fastest_tls_latency_ms: fastest.and_then(|(_, latency_ms)| latency_ms),
     })
 }
 

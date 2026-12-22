@@ -31,6 +31,7 @@
   version: 1,
   server: { /* ... */ },
   system_proxy: { /* ... */ },
+  dns_routing: { /* ... */ },
   rules: [ /* ... */ ],
 }
 ```
@@ -46,6 +47,29 @@
 | `default_timeout_ms` | `20000` | 上游 TCP 连接、TLS 握手、首次读取响应头的超时（毫秒）。 |
 | `max_request_body_bytes` | `33554432` | 单请求体上限（32 MiB）。 |
 | `max_header_bytes` | `65536` | 请求头上限（64 KiB）。 |
+
+### `dns_routing`
+
+默认关闭的显式 opt-in 配置；只影响本进程代理自身对固定 GitHub 白名单目标的上游连接，不修改系统 DNS、hosts、注册表、浏览器设置或系统代理。旧配置缺少整个对象时使用下列默认值。
+
+| 字段 | 默认值 | 说明 |
+|---|---:|---|
+| `enabled` | `false` | 是否允许“应用最快 IP”并在代理出站时使用内存路由。关闭会立即清空路由；默认不探测。 |
+| `auto_refresh` | `false` | 是否在 `enabled = true` 且本地代理运行时周期性探测。默认不进行任何后台外部探测。 |
+| `refresh_interval_secs` | `900` | 自动刷新间隔（秒），允许 60–86400。 |
+| `probe_timeout_ms` | `3000` | DNS/DoH/TCP/TLS 每一步的超时（毫秒），允许 500–10000。 |
+| `max_concurrent_targets` | `2` | 同时探测的白名单目标数，允许 1–4。 |
+
+固定白名单与端口：`github.com:443`、`api.github.com:443`、`github.githubassets.com:443`、`avatars.githubusercontent.com:443`、`raw.githubusercontent.com:443`、`objects.githubusercontent.com:443`、`codeload.github.com:443`。界面和配置不能追加任意主机、IP、端口或 URL。
+
+行为边界：
+
+- “测速”由用户显式点击，在后台线程对每个目标使用系统 DNS 与内置 5 个 DoH 解析器（顺序与网络诊断相同），合并去重、IPv4 优先、最多 4 个候选；每个候选分别做 TCP 连接与带原目标 SNI 的可信 TLS 校验，只有 TLS 验证成功的候选才可能被应用。结果按目标保存在进程内存，30 分钟后过期；不写入配置或 `traffic.jsonl`。
+- “应用最快 IP”要求 `enabled = true` 且存在未过期、TLS 验证成功的结果，把每个白名单目标 TLS 延迟最小的候选写入内存路由表。没有有效结果的目标不会应用；之前的路由会在重新应用时被替换，不会把仅 TCP 可达或 TLS 失败的候选显示为已应用。
+- 代理只有在原始请求主机属于白名单、`enabled = true`，且规则没有用 `rewrite_host` 改写主机/端口/SNI 时才使用路由 IP。出站 TLS 仍以原目标主机作为 SNI 并继续按 `verify_upstream_tls` 与内置可信根校验证书，不因使用 IP 而放宽校验；`rewrite_host` 改写后的其他目标不会继承原目标的路由。路由命中时该请求不使用上游 keep-alive 空闲池。
+- 路由 TCP 连接失败/超时，或 MITM 上游 TLS 握手/证书校验失败时，立即淘汰该 IP、记录界面可见回退事件，并用系统 DNS 透明重试一次；系统重试仍失败则返回 502/504。不透明 CONNECT 无法检查隧道内 TLS：建立后若中断，只淘汰路由供后续连接回退，不重放已传输的隧道。
+- 自动刷新只在 `enabled = true`、`auto_refresh = true` 且本地代理运行时由代理运行时任务执行；只更新测速缓存和已经应用的路由，不自动应用尚未点击过的目标。关闭任一开关、停止代理或退出应用会取消等待中的刷新并丢弃在途探测结果。
+- 配置错误在加载/保存时由 `Config::validate` 拒绝。测试只使用内存或回环 fake resolver/连接器，不访问公网；用户态路由不保证绕过整条直连路径的封锁，也不是 VPN。
 
 ### 请求体与 `Expect: 100-continue`
 
@@ -173,6 +197,8 @@
 5. **GitHub HTTP 响应**：在同一 TLS 连接发送 `HEAD /`（HTTP/1.1），读取响应头；2xx/3xx 视为 HTTP 层可达。不会下载页面正文。TLS 未建立时 HTTP 阶段标记为跳过。
 
 报告仅保存在本次应用运行的内存中，不写入 `logs/traffic.jsonl` 或其他日志；重新启动应用后不会保留。诊断结果不会自动修改系统 DNS、系统代理、监听端口、规则表或上游路由。DoH 请求会直接发送给上述第三方解析器；实际成功或尝试过的服务能看到本机对固定域名 `github.com` 的解析请求，详见[安全说明](SECURITY.md)。
+
+以上单目标分层诊断保持只读；同页下方的“DNS 优选与用户态路由”是独立、默认关闭的 opt-in 功能，字段与边界见 [`dns_routing`](#dns_routing)。
 
 ## 规则
 
