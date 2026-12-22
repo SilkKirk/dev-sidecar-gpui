@@ -723,9 +723,9 @@ fn dns_error_name(code: u16) -> &'static str {
 }
 
 #[derive(Debug)]
-struct HttpResponse {
-    status: u16,
-    body: Vec<u8>,
+pub(crate) struct HttpResponse {
+    pub(crate) status: u16,
+    pub(crate) body: Vec<u8>,
 }
 
 struct HttpResponseHead {
@@ -799,7 +799,7 @@ fn parse_response_head(buffer: &[u8]) -> Result<Option<HttpResponseHead>> {
     }
 }
 
-async fn read_http_response<S>(
+pub(crate) async fn read_http_response<S>(
     stream: &mut S,
     max_bytes: usize,
     expect_body: bool,

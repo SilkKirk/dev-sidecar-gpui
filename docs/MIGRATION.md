@@ -44,7 +44,7 @@
 | npm / pip HTTPS 包源预设切换 | ✅ 已实现（工具链迁移第二增量） | 官方/npmmirror（npm）、官方/清华（pip）；显式按钮、HTTPS-only、与代理共用原文快照；仅管理 `registry`/`[global] index-url`，不清理其他范围或 extra 源；代理停止/退出只清除代理，显式包源持久保留至手动整体恢复；开发工具卡片只读脱敏展示当前文件实际源（区别于已应用快照） |
 | DoH 解析、候选 IP 延迟测速、GitHub 分层诊断 | ✅ 已实现（只读诊断） | 固定 `github.com:443`，手动触发；系统 DNS + DoH A 记录（AliDNS / DNSPod / 360 地区优先，Google / Cloudflare 国际回退）+ 最多 4 个候选 TCP 延迟 + TLS + HTTP；结果仅存内存 |
 | GitHub Actions 格式化/检查/测试/构建 | ✅ 已实现 | 本地不安装 Rust |
-| 自动 DNS 优选与上游路由切换 | ✅ 已实现（opt-in，默认关闭） | 固定 7 个 GitHub 白名单目标；系统 DNS + DoH 候选、逐候选 TCP + 可信 TLS 校验、30 分钟内存缓存；显式“应用最快 IP”后仅用于未被 `rewrite_host` 改写的原始目标，保留 Host/SNI 与证书校验；失败淘汰并回退一次系统 DNS；自动刷新仅在显式开启且代理运行时生效；不改系统 DNS/hosts |
+| 自动 DNS 优选与上游路由切换 | ✅ 已实现（opt-in，默认关闭） | 固定 7 个 GitHub 白名单目标；系统 DNS + DoH 候选、逐候选 TCP + 可信 TLS + 最小 HTTP `HEAD /` 响应校验、30 分钟内存缓存；显式“应用最快 IP”后仅用于未被 `rewrite_host` 改写的原始目标，保留 Host/SNI 与证书校验；失败淘汰并回退一次系统 DNS；自动刷新仅在显式开启且代理运行时生效；不改系统 DNS/hosts |
 | 远程配置拉取与合并 | ❌ 未迁移 | 不自动信任远程规则 |
 | Tampermonkey / 响应脚本注入 | ❌ 未迁移 | 不做 JS 执行 |
 | npm 镜像环境变量自动化与 xget / free-eye 等插件 | ❌ 未迁移 | 涉及持久环境变量和更多工具链；当前不会自动写入环境变量，包源仅支持开发工具页的显式预设 |
@@ -124,10 +124,10 @@
 ### 阶段 3：自动 DNS 优选与用户态上游路由（`v0.8.0`，P2，opt-in 设计门已通过）
 
 - **3.1 诊断目标白名单扩展（S/M，✅ 已完成）**：保留原 `github.com:443` 单目标分层诊断，并新增固定 7 目标测速白名单：`github.com`、`api.github.com`、`github.githubassets.com`、`avatars.githubusercontent.com`、`raw.githubusercontent.com`、`objects.githubusercontent.com`、`codeload.github.com`；只允许白名单选择，不接受任意主机/IP/端口/URL；每个目标独立超时、候选去重、IPv4 优先、最多 4 个。默认不探测。
-- **3.2 候选测速结果缓存（M，✅ 已完成）**：每个目标在内存保存一份报告（时间戳、系统 DNS/DoH 摘要、每个候选的 TCP 延迟/错误与 TLS 结果、最快 TLS 验证通过 IP）；30 分钟过期，不落盘、不写 `traffic.jsonl`；新的“测速”覆盖缓存，重启进程清空。
-- **3.3 用户态上游 IP 路由（L，核心交付，✅ 已完成）**：新增默认关闭的 `dns_routing` 配置（`enabled`、`auto_refresh` 默认 false；`refresh_interval_secs` 60–86400 默认 900；`probe_timeout_ms` 500–10000 默认 3000；`max_concurrent_targets` 1–4 默认 2）。用户显式开启并点击“应用最快 IP”后，只把未过期且 TLS 验证成功的候选写入内存路由表；代理仅对未被 `rewrite_host` 改写的白名单原始目标连接选定 IP，保留原 Host/SNI 并继续使用内置可信根按原主机名校验证书；路由命中不使用上游 keep-alive 池。TCP 连接失败/超时或 MITM 上游 TLS/证书失败会淘汰该 IP、显示回退事件并透明回退一次系统 DNS；不透明 CONNECT 隧道中断时只淘汰路由供后续连接回退，不重放已传输数据。关闭路由开关、点击“恢复系统 DNS”或重启应用后回到系统 DNS；不修改系统设置。
+- **3.2 候选测速结果缓存（M，✅ 已完成）**：每个目标在内存保存一份报告（时间戳、系统 DNS/DoH 摘要、每个候选的 TCP 延迟/错误、TLS 结果、最小 HTTP `HEAD /` 的响应状态/延迟/错误与最快可用 IP）；30 分钟过期，不落盘、不写 `traffic.jsonl`；新的“测速”覆盖缓存，重启进程清空。
+- **3.3 用户态上游 IP 路由（L，核心交付，✅ 已完成）**：新增默认关闭的 `dns_routing` 配置（`enabled`、`auto_refresh` 默认 false；`refresh_interval_secs` 60–86400 默认 900；`probe_timeout_ms` 500–10000 默认 3000；`max_concurrent_targets` 1–4 默认 2）。用户显式开启并点击“应用最快 IP”后，只把未过期且同时通过 TLS 与 HTTP 响应校验的候选写入内存路由表；代理仅对未被 `rewrite_host` 改写的白名单原始目标连接选定 IP，保留原 Host/SNI 并继续使用内置可信根按原主机名校验证书；路由命中不使用上游 keep-alive 池。TCP 连接失败/超时或 MITM 上游 TLS/证书失败会淘汰该 IP、显示回退事件并透明回退一次系统 DNS；不透明 CONNECT 隧道中断时只淘汰路由供后续连接回退，不重放已传输数据。关闭路由开关、点击“恢复系统 DNS”或重启应用后回到系统 DNS；不修改系统设置。
 - **3.4 自动刷新开关（M，设计门通过，✅ 已完成）**：先更新 `docs/SECURITY.md`、`AGENTS.md` 与 README 设计门，再实现。仅当 `enabled = true`、`auto_refresh = true` 且本地代理运行时，代理运行时任务按 `refresh_interval_secs` 对白名单做有界并发探测；只更新缓存与已经应用的路由，不自动应用未点击过的目标；配置变更/关闭开关/停止代理/退出应用通过 watch 取消等待或中止在途探测并丢弃结果。默认安装与启动零外部探测。
-- **3.5 网络诊断/设置 UI（M，✅ 已完成）**：网络诊断页新增“DNS 优选与用户态路由”面板，展示 7 个目标各自的系统 DNS/DoH 摘要、候选 TCP 延迟、TLS 校验状态、最快已验证 IP、当前选用 IP 与最近回退；提供“测速”“应用最快 IP”“恢复系统 DNS”“启用 DNS 优选路由”“自动刷新”控件，稳定 id 为 `dns-routing-probe`、`dns-routing-apply`、`dns-routing-clear`、`toggle-dns-routing`、`toggle-dns-auto-refresh`；每次操作有成功/失败 `Notice`，仅 TLS 验证通过且未过期结果可应用。
+- **3.5 网络诊断/设置 UI（M，✅ 已完成）**：网络诊断页新增“DNS 优选与用户态路由”面板，展示 7 个目标各自的系统 DNS/DoH 摘要、候选 TCP 延迟、TLS 与 HTTP 响应校验状态、最快可用 IP、当前选用 IP 与最近回退；提供“测速”“应用最快 IP”“恢复系统 DNS”“启用 DNS 优选路由”“自动刷新”控件，稳定 id 为 `dns-routing-probe`、`dns-routing-apply`、`dns-routing-clear`、`toggle-dns-routing`、`toggle-dns-auto-refresh`；每次操作有成功/失败 `Notice`，仅 TLS 与 HTTP 响应校验均通过且未过期的结果可应用。
 - **3.6 ECH / Cloudflare 优选（XL，独立预研门）**：先验证当前 rustls 0.23/Tokio 栈是否支持 ECH（ESNI/ECHConfig、DNS HTTPS/SVCB 解析、失败回退）；若不支持或需要不安全降级，记录为“不实现”而非假装支持。若支持，必须默认关闭、仅白名单目标、证书校验不降级、ECH 失败明确回退 TLS 且不泄露敏感信息，另行安全评估后立项。
 - **验收**：默认零外部探测、零系统网络设置修改；用户态路由失败回退且不误报成功；全部测试使用内存/回环 fake resolver 与连接器，不访问公网；用户实机验证由用户执行。
 

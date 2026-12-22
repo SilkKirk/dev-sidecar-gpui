@@ -618,7 +618,7 @@ impl DevSidecarApp {
                 .collect::<Vec<_>>()
                 .join("；");
             self.notice = Some(Notice::error(format!(
-                "没有可应用的 TLS 验证通过结果，请先测速。{}{}",
+                "没有可应用的 TLS 与 HTTP 响应校验通过结果，请先测速。{}{}",
                 if reasons.is_empty() { "" } else { " " },
                 reasons
             )));
@@ -3616,7 +3616,7 @@ impl DevSidecarApp {
             )))
             .child(setting_toggle_row(
                 "启用 DNS 优选路由",
-                "关闭后立即清空内存路由；只有开启并点击“应用最快 IP”后，代理才会使用通过可信 TLS 校验的候选 IP。",
+                "关闭后立即清空内存路由；只有开启并点击“应用最快 IP”后，代理才会使用同时通过可信 TLS 与最小 HTTP 响应校验的候选 IP。",
                 snapshot.enabled,
                 false,
                 "toggle-dns-routing",
@@ -3782,6 +3782,17 @@ impl DevSidecarApp {
                         } else {
                             "TLS 未验证".to_string()
                         };
+                        let http = if candidate.http_verified {
+                            format!(
+                                "HTTP {} · {} ms",
+                                candidate.http_status.unwrap_or(0),
+                                candidate.http_latency_ms.unwrap_or(0)
+                            )
+                        } else if let Some(error) = &candidate.http_error {
+                            format!("HTTP 校验失败：{error}")
+                        } else {
+                            "HTTP 未验证".to_string()
+                        };
                         row = row.child(
                             div()
                                 .flex()
@@ -3820,12 +3831,25 @@ impl DevSidecarApp {
                                     } else {
                                         DANGER_SOFT
                                     },
+                                ))
+                                .child(pill(
+                                    http,
+                                    if candidate.http_verified {
+                                        ACCENT
+                                    } else {
+                                        DANGER
+                                    },
+                                    if candidate.http_verified {
+                                        ACCENT_SOFT
+                                    } else {
+                                        DANGER_SOFT
+                                    },
                                 )),
                         );
                     }
                     if let Some(ip) = report.fastest_verified {
                         row = row.child(div().text_xs().text_color(rgb(ACCENT)).child(format!(
-                            "最快 TLS 验证通过候选：{}（{} ms）",
+                            "最快可用候选（TLS 与 HTTP 响应校验通过）：{}（TLS {} ms）",
                             ip,
                             report.fastest_tls_latency_ms.unwrap_or(0)
                         )));
@@ -3834,13 +3858,13 @@ impl DevSidecarApp {
                             div()
                                 .text_xs()
                                 .text_color(rgb(DANGER))
-                                .child("没有 TLS 校验通过的候选，不能应用路由。"),
+                                .child("没有同时通过 TLS 与 HTTP 响应校验的候选，不能应用路由。"),
                         );
                     }
                 }
             } else {
                 row = row.child(div().text_xs().text_color(rgb(MUTED)).child(
-                    "尚未测速。点击“测速”后显示系统 DNS/DoH 候选、TCP 延迟与 TLS 校验结果。",
+                    "尚未测速。点击“测速”后显示系统 DNS/DoH 候选、TCP 延迟、TLS 校验与最小 HTTP 响应结果。",
                 ));
             }
             rows = rows.child(row);
@@ -3851,7 +3875,7 @@ impl DevSidecarApp {
                 div()
                     .text_xs()
                     .text_color(rgb(MUTED))
-                    .child("应用后仅对未被 rewrite_host 改写的白名单原始目标使用选定 IP，仍保留原 Host/SNI 并用内置可信根校验证书；连接失败/超时会淘汰该 IP 并回退一次系统 DNS。"),
+                    .child("测速要求 TLS 证书校验通过且 HEAD / 在超时内返回 HTTP 响应，避免选中“能握手但不回包”的 IP。应用后仅对未被 rewrite_host 改写的白名单原始目标使用选定 IP，仍保留原 Host/SNI 并用内置可信根校验证书；连接失败/超时会淘汰该 IP 并回退一次系统 DNS。"),
             )
             .into_any_element()
     }

@@ -3,7 +3,7 @@
 //! Nothing here changes the operating system's DNS, hosts, registry, browser or
 //! proxy settings. Probes and routes live only in process memory; a route is
 //! used by the local proxy only after the user explicitly enables routing and
-//! applies a TLS-verified, unexpired result.
+//! applies an unexpired candidate whose TLS certificate and HTTP response were verified.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -14,14 +14,20 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use rustls::pki_types::ServerName;
-use tokio::{net::TcpStream, runtime::Builder, sync::watch, time::timeout};
+use tokio::{
+    io::AsyncWriteExt,
+    net::TcpStream,
+    runtime::Builder,
+    sync::watch,
+    time::timeout,
+};
 use tokio_rustls::TlsConnector;
 
 use crate::{
     config::DnsRoutingConfig,
     diagnostics::{
         DiagnosticStage, DohOutcome, TcpCandidate, elapsed_ms, probe_doh_for, probe_system_dns_for,
-        select_candidates, tls_connector,
+        read_http_response, select_candidates, tls_connector,
     },
 };
 
@@ -42,6 +48,9 @@ pub const MAX_ROUTING_CANDIDATES: usize = 4;
 /// Probe reports are usable for applying a route for 30 minutes.
 pub const PROBE_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_FALLBACK_EVENTS: usize = 32;
+/// Only the HTTP response head is needed to prove the selected IP actually
+/// returns application data; TLS handshakes alone can succeed on a stalled path.
+const MAX_HTTP_PROBE_BYTES: usize = 16 * 1024;
 
 /// Return the canonical whitelist entry for a normalized proxy host.
 pub fn canonical_routing_target(host: &str) -> Option<&'static str> {
@@ -63,6 +72,12 @@ pub struct CandidateProbe {
     pub tls_verified: bool,
     pub tls_latency_ms: Option<u64>,
     pub tls_error: Option<String>,
+    /// A bounded HTTP/1.1 `HEAD /` response after the verified TLS handshake.
+    /// This is required in addition to TLS verification before applying a route.
+    pub http_verified: bool,
+    pub http_status: Option<u16>,
+    pub http_latency_ms: Option<u64>,
+    pub http_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,8 +106,22 @@ impl TargetProbeReport {
 fn best_verified_candidate(candidates: &[CandidateProbe]) -> Option<&CandidateProbe> {
     candidates
         .iter()
-        .filter(|candidate| candidate.tls_verified)
+        .filter(|candidate| candidate.tls_verified && candidate.http_verified)
         .min_by_key(|candidate| candidate.tls_latency_ms.unwrap_or(u64::MAX))
+}
+
+fn incomplete_candidate(address: IpAddr, tcp: TcpCandidate) -> CandidateProbe {
+    CandidateProbe {
+        address,
+        tcp,
+        tls_verified: false,
+        tls_latency_ms: None,
+        tls_error: None,
+        http_verified: false,
+        http_status: None,
+        http_latency_ms: None,
+        http_error: None,
+    }
 }
 
 async fn probe_candidate(
@@ -109,66 +138,47 @@ async fn probe_candidate(
     .await
     {
         Ok(Ok(stream)) => {
-            let tcp_latency_ms = elapsed_ms(tcp_started);
+            let tcp = TcpCandidate {
+                address,
+                reachable: true,
+                latency_ms: elapsed_ms(tcp_started),
+                error: None,
+            };
             let server_name = match ServerName::try_from(target.to_string()) {
                 Ok(name) => name,
                 Err(error) => {
-                    return CandidateProbe {
-                        address,
-                        tcp: TcpCandidate {
-                            address,
-                            reachable: true,
-                            latency_ms: tcp_latency_ms,
-                            error: None,
-                        },
-                        tls_verified: false,
-                        tls_latency_ms: None,
-                        tls_error: Some(format!("无效的目标 TLS 主机名：{error}")),
-                    };
+                    let mut candidate = incomplete_candidate(address, tcp);
+                    candidate.tls_error = Some(format!("无效的目标 TLS 主机名：{error}"));
+                    return candidate;
                 }
             };
             let tls_started = Instant::now();
-            return match timeout(timeout_duration, connector.connect(server_name, stream)).await {
-                Ok(Ok(_tls)) => CandidateProbe {
-                    address,
-                    tcp: TcpCandidate {
-                        address,
-                        reachable: true,
-                        latency_ms: tcp_latency_ms,
-                        error: None,
-                    },
-                    tls_verified: true,
-                    tls_latency_ms: Some(elapsed_ms(tls_started)),
-                    tls_error: None,
-                },
-                Ok(Err(error)) => CandidateProbe {
-                    address,
-                    tcp: TcpCandidate {
-                        address,
-                        reachable: true,
-                        latency_ms: tcp_latency_ms,
-                        error: None,
-                    },
-                    tls_verified: false,
-                    tls_latency_ms: None,
-                    tls_error: Some(format!("TLS 握手或证书校验失败：{error}")),
-                },
-                Err(_) => CandidateProbe {
-                    address,
-                    tcp: TcpCandidate {
-                        address,
-                        reachable: true,
-                        latency_ms: tcp_latency_ms,
-                        error: None,
-                    },
-                    tls_verified: false,
-                    tls_latency_ms: None,
-                    tls_error: Some(format!(
+            let tls = match timeout(timeout_duration, connector.connect(server_name, stream)).await
+            {
+                Ok(Ok(tls)) => tls,
+                Ok(Err(error)) => {
+                    let mut candidate = incomplete_candidate(address, tcp);
+                    candidate.tls_error = Some(format!("TLS 握手或证书校验失败：{error}"));
+                    return candidate;
+                }
+                Err(_) => {
+                    let mut candidate = incomplete_candidate(address, tcp);
+                    candidate.tls_error = Some(format!(
                         "TLS 握手超时（{} ms）",
                         timeout_duration.as_millis()
-                    )),
-                },
+                    ));
+                    return candidate;
+                }
             };
+            return verify_http_on_tls(
+                address,
+                target,
+                tcp,
+                elapsed_ms(tls_started),
+                tls,
+                timeout_duration,
+            )
+            .await;
         }
         Ok(Err(error)) => TcpCandidate {
             address,
@@ -186,12 +196,81 @@ async fn probe_candidate(
             )),
         },
     };
-    CandidateProbe {
-        address,
-        tcp,
-        tls_verified: false,
-        tls_latency_ms: None,
-        tls_error: None,
+    incomplete_candidate(address, tcp)
+}
+
+async fn verify_http_on_tls(
+    address: IpAddr,
+    target: &str,
+    tcp: TcpCandidate,
+    tls_latency_ms: u64,
+    mut tls: tokio_rustls::client::TlsStream<TcpStream>,
+    timeout_duration: Duration,
+) -> CandidateProbe {
+    let request = format!(
+        "HEAD / HTTP/1.1\r\nHost: {target}\r\nUser-Agent: dev-sidecar-gpui-dns-routing-probe\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    );
+    let http_started = Instant::now();
+    let response = timeout(timeout_duration, async {
+        tls.write_all(request.as_bytes())
+            .await
+            .context("发送 HTTP 校验请求失败")?;
+        tls.flush().await.context("刷新 HTTP 校验请求失败")?;
+        read_http_response(&mut tls, MAX_HTTP_PROBE_BYTES, false).await
+    })
+    .await;
+    let http_latency_ms = elapsed_ms(http_started);
+    match response {
+        Ok(Ok(response)) if (200..600).contains(&response.status) => CandidateProbe {
+            address,
+            tcp,
+            tls_verified: true,
+            tls_latency_ms: Some(tls_latency_ms),
+            tls_error: None,
+            http_verified: true,
+            http_status: Some(response.status),
+            http_latency_ms: Some(http_latency_ms),
+            http_error: None,
+        },
+        Ok(Ok(response)) => CandidateProbe {
+            address,
+            tcp,
+            tls_verified: true,
+            tls_latency_ms: Some(tls_latency_ms),
+            tls_error: None,
+            http_verified: false,
+            http_status: Some(response.status),
+            http_latency_ms: Some(http_latency_ms),
+            http_error: Some(format!(
+                "HTTP 校验返回非最终响应状态 {}",
+                response.status
+            )),
+        },
+        Ok(Err(error)) => CandidateProbe {
+            address,
+            tcp,
+            tls_verified: true,
+            tls_latency_ms: Some(tls_latency_ms),
+            tls_error: None,
+            http_verified: false,
+            http_status: None,
+            http_latency_ms: Some(http_latency_ms),
+            http_error: Some(format!("等待 HTTP 响应失败：{error:#}")),
+        },
+        Err(_) => CandidateProbe {
+            address,
+            tcp,
+            tls_verified: true,
+            tls_latency_ms: Some(tls_latency_ms),
+            tls_error: None,
+            http_verified: false,
+            http_status: None,
+            http_latency_ms: Some(http_latency_ms),
+            http_error: Some(format!(
+                "等待 HTTP 响应超时（{} ms）",
+                timeout_duration.as_millis()
+            )),
+        },
     }
 }
 
@@ -401,8 +480,8 @@ impl DnsRouter {
         Ok(())
     }
 
-    /// Apply the fastest TLS-verified candidate for each whitelist target with a
-    /// fresh report. Any target without one is left unapplied and previous
+    /// Apply the fastest candidate that passed both TLS and HTTP verification
+    /// for each whitelist target with a fresh report. Any target without one is left unapplied and previous
     /// routes are removed so the UI never shows an unverified IP as applied.
     pub fn apply_fastest(&self, now: Instant) -> Result<ApplyOutcome> {
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
@@ -429,7 +508,7 @@ impl DnsRouter {
             let Some(best) = report.best_verified() else {
                 outcome.skipped.push(SkippedRoute {
                     target: (*target).to_string(),
-                    reason: "没有 TLS 校验通过的候选 IP".to_string(),
+                    reason: "没有同时通过 TLS 与 HTTP 响应校验的候选 IP".to_string(),
                 });
                 continue;
             };
@@ -657,6 +736,12 @@ mod tests {
             tls_verified: tls_ms.is_some(),
             tls_latency_ms: tls_ms,
             tls_error: tls_ms.is_none().then_some("证书校验失败".to_string()),
+            http_verified: tls_ms.is_some(),
+            http_status: tls_ms.map(|_| 200),
+            http_latency_ms: tls_ms.map(|latency| latency + 10),
+            http_error: tls_ms
+                .is_none()
+                .then_some("TLS 未建立，未发送 HTTP 请求".to_string()),
         }
     }
 
@@ -711,6 +796,30 @@ mod tests {
         let best = best_verified_candidate(&candidates).unwrap();
         assert_eq!(best.address, "140.82.114.4".parse::<IpAddr>().unwrap());
         assert_eq!(best.tls_latency_ms, Some(60));
+    }
+
+    #[test]
+    fn best_verified_candidate_ignores_tls_success_without_http_response() {
+        let mut stalled = candidate("140.82.112.4", 5, Some(20));
+        stalled.http_verified = false;
+        stalled.http_status = None;
+        stalled.http_latency_ms = Some(3_000);
+        stalled.http_error = Some("等待 HTTP 响应超时（3000 ms）".to_string());
+        let candidates = vec![stalled, candidate("140.82.113.4", 20, Some(120))];
+        let best = best_verified_candidate(&candidates).unwrap();
+        assert_eq!(best.address, "140.82.113.4".parse::<IpAddr>().unwrap());
+        assert!(best.http_verified);
+        assert_eq!(best.http_status, Some(200));
+
+        let router = enabled_router();
+        let now = Instant::now();
+        router.record_report(report("github.com", candidates, now)).unwrap();
+        let outcome = router.apply_fastest(now).unwrap();
+        assert_eq!(outcome.applied.len(), 1);
+        assert_eq!(
+            outcome.applied[0].ip,
+            "140.82.113.4".parse::<IpAddr>().unwrap()
+        );
     }
 
     #[test]

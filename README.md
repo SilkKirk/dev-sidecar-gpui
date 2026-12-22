@@ -37,7 +37,7 @@
 - **开发工具代理配置**：在“开发工具”页显式把 Git、npm、pip 的用户级配置指向本地代理；保存原文快照，可手动恢复，停止代理或退出应用时只自动清除本地代理键。不关闭 TLS 校验，不写环境变量；包源切换是另一组显式按钮（见下条）。
 - **npm / pip 包源预设**：在“开发工具”页为 npm 选择官方 registry 或 npmmirror 镜像，为 pip 选择官方 PyPI 或清华镜像；只接受 HTTPS，显式点击切换。包源作为显式持久设置，停止代理或退出应用后仍保留，直到点击“恢复应用前配置”才与代理快照一起整体还原。卡片还只读显示当前文件中的包源（即使不是本应用应用），并隐藏其中内嵌凭据、查询串和片段。不写环境变量或工具信任库。
 - **GitHub 分层网络诊断**：在“网络诊断”页按需检查系统 DNS、DoH A 记录、候选 IP 的 TCP 连接延迟、TLS 握手与 HTTP 响应；只读、固定目标、不自动改 DNS 或路由，也不写入流量日志。
-- **自动 DNS 优选与用户态上游路由（opt-in）**：在“网络诊断”页对固定 GitHub 白名单目标做 DoH/系统 DNS 候选测速；只有用户显式开启并点击“应用最快 IP”后，代理才对未改写的主站/资源目标使用已通过可信 TLS 校验的 IP，保留原 Host/SNI 与证书校验，失败时淘汰并回退系统 DNS。默认关闭，不改系统 DNS/hosts；自动刷新默认关闭，仅在显式开启且代理运行时按有界间隔刷新已应用路由。
+- **自动 DNS 优选与用户态上游路由（opt-in）**：在“网络诊断”页对固定 GitHub 白名单目标做 DoH/系统 DNS 候选测速，逐候选检查可信 TLS 与最小 HTTP `HEAD /` 响应（排除能握手但不回包的 IP）；只有用户显式开启并点击“应用最快 IP”后，代理才对未改写的主站/资源目标使用已通过双重校验的 IP，保留原 Host/SNI 与证书校验，失败时淘汰并回退系统 DNS。默认关闭，不改系统 DNS/hosts；自动刷新默认关闭，仅在显式开启且代理运行时按有界间隔刷新已应用路由。
 - **原生桌面界面**：总览、代理规则、流量日志、证书中心、系统与设置、开发工具、网络诊断、关于与迁移八个页面。
 - **CI 交付**：GitHub Actions 上完成 `cargo fmt`、`clippy -D warnings`、`cargo test --workspace`、release 构建，并上传 Windows 可执行文件与解析后的 `Cargo.lock`。
 
@@ -184,9 +184,9 @@
 
 ### 自动 DNS 优选与用户态上游路由
 
-“网络诊断”页下方的“DNS 优选与用户态路由”默认关闭。点击“测速”会按固定白名单（`github.com`、`api.github.com`、`github.githubassets.com`、`avatars.githubusercontent.com`、`raw.githubusercontent.com`、`objects.githubusercontent.com`、`codeload.github.com`）分别解析系统 DNS 与 DoH 候选，并对最多 4 个去重、IPv4 优先的候选逐个做 TCP 与可信 TLS 校验。测速缓存只在本次进程内存保留 30 分钟，不写入 `traffic.jsonl`。
+“网络诊断”页下方的“DNS 优选与用户态路由”默认关闭。点击“测速”会按固定白名单（`github.com`、`api.github.com`、`github.githubassets.com`、`avatars.githubusercontent.com`、`raw.githubusercontent.com`、`objects.githubusercontent.com`、`codeload.github.com`）分别解析系统 DNS 与 DoH 候选，并对最多 4 个去重、IPv4 优先的候选逐个做 TCP、可信 TLS 与带原目标 Host 的最小 HTTP/1.1 `HEAD /` 响应校验；只有 TLS 校验通过且在超时内收到 2xx–5xx 最终响应的候选才可用。测速缓存只在本次进程内存保留 30 分钟，不写入 `traffic.jsonl`。
 
-打开“启用 DNS 路由”后点击“应用最快 IP”，只有 TLS 验证成功且未过期的目标才会进入内存路由表。代理连接原始白名单目标时改用该 IP，但仍发送原 Host/SNI 并按原主机名校验证书；被 `rewrite_host` 改写后的目标不受影响。连接失败、超时或上游 TLS/证书失败会淘汰该 IP 并透明回退一次系统 DNS；“恢复系统 DNS”只清空内存路由，不修改 Windows DNS。默认不会在启动或后台自动探测；只有显式打开“自动刷新”且代理运行时才按配置间隔刷新缓存和已应用路由。完整边界见[安全说明](docs/SECURITY.md#dns-优选与用户态上游路由dns_routing)。
+打开“启用 DNS 路由”后点击“应用最快 IP”，只有同时通过 TLS 与 HTTP 响应校验且未过期的目标才会进入内存路由表。代理连接原始白名单目标时改用该 IP，但仍发送原 Host/SNI 并按原主机名校验证书；被 `rewrite_host` 改写后的目标不受影响。连接失败、超时或上游 TLS/证书失败会淘汰该 IP 并透明回退一次系统 DNS；“恢复系统 DNS”只清空内存路由，不修改 Windows DNS。默认不会在启动或后台自动探测；只有显式打开“自动刷新”且代理运行时才按配置间隔刷新缓存和已应用路由。完整边界见[安全说明](docs/SECURITY.md#dns-优选与用户态上游路由dns_routing)。
 
 ## 本地源码与 GitHub 构建
 

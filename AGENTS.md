@@ -291,8 +291,8 @@ cargo build --release -p ds-gpui
 ### 6.10 DNS 优选与用户态上游路由（`dns_routing.rs`）
 
 - `dns_routing` 与只读 `diagnostics` 分离：默认 `enabled = false`、`auto_refresh = false`；安装、启动、打开页面和切换规则都不得自动探测外部网络。只有点击“测速”才手动探测白名单；自动刷新必须由用户显式开启且 `enabled` 为真、本地代理正在运行。
-- 白名单固定为 `github.com`、`api.github.com`、`github.githubassets.com`、`avatars.githubusercontent.com`、`raw.githubusercontent.com`、`objects.githubusercontent.com`、`codeload.github.com`，端口固定 443；UI/核心入口不得接受任意主机、IP、端口或 URL。DoH 解析器列表与诊断保持一致（AliDNS → DNSPod → 360 → Google → Cloudflare，首个成功即停止）；候选去重、IPv4 优先、最多 4 个；每个候选分别执行有超时的 TCP 与使用可信根和原目标 SNI 的 TLS 校验。
-- 测速结果只保存在进程内存，按白名单目标最多各一份，带时间戳并 30 分钟后过期；不落盘、不写 `traffic.jsonl`。应用路由只允许未过期且 TLS 验证通过的候选，选择 TLS 延迟最小的一个；不得把仅 TCP 可达、TLS 失败、过期或非白名单结果标为已应用。关闭路由开关、“恢复系统 DNS”或重启应用后路由表必须为空。
+- 白名单固定为 `github.com`、`api.github.com`、`github.githubassets.com`、`avatars.githubusercontent.com`、`raw.githubusercontent.com`、`objects.githubusercontent.com`、`codeload.github.com`，端口固定 443；UI/核心入口不得接受任意主机、IP、端口或 URL。DoH 解析器列表与诊断保持一致（AliDNS → DNSPod → 360 → Google → Cloudflare，首个成功即停止）；候选去重、IPv4 优先、最多 4 个；每个候选分别执行有超时的 TCP、使用可信根和原目标 SNI 的 TLS 校验，以及带原目标 Host 的最小 HTTP/1.1 `HEAD /` 响应校验（只读响应头、字节数有界，2xx–5xx 最终响应才算通过；仅 TLS 握手成功不代表候选可路由）。
+- 测速结果只保存在进程内存，按白名单目标最多各一份，带时间戳并 30 分钟后过期；不落盘、不写 `traffic.jsonl`。应用路由只允许未过期且同时通过 TLS 与 HTTP 响应校验的候选，选择经校验的候选里 TLS 延迟最小的一个；不得把仅 TCP 可达、TLS 失败、TLS 成功但 HTTP 无响应/超时、过期或非白名单结果标为已应用。关闭路由开关、“恢复系统 DNS”或重启应用后路由表必须为空。
 - 路由仅用于代理自身出站连接：仅当原始目标主机在白名单、路由已启用且规则没有 `rewrite_host` 改写主机/端口/SNI 时才生效；客户端 Host/SNI 与上游证书校验主机名保持原目标，必须继续使用可信根和现有 `verify_upstream_tls` 设置，不得为使用优选 IP 而关闭或降级校验，不得路由到改写后的目标。路由命中的请求不得使用上游 keep-alive 空闲池，避免跨 IP 复用。
 - 路由 TCP 连接失败/超时，或 MITM 上游 TLS 握手/证书校验失败时，必须淘汰该 IP、记录可见回退事件，并用系统 DNS 透明重试一次；重试仍失败返回 502/504。不透明 CONNECT 无法看到隧道内 TLS：隧道建立后中断只能淘汰路由供后续连接回退，不得重放已开始的隧道。所有路径必须保持原有单条 `TrafficRecord` 语义，不能把回退误记为成功。
 - 自动刷新由代理运行时内的任务执行，受 `refresh_interval_secs`（60–86400，默认 900）、`probe_timeout_ms`（500–10000，默认 3000）、`max_concurrent_targets`（1–4，默认 2）约束。只刷新缓存和已经应用的路由，不自动应用未点击过的目标；关闭开关、停止代理或退出应用必须取消等待中的刷新并丢弃在途结果。
