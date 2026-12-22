@@ -1056,7 +1056,13 @@ where
     } else {
         None
     };
-    let try_upstream_reuse = allow_local_keep_alive && !websocket_upgrade && route_target.is_none();
+    // Upstream pooling is independent from whether this client connection can
+    // be kept alive: safe, bodyless HTTP/1.1 requests may reuse an upstream
+    // connection even when the client asked for Connection: close or uses
+    // HTTP/1.0. Routed and WebSocket requests remain excluded.
+    let upstream_pool_request_eligible = !websocket_upgrade
+        && route_target.is_none()
+        && request_allows_upstream_pool(head, body.had_body_framing);
     let upstream_key = upstream_pool_key(
         &target.scheme,
         &upstream_host,
@@ -1066,7 +1072,7 @@ where
     );
     let connection_mode = if websocket_upgrade {
         UpstreamConnectionMode::Upgrade
-    } else if try_upstream_reuse {
+    } else if upstream_pool_request_eligible {
         UpstreamConnectionMode::KeepAlive
     } else {
         UpstreamConnectionMode::Close
@@ -1080,7 +1086,7 @@ where
         &request_header_edits,
         connection_mode,
     );
-    let mut pooled = if try_upstream_reuse {
+    let mut pooled = if upstream_pool_request_eligible {
         state.upstream_pool.take(&upstream_key, Instant::now())
     } else {
         None
@@ -1162,7 +1168,7 @@ where
     // by max_header_bytes) so the existing keep-alive framing decision sees the
     // complete head. Any bytes already read past the head stay as the body
     // prefix; the body itself is never buffered as a whole.
-    let collected_response = if allow_local_keep_alive
+    let collected_response = if (allow_local_keep_alive || upstream_pool_request_eligible)
         && !websocket_upgrade
         && header_end(&first[..first_len]).is_none()
     {
@@ -1256,7 +1262,7 @@ where
             Ok((written_bytes, upstream_clean)) => {
                 let _ = stream.flush().await;
                 if upstream_clean
-                    && try_upstream_reuse
+                    && upstream_pool_request_eligible
                     && response_allows_upstream_keep_alive(raw_head)
                 {
                     state
@@ -1288,6 +1294,106 @@ where
                     &action_label,
                     Outcome::Failed,
                     rule_id.clone(),
+                    upstream_status,
+                    started,
+                    written,
+                    Some(message),
+                );
+                return Ok(());
+            }
+        }
+    }
+
+    // The client is not reusable (for example HTTP/1.0 or Connection: close),
+    // but the upstream request is still a bodyless safe method. Relay the
+    // exact response framing while closing the client, and return the upstream
+    // connection to the pool only after a clean fixed/chunked response (or a
+    // bodyless HEAD response with no bytes beyond its head).
+    if upstream_pool_request_eligible
+        && let Some(head_end) = header_end(response_prefix)
+        && let Some(raw_head) = response_prefix.get(..head_end)
+        && let Some(mode) = upstream_pool_response_mode(&head.method, raw_head)
+    {
+        let mut closing_edits = response_header_edits.clone();
+        closing_edits.insert("Connection".into(), Some("close".into()));
+        closing_edits.insert("Proxy-Connection".into(), None);
+        let client_head = match rewrite_response_header_block(raw_head, &closing_edits) {
+            Ok(head) => head,
+            Err(error) => {
+                return upstream_failure(
+                    stream,
+                    state,
+                    &method,
+                    &target.host,
+                    &log_path,
+                    &action_label,
+                    rule_id,
+                    started,
+                    format!("重写关闭客户端的上游响应头失败: {error:#}"),
+                    502,
+                    "Bad Gateway",
+                )
+                .await;
+            }
+        };
+        let body_prefix = &response_prefix[head_end..];
+        let relay = match mode {
+            UpstreamPoolResponseMode::FixedLength(body_len) => {
+                write_fixed_response_body(
+                    stream,
+                    &mut upstream,
+                    &client_head,
+                    body_prefix,
+                    body_len,
+                )
+                .await
+            }
+            UpstreamPoolResponseMode::Chunked => {
+                write_chunked_response_body(stream, &mut upstream, &client_head, body_prefix).await
+            }
+            UpstreamPoolResponseMode::HeadNoBody => {
+                let clean = body_prefix.is_empty();
+                match stream.write_all(&client_head).await {
+                    Ok(()) => Ok((client_head.len() as u64, clean)),
+                    Err(error) => Err((0, format!("向客户端写入响应头失败: {error}"))),
+                }
+            }
+        };
+        match relay {
+            Ok((written_bytes, upstream_clean)) => {
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
+                if upstream_clean && response_allows_upstream_keep_alive(raw_head) {
+                    state
+                        .upstream_pool
+                        .put(upstream_key.clone(), upstream, Instant::now());
+                }
+                record_traffic(
+                    &state.stats,
+                    &method,
+                    &target.host,
+                    &log_path,
+                    &action_label,
+                    Outcome::Forwarded,
+                    rule_id,
+                    upstream_status,
+                    started,
+                    written_bytes,
+                    None,
+                );
+                return Ok(());
+            }
+            Err((written, message)) => {
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
+                record_traffic(
+                    &state.stats,
+                    &method,
+                    &target.host,
+                    &log_path,
+                    &action_label,
+                    Outcome::Failed,
+                    rule_id,
                     upstream_status,
                     started,
                     written,
@@ -1543,6 +1649,13 @@ enum ForwardedResponseReuse {
     CloseDelimited,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpstreamPoolResponseMode {
+    FixedLength(u64),
+    Chunked,
+    HeadNoBody,
+}
+
 #[derive(Clone, Copy)]
 enum UpstreamConnectionMode {
     Close,
@@ -1599,6 +1712,72 @@ fn response_allows_upstream_keep_alive(raw_head: &[u8]) -> bool {
         }
     }
     true
+}
+
+fn head_response_allows_upstream_pooling(raw_head: &[u8]) -> bool {
+    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut response = httparse::Response::new(&mut headers);
+    if !matches!(response.parse(raw_head), Ok(httparse::Status::Complete(_)))
+        || response.version != Some(1)
+    {
+        return false;
+    }
+    let Some(status) = response.code else {
+        return false;
+    };
+    if !(200..=599).contains(&status) {
+        return false;
+    }
+    let mut content_length_seen = false;
+    for header in response
+        .headers
+        .iter()
+        .filter(|header| !header.name.is_empty())
+    {
+        if header.name.eq_ignore_ascii_case("transfer-encoding") {
+            return false;
+        }
+        if header.name.eq_ignore_ascii_case("content-length") {
+            if content_length_seen {
+                return false;
+            }
+            content_length_seen = true;
+            let Ok(value) = std::str::from_utf8(header.value) else {
+                return false;
+            };
+            let value = value.trim();
+            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Decide whether a response may return an upstream connection to the pool.
+///
+/// This is deliberately independent from client-side reuse. A response to
+/// HEAD never has a message body even if Content-Length describes the
+/// corresponding GET; its caller must only pool when no extra bytes were
+/// already read past the response head.
+fn upstream_pool_response_mode(method: &str, raw_head: &[u8]) -> Option<UpstreamPoolResponseMode> {
+    if !response_allows_upstream_keep_alive(raw_head) {
+        return None;
+    }
+    if method.eq_ignore_ascii_case("HEAD") {
+        return head_response_allows_upstream_pooling(raw_head)
+            .then_some(UpstreamPoolResponseMode::HeadNoBody);
+    }
+    if !(method.eq_ignore_ascii_case("GET")
+        || method.eq_ignore_ascii_case("OPTIONS")
+        || method.eq_ignore_ascii_case("TRACE"))
+    {
+        return None;
+    }
+    if let Some(body_len) = fixed_response_body_length(raw_head) {
+        return Some(UpstreamPoolResponseMode::FixedLength(body_len));
+    }
+    chunked_response_keep_alive_allowed(raw_head).then_some(UpstreamPoolResponseMode::Chunked)
 }
 
 fn rewrite_keep_alive_response_head(
@@ -1973,6 +2152,28 @@ where
 
 fn local_keep_alive_allowed(head: &ParsedHead, buffered_bytes: usize) -> bool {
     buffered_bytes == 0 && request_allows_local_keep_alive(head)
+}
+
+/// Upstream keep-alive/pooling eligibility, independent of the client's
+/// version and Connection header. Only safe methods with no request-body
+/// framing qualify; POST/PUT/PATCH/DELETE and any body-bearing request stay on
+/// one-shot `Connection: close` upstream connections and are never retried.
+fn request_allows_upstream_pool(head: &ParsedHead, had_body_framing: bool) -> bool {
+    if had_body_framing
+        || !(head.method.eq_ignore_ascii_case("GET")
+            || head.method.eq_ignore_ascii_case("HEAD")
+            || head.method.eq_ignore_ascii_case("OPTIONS")
+            || head.method.eq_ignore_ascii_case("TRACE"))
+    {
+        return false;
+    }
+    !head.headers.iter().any(|(name, _)| {
+        let name = name.to_ascii_lowercase();
+        matches!(
+            name.as_str(),
+            "content-length" | "transfer-encoding" | "expect" | "upgrade"
+        )
+    })
 }
 
 fn request_allows_local_keep_alive(head: &ParsedHead) -> bool {
@@ -5740,6 +5941,462 @@ mod tests {
         for request in &requests {
             assert!(
                 request.contains("\r\nConnection: keep-alive\r\n"),
+                "{request}"
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 2);
+        assert_eq!(snapshot.forwarded, 2);
+        assert_eq!(snapshot.failed, 0);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    fn read_test_origin_head(socket: &mut std::net::TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = socket.read(&mut buffer).unwrap();
+            assert!(read > 0, "origin closed before receiving request headers");
+            request.extend_from_slice(&buffer[..read]);
+        }
+        String::from_utf8(request).unwrap()
+    }
+
+    fn read_test_origin_request_with_body(socket: &mut std::net::TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 1024];
+        let head_end = loop {
+            if let Some(end) = header_end(&request) {
+                break end;
+            }
+            let read = socket.read(&mut buffer).unwrap();
+            assert!(read > 0, "origin closed before receiving request headers");
+            request.extend_from_slice(&buffer[..read]);
+        };
+        let head = std::str::from_utf8(&request[..head_end]).unwrap();
+        let length = head
+            .split("\r\n")
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        while request.len() < head_end + length {
+            let read = socket.read(&mut buffer).unwrap();
+            assert!(read > 0, "origin closed before receiving request body");
+            request.extend_from_slice(&buffer[..read]);
+        }
+        String::from_utf8(request[..head_end + length].to_vec()).unwrap()
+    }
+
+    #[test]
+    fn upstream_pool_eligibility_is_independent_from_client_reuse() {
+        fn head(method: &str, http11: bool, headers: &[(&str, &str)]) -> ParsedHead {
+            ParsedHead {
+                method: method.into(),
+                target: "/resource".into(),
+                headers: headers
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect(),
+                http11,
+            }
+        }
+        let closing = [("Connection", "close")];
+        assert!(request_allows_upstream_pool(
+            &head("GET", true, &closing),
+            false
+        ));
+        assert!(request_allows_upstream_pool(
+            &head("GET", false, &closing),
+            false
+        ));
+        for method in ["HEAD", "OPTIONS", "TRACE"] {
+            assert!(
+                request_allows_upstream_pool(&head(method, true, &closing), false),
+                "{method}"
+            );
+        }
+        for method in ["POST", "PUT", "PATCH", "DELETE", "CONNECT", "CUSTOM"] {
+            assert!(
+                !request_allows_upstream_pool(&head(method, true, &[]), false),
+                "{method}"
+            );
+        }
+        assert!(!request_allows_upstream_pool(&head("GET", true, &[]), true));
+        for headers in [
+            [("Content-Length", "0")],
+            [("content-length", "4")],
+            [("Transfer-Encoding", "chunked")],
+            [("Expect", "100-continue")],
+            [("Upgrade", "websocket")],
+        ] {
+            assert!(
+                !request_allows_upstream_pool(&head("GET", true, &headers), false),
+                "{headers:?}"
+            );
+        }
+
+        let fixed = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n";
+        assert_eq!(
+            upstream_pool_response_mode("GET", fixed),
+            Some(UpstreamPoolResponseMode::FixedLength(5))
+        );
+        assert_eq!(
+            upstream_pool_response_mode("OPTIONS", fixed),
+            Some(UpstreamPoolResponseMode::FixedLength(5))
+        );
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert_eq!(
+            upstream_pool_response_mode("TRACE", chunked),
+            Some(UpstreamPoolResponseMode::Chunked)
+        );
+        assert_eq!(
+            upstream_pool_response_mode(
+                "GET",
+                b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n\r\n"
+            ),
+            None
+        );
+        assert_eq!(
+            upstream_pool_response_mode(
+                "GET",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"
+            ),
+            None
+        );
+        assert_eq!(
+            upstream_pool_response_mode(
+                "GET",
+                b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n"
+            ),
+            None
+        );
+        let head_response =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 123\r\nConnection: keep-alive\r\n\r\n";
+        assert_eq!(
+            upstream_pool_response_mode("HEAD", head_response),
+            Some(UpstreamPoolResponseMode::HeadNoBody)
+        );
+        assert_eq!(
+            upstream_pool_response_mode(
+                "HEAD",
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
+            ),
+            None
+        );
+        assert_eq!(
+            upstream_pool_response_mode(
+                "HEAD",
+                b"HTTP/1.1 200 OK\r\nContent-Length: +5\r\nConnection: keep-alive\r\n\r\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn upstream_pool_reuses_fixed_connection_after_client_close() {
+        let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_thread = thread::spawn(move || {
+            let (mut socket, _) = origin.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let mut requests = Vec::new();
+            for (index, body) in ["first", "second"].into_iter().enumerate() {
+                requests.push(read_test_origin_head(&mut socket));
+                let connection = if index == 0 {
+                    "Connection: keep-alive\r\n"
+                } else {
+                    "Connection: close\r\n"
+                };
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{connection}\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap();
+                socket.flush().unwrap();
+            }
+            requests
+        });
+
+        let config = test_config(vec![rule(
+            "upstream-pool-closing-fixed",
+            "origin.test",
+            ".*",
+            Action::RewriteHost {
+                host: "127.0.0.1".into(),
+                port: Some(origin_port),
+                sni: None,
+                insecure: false,
+                request_headers: BTreeMap::new(),
+                response_headers: BTreeMap::new(),
+            },
+        )]);
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        for (path, body) in [("one", "first"), ("two", "second")] {
+            let response = raw_http(
+                proxy.local_addr(),
+                &format!(
+                    "GET http://origin.test/{path} HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n"
+                ),
+            );
+            assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+            assert_eq!(response.matches("Connection:").count(), 1, "{response}");
+            assert!(response.contains("\r\nConnection: close\r\n"), "{response}");
+            assert!(response.ends_with(&format!("\r\n\r\n{body}")), "{response}");
+        }
+        let requests = origin_thread.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert!(
+                request.contains("\r\nConnection: keep-alive\r\n"),
+                "{request}"
+            );
+            assert!(!request.contains("\r\nConnection: close\r\n"), "{request}");
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 2);
+        assert_eq!(snapshot.forwarded, 2);
+        assert_eq!(snapshot.failed, 0);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn upstream_pool_reuses_chunked_connection_after_closing_options_client() {
+        let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_thread = thread::spawn(move || {
+            let (mut socket, _) = origin.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let first = read_test_origin_head(&mut socket);
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: yes\r\n\r\n",
+                )
+                .unwrap();
+            socket.flush().unwrap();
+            let second = read_test_origin_head(&mut socket);
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecond",
+                )
+                .unwrap();
+            socket.flush().unwrap();
+            [first, second]
+        });
+
+        let config = test_config(vec![rule(
+            "upstream-pool-closing-options",
+            "origin.test",
+            ".*",
+            Action::RewriteHost {
+                host: "127.0.0.1".into(),
+                port: Some(origin_port),
+                sni: None,
+                insecure: false,
+                request_headers: BTreeMap::new(),
+                response_headers: BTreeMap::new(),
+            },
+        )]);
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        let first = raw_http(
+            proxy.local_addr(),
+            "OPTIONS http://origin.test/preflight HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n",
+        );
+        assert!(first.starts_with("HTTP/1.1 200 OK\r\n"), "{first}");
+        assert_eq!(first.matches("Connection:").count(), 1, "{first}");
+        assert!(first.contains("\r\nConnection: close\r\n"), "{first}");
+        assert_eq!(
+            first.matches("Transfer-Encoding: chunked").count(),
+            1,
+            "{first}"
+        );
+        assert!(
+            first.ends_with("5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: yes\r\n\r\n"),
+            "{first}"
+        );
+        let second = raw_http(
+            proxy.local_addr(),
+            "GET http://origin.test/after HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n",
+        );
+        assert!(second.starts_with("HTTP/1.1 200 OK\r\n"), "{second}");
+        assert!(second.ends_with("\r\n\r\nsecond"), "{second}");
+        let requests = origin_thread.join().unwrap();
+        assert!(requests[0].starts_with("OPTIONS /preflight HTTP/1.1\r\n"));
+        assert!(requests[1].starts_with("GET /after HTTP/1.1\r\n"));
+        for request in &requests {
+            assert!(
+                request.contains("\r\nConnection: keep-alive\r\n"),
+                "{request}"
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 2);
+        assert_eq!(snapshot.forwarded, 2);
+        assert_eq!(snapshot.failed, 0);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn upstream_pool_handles_head_without_consuming_following_response() {
+        let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_thread = thread::spawn(move || {
+            let (mut socket, _) = origin.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let first = read_test_origin_head(&mut socket);
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 123\r\nConnection: keep-alive\r\n\r\n",
+                )
+                .unwrap();
+            socket.flush().unwrap();
+            let second = read_test_origin_head(&mut socket);
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                )
+                .unwrap();
+            socket.flush().unwrap();
+            [first, second]
+        });
+
+        let config = test_config(vec![rule(
+            "upstream-pool-head",
+            "origin.test",
+            ".*",
+            Action::RewriteHost {
+                host: "127.0.0.1".into(),
+                port: Some(origin_port),
+                sni: None,
+                insecure: false,
+                request_headers: BTreeMap::new(),
+                response_headers: BTreeMap::new(),
+            },
+        )]);
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        let first = raw_http(
+            proxy.local_addr(),
+            "HEAD http://origin.test/head HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n",
+        );
+        assert!(first.starts_with("HTTP/1.1 200 OK\r\n"), "{first}");
+        assert_eq!(first.matches("Connection:").count(), 1, "{first}");
+        assert!(first.contains("\r\nConnection: close\r\n"), "{first}");
+        assert!(first.contains("\r\nContent-Length: 123\r\n"), "{first}");
+        assert!(first.ends_with("\r\n\r\n"), "{first:?}");
+        let second = raw_http(
+            proxy.local_addr(),
+            "GET http://origin.test/after-head HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n",
+        );
+        assert!(second.starts_with("HTTP/1.1 200 OK\r\n"), "{second}");
+        assert!(second.ends_with("\r\n\r\nhello"), "{second}");
+        let requests = origin_thread.join().unwrap();
+        assert!(requests[0].starts_with("HEAD /head HTTP/1.1\r\n"));
+        assert!(requests[1].starts_with("GET /after-head HTTP/1.1\r\n"));
+        for request in &requests {
+            assert!(
+                request.contains("\r\nConnection: keep-alive\r\n"),
+                "{request}"
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 2);
+        assert_eq!(snapshot.forwarded, 2);
+        assert_eq!(snapshot.failed, 0);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn upstream_pool_never_pools_post_or_body_bearing_requests() {
+        let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_thread = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = origin.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(8)))
+                    .unwrap();
+                requests.push(read_test_origin_request_with_body(&mut socket));
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                    )
+                    .unwrap();
+                socket.flush().unwrap();
+            }
+            requests
+        });
+
+        let config = test_config(vec![rule(
+            "upstream-pool-never-post",
+            "origin.test",
+            ".*",
+            Action::RewriteHost {
+                host: "127.0.0.1".into(),
+                port: Some(origin_port),
+                sni: None,
+                insecure: false,
+                request_headers: BTreeMap::new(),
+                response_headers: BTreeMap::new(),
+            },
+        )]);
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        for (method, path, body) in [("POST", "submit", "ping"), ("GET", "with-body", "data")] {
+            let response = raw_http(
+                proxy.local_addr(),
+                &format!(
+                    "{method} http://origin.test/{path} HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\nContent-Length: 4\r\n\r\n{body}"
+                ),
+            );
+            assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+            assert!(response.ends_with("\r\n\r\nok"), "{response}");
+        }
+        let requests = origin_thread.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("POST /submit HTTP/1.1\r\n"));
+        assert!(requests[0].ends_with("\r\n\r\nping"));
+        assert!(requests[1].starts_with("GET /with-body HTTP/1.1\r\n"));
+        assert!(requests[1].ends_with("\r\n\r\ndata"));
+        for request in &requests {
+            assert!(request.contains("\r\nConnection: close\r\n"), "{request}");
+            assert!(
+                !request.contains("\r\nConnection: keep-alive\r\n"),
                 "{request}"
             );
         }
