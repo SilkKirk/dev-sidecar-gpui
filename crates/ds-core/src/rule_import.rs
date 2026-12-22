@@ -506,7 +506,7 @@ mod tests {
     fn rule_ids_are_unique_against_existing_rules_and_default_disabled() {
         let text = r#"{ server: { intercepts: { "github.com": { ".*": { redirect: "https://mirror.example/x" } } } } }"#;
         let existing = vec![Rule {
-            id: "import-github.com---".into(),
+            id: "import-github-com---".into(),
             name: "existing".into(),
             description: String::new(),
             enabled: true,
@@ -516,7 +516,7 @@ mod tests {
         }];
         let outcome = convert_rule_text(text, &existing).unwrap();
         assert_eq!(outcome.rules.len(), 1);
-        assert!(outcome.rules[0].id.starts_with("import-github.com---"));
+        assert_eq!(outcome.rules[0].id, "import-github-com---2");
         assert_ne!(outcome.rules[0].id, existing[0].id);
         assert!(!outcome.rules[0].enabled);
     }
