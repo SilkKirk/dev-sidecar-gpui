@@ -793,6 +793,7 @@ async fn send_upstream_request(
 /// relayed in bounded chunks. The entire body is never buffered; each client
 /// read and upstream write is bounded by `timeout_duration`. Streaming
 /// requests never use the upstream pool or automatic retry.
+#[allow(clippy::too_many_arguments)]
 async fn send_streaming_upstream_request<S>(
     upstream: &mut Box<dyn IoStream>,
     outbound_head: &[u8],
