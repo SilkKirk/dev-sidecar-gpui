@@ -14,13 +14,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use rustls::pki_types::ServerName;
-use tokio::{
-    io::AsyncWriteExt,
-    net::TcpStream,
-    runtime::Builder,
-    sync::watch,
-    time::timeout,
-};
+use tokio::{io::AsyncWriteExt, net::TcpStream, runtime::Builder, sync::watch, time::timeout};
 use tokio_rustls::TlsConnector;
 
 use crate::{
@@ -241,10 +235,7 @@ async fn verify_http_on_tls(
             http_verified: false,
             http_status: Some(response.status),
             http_latency_ms: Some(http_latency_ms),
-            http_error: Some(format!(
-                "HTTP 校验返回非最终响应状态 {}",
-                response.status
-            )),
+            http_error: Some(format!("HTTP 校验返回非最终响应状态 {}", response.status)),
         },
         Ok(Err(error)) => CandidateProbe {
             address,
@@ -813,7 +804,9 @@ mod tests {
 
         let router = enabled_router();
         let now = Instant::now();
-        router.record_report(report("github.com", candidates, now)).unwrap();
+        router
+            .record_report(report("github.com", candidates, now))
+            .unwrap();
         let outcome = router.apply_fastest(now).unwrap();
         assert_eq!(outcome.applied.len(), 1);
         assert_eq!(
