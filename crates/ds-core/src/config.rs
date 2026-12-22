@@ -121,6 +121,8 @@ pub struct ServerConfig {
     pub default_timeout_ms: u64,
     pub max_request_body_bytes: usize,
     pub max_header_bytes: usize,
+    /// Opt-in streaming for fixed-length forwarded request bodies. Defaults off.
+    pub stream_request_body: bool,
 }
 
 impl Default for ServerConfig {
@@ -133,6 +135,7 @@ impl Default for ServerConfig {
             default_timeout_ms: 20_000,
             max_request_body_bytes: 32 * 1024 * 1024,
             max_header_bytes: 64 * 1024,
+            stream_request_body: false,
         }
     }
 }
@@ -311,6 +314,14 @@ mod tests {
         let mut config = Config::default();
         config.server.port = 0;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn streaming_request_body_defaults_off_and_old_configs_remain_compatible() {
+        assert!(!Config::default().server.stream_request_body);
+        let legacy = parse_config_text(r#"{"version":1,"server":{"port":31200},"rules":[]}"#).unwrap();
+        assert!(!legacy.server.stream_request_body);
+        assert_eq!(legacy.server.port, 31200);
     }
 
     #[test]
