@@ -44,9 +44,10 @@
 | `port` | `31181` | 与上游一致的默认端口，范围 1024–65535（界面限制；配置校验只要求非 0）。 |
 | `intercept` | `true` | 是否对命中启用非 `pass` 规则的 HTTPS 主机做 MITM。关闭后 HTTPS 只做隧道转发，HTTPS 上的规则动作不生效。 |
 | `verify_upstream_tls` | `true` | 校验上游 TLS 证书。关闭会接受任意上游证书，仅建议排障时使用。 |
-| `default_timeout_ms` | `20000` | 上游 TCP 连接、TLS 握手、首次读取上游响应头，以及响应头跨首读聚合阶段后续读取的完成截止时间（毫秒）。 |
+| `default_timeout_ms` | `20000` | 上游 TCP 连接、TLS 握手、首次读取上游响应头、响应头跨首读聚合阶段后续读取的完成截止时间，以及 `stream_request_body` 开启时请求体每次读取/写入/flush 的时限（毫秒）。 |
 | `max_request_body_bytes` | `33554432` | 单请求体上限（32 MiB）。 |
 | `max_header_bytes` | `65536` | 请求头上限，以及需完整收集的转发响应头上限（64 KiB）。 |
+| `stream_request_body` | `false` | 是否对已知正数固定 `Content-Length` 的转发请求体启用有界流式上传。默认关闭；开启后仍受 `max_request_body_bytes` 与 `default_timeout_ms` 限制，不进入上游池、不重试；chunked、零长度与无体请求继续整块缓冲。需要重启代理生效。 |
 
 ### `dns_routing`
 
@@ -73,12 +74,13 @@
 
 ### 请求体与 `Expect: 100-continue`
 
-`max_request_body_bytes` 限制的是解码后的请求正文字节数：带 `Content-Length` 的请求按声明长度检查；`Transfer-Encoding: chunked` 请求在解码过程中累计实际正文，超过上限立即以 400 拒绝且不会连接上游。请求体（包括 chunked 解码结果）会整块缓冲在内存中后再转发，当前不是流式上传，也不支持 keep-alive 复用。
+`max_request_body_bytes` 限制的是解码后的请求正文字节数：带 `Content-Length` 的请求按声明长度检查；`Transfer-Encoding: chunked` 请求在解码过程中累计实际正文，超过上限立即以 400 拒绝且不会连接上游。默认 `stream_request_body = false` 时，请求体（包括 chunked 解码结果）会整块缓冲在内存中后再转发，不支持客户端 keep-alive 复用。开启可选的固定长度流式上传时见下文。
 
+- **可选固定长度流式上传（`server.stream_request_body = true`，默认关闭）**：仅对将被转发且非 WebSocket、已知正数 `Content-Length` 的请求体生效；`Content-Length > max_request_body_bytes` 或 framing 非法仍在连接上游前返回 400/Failed。代理先发送由统一头构造器生成的上游头：移除原逐跳头和原 `Content-Length`/`Transfer-Encoding`，重建单个等于声明长度的 `Content-Length`，强制上游 `Connection: close`，再应用静态 `request_headers` 编辑。随后将随请求头读到的正文前缀及后续正文按每次最多 16 KiB 从客户端流式写入上游，不整体缓冲，也不发送超过声明长度的字节。每次客户端读取、上游写入/flush 与等待响应均受 `default_timeout_ms` 限制；客户端提前 EOF/读超时/读错返回 400/Failed，上游写失败返回 502/Failed，写/flush 超时返回 504/Failed，发生正文流式错误后立即丢弃上游连接且绝不重试。流式请求始终强制上游 `Connection: close`，不取用/放回上游池，也不启用客户端 keep-alive；响应沿用既有非复用/关闭路径。`Transfer-Encoding: chunked`（含 trailer）仍走原有有界整块缓冲、解码与 `Content-Length` 重写，本首增量不流式化；`Content-Length: 0` 与无体请求同样走原路径。
 - 带 `Content-Length` 的转发请求保留原正文，并以同一长度重新生成上游 `Content-Length`；重复且冲突的 `Content-Length` 会被拒绝。
 - `Transfer-Encoding: chunked` 必须是唯一传输编码（`identity` 可忽略）。支持分块扩展（`;ext=...`，忽略内容）和 trailer 段；trailer 会被读取但不转发。分块长度行或 trailer 单行上限 8 KiB，trailer 总计上限 64 KiB，畸形长度、缺少分块末尾 CRLF、提前 EOF 都返回 400。
 - 请求同时带 `Transfer-Encoding: chunked` 与 `Content-Length`、携带多个未知/嵌套传输编码（如 `gzip, chunked`）时明确拒绝。上游发送解码后的正文，移除 `Transfer-Encoding`、`Trailer` 与 `Expect`，并改发准确的 `Content-Length`。
-- 对将被转发的非空请求（含 chunked），若客户端发送 `Expect: 100-continue`，代理先回复 `HTTP/1.1 100 Continue`，再读取并转发。重定向、阻断、Mock 等本地动作直接返回最终响应，不读取请求体。上游已改为立即发送缓冲正文，因此不会把 `Expect` 头转发给上游。
+- 对将被转发的非空请求（含 chunked 与固定长度流式上传），若客户端发送 `Expect: 100-continue`，代理先回复 `HTTP/1.1 100 Continue`，再读取并转发。重定向、阻断、Mock 等本地动作直接返回最终响应，不读取请求体。上游已改为立即发送缓冲正文，因此不会把 `Expect` 头转发给上游。
 - 请求方向的 `Transfer-Encoding: chunked` 会被解码并按实际字节数重写为 `Content-Length`；响应方向的 `chunked` 不重写分块，只在满足 keep-alive 条件时原样流式复制并跟踪分块边界（见下节）；无 `Content-Length`/`Transfer-Encoding` 的 close-delimited 响应在满足条件时会被重新分帧为 `chunked`，其余情况仍按关闭定界流式复制。请求与响应均未实现 gzip/deflate 自动解压；HTTPS 内的同样请求体规则仅进入按需 MITM 的流量，未命中规则的 CONNECT 隧道保持原样透传。
 
 ### WebSocket 升级（HTTP/1.1 Upgrade）
