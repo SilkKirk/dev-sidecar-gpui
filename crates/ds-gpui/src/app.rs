@@ -11,9 +11,10 @@ use std::{
 use ds_core::{
     Action, CertificateAuthority, CheckStatus, Config, ConfigStore, DIAGNOSTIC_PORT,
     DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage, DiagnosticStageKind, DiagnosticsOptions,
-    ImportFindingKind, ImportOutcome, Outcome, Rule, RuleAuditKind, RuleSet, RunningProxy, Stats,
-    StatsSnapshot, Tool, ToolchainManager, ToolchainState, ToolchainStatus, convert_rule_text,
-    default_home, rule_templates, run_github_diagnostics_blocking, system_proxy,
+    ImportFindingKind, ImportOutcome, Outcome, RepairPlan, Rule, RuleAuditKind, RuleSet,
+    RunningProxy, Stats, StatsSnapshot, Tool, ToolchainManager, ToolchainState, ToolchainStatus,
+    apply_plan, convert_rule_text, default_home, plan_from_finding, rule_templates,
+    run_github_diagnostics_blocking, system_proxy,
 };
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement, PathPromptOptions, Render,
@@ -116,6 +117,9 @@ pub struct DevSidecarApp {
     diagnostics_report: Option<DiagnosticReport>,
     import_report: Option<ImportOutcome>,
     import_error: Option<String>,
+    /// Repair awaiting explicit user confirmation. Nothing is written before
+    /// the user clicks the confirm button.
+    pending_repair: Option<RepairPlan>,
 }
 
 impl DevSidecarApp {
@@ -210,6 +214,7 @@ impl DevSidecarApp {
             diagnostics_report: None,
             import_report: None,
             import_error: None,
+            pending_repair: None,
         }
     }
 
@@ -490,6 +495,85 @@ impl DevSidecarApp {
             )),
             Err(error) => Notice::error(format!("规则已切换，但保存配置失败：{error:#}")),
         });
+        cx.notify();
+    }
+
+    /// Prepare a repair from a read-only audit finding. Only builds a plan and
+    /// shows a preview; no configuration is modified until `confirm_repair`.
+    fn request_repair(&mut self, finding: &ds_core::RuleAuditFinding, cx: &mut Context<Self>) {
+        let Some(plan) = plan_from_finding(finding, &self.config.rules) else {
+            self.notice = Some(Notice::error("该提示没有可执行的修复动作，或规则已处理"));
+            cx.notify();
+            return;
+        };
+        self.pending_repair = Some(plan.clone());
+        self.notice = Some(Notice::ok(format!(
+            "修复预览：{}「{}」。请确认后再执行；执行后可随时重新启用。",
+            plan.kind.label(),
+            plan.rule_name
+        )));
+        cx.notify();
+    }
+
+    /// Copy the audit suggestion (rule id + message) to the clipboard for the
+    /// user to act on manually. Never modifies configuration.
+    fn copy_audit_suggestion(&mut self, finding: &ds_core::RuleAuditFinding, cx: &mut Context<Self>) {
+        let text = format!("规则 `{}`：{}", finding.rule_id, finding.message);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        self.notice = Some(Notice::ok("建议已复制到剪贴板"));
+        cx.notify();
+    }
+
+    /// Apply the confirmed repair plan using the same compile / hot-reload /
+    /// save rollback path as the ordinary rule toggle.
+    fn confirm_repair(&mut self, cx: &mut Context<Self>) {
+        let Some(plan) = self.pending_repair.clone() else {
+            self.notice = Some(Notice::error("没有待确认的修复动作"));
+            cx.notify();
+            return;
+        };
+        let rule_id = plan.rule_id.clone();
+        let rule_name = plan.rule_name.clone();
+        if !apply_plan(&plan, &mut self.config.rules) {
+            self.pending_repair = None;
+            self.notice = Some(Notice::error("规则状态已变化，修复未执行"));
+            cx.notify();
+            return;
+        }
+        if let Err(error) = RuleSet::compile(&self.config.rules) {
+            undo_plan(&plan, &mut self.config.rules);
+            self.notice = Some(Notice::error(format!("修复后规则编译失败，已回滚：{error:#}")));
+            cx.notify();
+            return;
+        }
+        if let Some(proxy) = &self.running
+            && let Err(error) = proxy.reload_rules(&self.config)
+        {
+            undo_plan(&plan, &mut self.config.rules);
+            let _ = proxy.reload_rules(&self.config);
+            self.notice = Some(Notice::error(format!("修复热更新失败，已回滚：{error:#}")));
+            cx.notify();
+            return;
+        }
+        if let Err(error) = self.store.save(&self.config) {
+            undo_plan(&plan, &mut self.config.rules);
+            if let Some(proxy) = &self.running {
+                let _ = proxy.reload_rules(&self.config);
+            }
+            self.notice = Some(Notice::error(format!("修复保存失败，已回滚：{error:#}")));
+            cx.notify();
+            return;
+        }
+        self.pending_repair = None;
+        self.notice = Some(Notice::ok(format!(
+            "已停用规则「{rule_name}」（id: {rule_id}）；可在规则列表中随时重新启用"
+        )));
+        cx.notify();
+    }
+
+    fn cancel_repair(&mut self, cx: &mut Context<Self>) {
+        self.pending_repair = None;
+        self.notice = Some(Notice::ok("已取消修复动作，配置未修改"));
         cx.notify();
     }
 
@@ -1730,28 +1814,109 @@ impl DevSidecarApp {
                         | RuleAuditKind::SensitiveRequestHeader
                         | RuleAuditKind::RedirectCredentials => (DANGER, DANGER_SOFT),
                     };
-                    panel = panel.child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap_2()
-                            .child(div().flex_none().child(pill(
-                                finding.kind.label(),
-                                finding_fg,
-                                finding_bg,
-                            )))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_sm()
-                                    .text_color(rgb(TEXT_SOFT))
-                                    .child(format!(
-                                        "规则 `{}`：{}",
-                                        finding.rule_id, finding.message
-                                    )),
-                            ),
-                    );
+                    let actionable = finding.kind == RuleAuditKind::Shadowed;
+                    let copied = finding.clone();
+                    let repair_finding = finding.clone();
+                    let mut row = div()
+                        .w_full()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .child(div().flex_none().child(pill(
+                            finding.kind.label(),
+                            finding_fg,
+                            finding_bg,
+                        )))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .text_color(rgb(TEXT_SOFT))
+                                .child(format!(
+                                    "规则 `{}`：{}",
+                                    finding.rule_id, finding.message
+                                )),
+                        )
+                        .child(
+                            button("复制建议", ButtonKind::Secondary)
+                                .id(SharedString::from(format!(
+                                    "audit-copy-{}",
+                                    finding.rule_id
+                                )))
+                                .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.copy_audit_suggestion(&copied, cx);
+                                })),
+                        );
+                    if actionable {
+                        row = row.child(
+                            button("修复", ButtonKind::Secondary)
+                                .id(SharedString::from(format!(
+                                    "audit-fix-{}",
+                                    finding.rule_id
+                                )))
+                                .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.request_repair(&repair_finding, cx);
+                                })),
+                        );
+                    }
+                    panel = panel.child(row);
+                }
+                // Explicit confirmation preview: nothing has been written yet.
+                if let Some(plan) = &self.pending_repair {
+                    panel = panel
+                        .child(
+                            div()
+                                .w_full()
+                                .rounded_md()
+                                .bg(rgb(WARN_SOFT))
+                                .p_3()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT))
+                                        .child(format!(
+                                            "待确认修复：{}「{}」",
+                                            plan.kind.label(),
+                                            plan.rule_name
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child("确认后将停用该规则并保存配置；可在规则列表中随时重新启用。确认前配置未修改。"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(
+                                            button("确认修复", ButtonKind::Primary)
+                                                .id("audit-repair-confirm")
+                                                .hover(|style| style.bg(rgb(ACCENT_HOVER)))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.confirm_repair(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            button("取消", ButtonKind::Secondary)
+                                                .id("audit-repair-cancel")
+                                                .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cancel_repair(cx);
+                                                })),
+                                        ),
+                                ),
+                        );
                 }
                 root = root.child(panel);
             }

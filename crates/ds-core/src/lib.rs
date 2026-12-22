@@ -9,6 +9,7 @@ pub mod diagnostics;
 pub mod proxy;
 pub mod rule_audit;
 pub mod rule_import;
+pub mod rule_repair;
 pub mod rules;
 pub mod stats;
 pub mod system_proxy;
@@ -26,6 +27,7 @@ pub use rule_import::{
     ImportFinding, ImportFindingKind, ImportOutcome, MAX_IMPORT_BYTES, MAX_IMPORT_RULES,
     convert_rule_text,
 };
+pub use rule_repair::{RepairKind, RepairPlan, apply_plan, plan_from_finding, undo_plan};
 pub use rules::{
     Action, Rule, RuleAuditFinding, RuleAuditKind, RuleSet, RuleTemplate, rule_templates,
 };
