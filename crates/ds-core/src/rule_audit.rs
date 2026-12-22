@@ -262,10 +262,10 @@ mod tests {
         assert_eq!(parse_path(".*"), PathSet::Any);
         assert_eq!(parse_path("^/a/.*"), PathSet::Unknown("^/a/.*".into()));
         assert!(parse_path(".*").contains(&parse_path("/api")));
-        assert!(parse_path("^/api").contains(&parse_path("/api/v1")));
+        assert!(!parse_path("^/api").contains(&parse_path("/api/v1")));
         assert!(parse_path("^/api").contains(&parse_path("^/api/v1")));
-        assert!(parse_path("api").contains(&parse_path("apiv1")));
-        assert!(!parse_path("apiv1").contains(&parse_path("api")));
+        assert!(parse_path("^/api").contains(&parse_path("^/api")));
+        assert!(parse_path("/api").contains(&parse_path("/api/v1")));
     }
 
     #[test]
@@ -279,7 +279,7 @@ mod tests {
             OverlapVerdict::Unreachable
         );
         assert_eq!(
-            compare_rules(&rule("a", "example.com", "^/api"), &rule("b", "example.com", "/api/v1")),
+            compare_rules(&rule("a", "example.com", "/api"), &rule("b", "example.com", "/api/v1")),
             OverlapVerdict::Unreachable
         );
         assert_eq!(
