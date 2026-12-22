@@ -114,23 +114,24 @@ mod tests {
     #[test]
     fn only_shadowed_enabled_rules_are_planned() {
         let rules = vec![rule("shadowed", true), rule("disabled", false)];
-        let plan = plan_from_finding(&finding(RuleAuditKind::Shadowed, "shadowed"), &rules).unwrap();
+        let plan =
+            plan_from_finding(&finding(RuleAuditKind::Shadowed, "shadowed"), &rules).unwrap();
         assert_eq!(plan.kind, RepairKind::DisableShadowed);
         assert_eq!(plan.rule_name, "规则 shadowed");
         assert!(plan.previous_enabled);
         assert!(plan_from_finding(&finding(RuleAuditKind::Shadowed, "disabled"), &rules).is_none());
         assert!(plan_from_finding(&finding(RuleAuditKind::Shadowed, "missing"), &rules).is_none());
-        assert!(plan_from_finding(
-            &finding(RuleAuditKind::PartialOverlap, "shadowed"),
-            &rules
-        )
-        .is_none());
+        assert!(
+            plan_from_finding(&finding(RuleAuditKind::PartialOverlap, "shadowed"), &rules)
+                .is_none()
+        );
     }
 
     #[test]
     fn apply_and_undo_are_exact_and_idempotent() {
         let mut rules = vec![rule("shadowed", true), rule("other", true)];
-        let plan = plan_from_finding(&finding(RuleAuditKind::Shadowed, "shadowed"), &rules).unwrap();
+        let plan =
+            plan_from_finding(&finding(RuleAuditKind::Shadowed, "shadowed"), &rules).unwrap();
         assert!(apply_plan(&plan, &mut rules));
         assert!(!rules[0].enabled);
         assert!(rules[1].enabled);

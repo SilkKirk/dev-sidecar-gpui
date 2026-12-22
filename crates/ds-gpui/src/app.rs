@@ -517,7 +517,11 @@ impl DevSidecarApp {
 
     /// Copy the audit suggestion (rule id + message) to the clipboard for the
     /// user to act on manually. Never modifies configuration.
-    fn copy_audit_suggestion(&mut self, finding: &ds_core::RuleAuditFinding, cx: &mut Context<Self>) {
+    fn copy_audit_suggestion(
+        &mut self,
+        finding: &ds_core::RuleAuditFinding,
+        cx: &mut Context<Self>,
+    ) {
         let text = format!("规则 `{}`：{}", finding.rule_id, finding.message);
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         self.notice = Some(Notice::ok("建议已复制到剪贴板"));
@@ -542,7 +546,9 @@ impl DevSidecarApp {
         }
         if let Err(error) = RuleSet::compile(&self.config.rules) {
             undo_plan(&plan, &mut self.config.rules);
-            self.notice = Some(Notice::error(format!("修复后规则编译失败，已回滚：{error:#}")));
+            self.notice = Some(Notice::error(format!(
+                "修复后规则编译失败，已回滚：{error:#}"
+            )));
             cx.notify();
             return;
         }
@@ -1833,10 +1839,7 @@ impl DevSidecarApp {
                                 .min_w_0()
                                 .text_sm()
                                 .text_color(rgb(TEXT_SOFT))
-                                .child(format!(
-                                    "规则 `{}`：{}",
-                                    finding.rule_id, finding.message
-                                )),
+                                .child(format!("规则 `{}`：{}", finding.rule_id, finding.message)),
                         )
                         .child(
                             button("复制建议", ButtonKind::Secondary)
@@ -1852,10 +1855,7 @@ impl DevSidecarApp {
                     if actionable {
                         row = row.child(
                             button("修复", ButtonKind::Secondary)
-                                .id(SharedString::from(format!(
-                                    "audit-fix-{}",
-                                    finding.rule_id
-                                )))
+                                .id(SharedString::from(format!("audit-fix-{}", finding.rule_id)))
                                 .hover(|style| style.bg(rgb(PANEL_HOVER)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.request_repair(&repair_finding, cx);
