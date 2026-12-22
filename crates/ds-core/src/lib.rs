@@ -23,6 +23,10 @@ pub use diagnostics::{
     DiagnosticStageKind, DiagnosticsOptions, TcpCandidate, run_github_diagnostics,
     run_github_diagnostics_blocking,
 };
+pub use exit_guard::{
+    ExitDecision, ExitGuardState, OwnedResource, RecoveryOutcome, apply_decision,
+    block_after_failure, blocked_message, evaluate_recovery,
+};
 pub use proxy::RunningProxy;
 pub use rule_import::{
     ImportFinding, ImportFindingKind, ImportOutcome, MAX_IMPORT_BYTES, MAX_IMPORT_RULES,
