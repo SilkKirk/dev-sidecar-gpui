@@ -3423,7 +3423,7 @@ impl DevSidecarApp {
                             div()
                                 .text_lg()
                                 .font_weight(FontWeight::BOLD)
-                                .child("DevSidecar GPUI"),
+                                .child(format!("DevSidecar GPUI v{}", env!("CARGO_PKG_VERSION"))),
                         )
                         .child(
                             div()

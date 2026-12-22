@@ -26,7 +26,9 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(1040.0), px(700.0))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("DevSidecar · Rust + GPUI".into()),
+                    title: Some(
+                        format!("DevSidecar v{} · Rust + GPUI", env!("CARGO_PKG_VERSION")).into(),
+                    ),
                     ..Default::default()
                 }),
                 app_id: Some("dev-sidecar-gpui".into()),

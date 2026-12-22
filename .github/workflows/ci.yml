@@ -80,6 +80,67 @@ jobs:
             $reader.Dispose()
             $stream.Dispose()
           }
+      - name: Verify Windows icon and version resources
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:GITHUB_WORKSPACE
+          $path = Join-Path $root 'target\release\dev-sidecar-gpui.exe'
+
+          $cargo = Get-Content (Join-Path $root 'Cargo.toml') -Raw
+          $match = [regex]::Match($cargo, '(?m)^version\s*=\s*"([^"]+)"')
+          if (-not $match.Success) { throw 'Cannot read workspace version from Cargo.toml.' }
+          $expected = $match.Groups[1].Value
+          Write-Host "Expected version = $expected"
+
+          $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($path)
+          Write-Host ("FileVersion={0}; ProductVersion={1}; FileDescription={2}; ProductName={3}; OriginalFilename={4}" -f $info.FileVersion, $info.ProductVersion, $info.FileDescription, $info.ProductName, $info.OriginalFilename)
+          if (-not $info.FileVersion.StartsWith($expected)) { throw "FileVersion '$($info.FileVersion)' does not start with $expected" }
+          if (-not $info.ProductVersion.StartsWith($expected)) { throw "ProductVersion '$($info.ProductVersion)' does not start with $expected" }
+          if ($info.FileDescription -ne 'DevSidecar GPUI') { throw "Unexpected FileDescription: $($info.FileDescription)" }
+          if ($info.ProductName -ne 'DevSidecar GPUI') { throw "Unexpected ProductName: $($info.ProductName)" }
+
+          $bytes = [System.IO.File]::ReadAllBytes($path)
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+          $coff = $peOffset + 4
+          $sectionCount = [BitConverter]::ToUInt16($bytes, $coff + 2)
+          $optionalSize = [BitConverter]::ToUInt16($bytes, $coff + 16)
+          $optional = $coff + 20
+          $magic = [BitConverter]::ToUInt16($bytes, $optional)
+          $dataDirectories = if ($magic -eq 0x20B) { $optional + 112 } else { $optional + 96 }
+          $resourceRva = [BitConverter]::ToUInt32($bytes, $dataDirectories + 16)
+          $resourceSize = [BitConverter]::ToUInt32($bytes, $dataDirectories + 20)
+          if ($resourceRva -eq 0 -or $resourceSize -eq 0) { throw 'Executable has no resource directory.' }
+
+          $sections = $optional + $optionalSize
+          $resourceOffset = -1
+          for ($i = 0; $i -lt $sectionCount; $i++) {
+            $section = $sections + $i * 40
+            $virtualSize = [BitConverter]::ToUInt32($bytes, $section + 8)
+            $virtualAddress = [BitConverter]::ToUInt32($bytes, $section + 12)
+            $rawSize = [BitConverter]::ToUInt32($bytes, $section + 16)
+            $rawPointer = [BitConverter]::ToUInt32($bytes, $section + 20)
+            $span = [Math]::Max($virtualSize, $rawSize)
+            if ($resourceRva -ge $virtualAddress -and $resourceRva -lt ($virtualAddress + $span)) {
+              $resourceOffset = $resourceRva - $virtualAddress + $rawPointer
+              break
+            }
+          }
+          if ($resourceOffset -lt 0) { throw 'Resource directory RVA is not inside any section.' }
+
+          $named = [BitConverter]::ToUInt16($bytes, $resourceOffset + 12)
+          $ids = [BitConverter]::ToUInt16($bytes, $resourceOffset + 14)
+          $types = @()
+          for ($i = 0; $i -lt $named + $ids; $i++) {
+            $entry = $resourceOffset + 16 + $i * 8
+            $nameId = [BitConverter]::ToUInt32($bytes, $entry)
+            if (($nameId -band 0x80000000) -eq 0) { $types += [int]$nameId }
+          }
+          Write-Host ("Resource types = {0}" -f ($types -join ', '))
+          foreach ($required in 3, 14, 16) {
+            if ($types -notcontains $required) { throw "Missing required resource type $required (3=RT_ICON, 14=RT_GROUP_ICON, 16=RT_VERSION)." }
+          }
+          Write-Host 'PE icon and version resources verified.'
       - name: Upload Windows executable
         uses: actions/upload-artifact@v4
         with:
