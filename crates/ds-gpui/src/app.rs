@@ -14,7 +14,7 @@ use ds_core::{
     ImportFindingKind, ImportOutcome, Outcome, RepairPlan, Rule, RuleAuditKind, RuleSet,
     RunningProxy, Stats, StatsSnapshot, Tool, ToolchainManager, ToolchainState, ToolchainStatus,
     apply_plan, convert_rule_text, default_home, plan_from_finding, rule_templates,
-    run_github_diagnostics_blocking, system_proxy,
+    run_github_diagnostics_blocking, system_proxy, undo_plan,
 };
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement, PathPromptOptions, Render,
