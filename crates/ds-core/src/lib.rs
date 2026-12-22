@@ -7,6 +7,7 @@ pub mod ca;
 pub mod config;
 pub mod diagnostics;
 pub mod proxy;
+pub mod rule_audit;
 pub mod rule_import;
 pub mod rules;
 pub mod stats;

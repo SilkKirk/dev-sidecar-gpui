@@ -124,6 +124,10 @@ pub enum RuleAuditKind {
     RedirectCredentials,
     /// A later enabled rule has the same match scope as an earlier enabled rule and cannot win.
     Shadowed,
+    /// A later rule overlaps an earlier one, but neither fully contains the other.
+    PartialOverlap,
+    /// Patterns are too complex to prove overlap; shared literal tokens suggest human review.
+    NeedsManualReview,
 }
 
 impl RuleAuditKind {
@@ -134,11 +138,16 @@ impl RuleAuditKind {
             Self::SensitiveRequestHeader => "静态敏感请求头",
             Self::RedirectCredentials => "重定向含凭据",
             Self::Shadowed => "规则被遮蔽",
+            Self::PartialOverlap => "规则部分重叠",
+            Self::NeedsManualReview => "需人工审查",
         }
     }
 
     pub fn is_security(self) -> bool {
-        !matches!(self, Self::Shadowed)
+        !matches!(
+            self,
+            Self::Shadowed | Self::PartialOverlap | Self::NeedsManualReview
+        )
     }
 }
 
@@ -610,6 +619,7 @@ impl RuleSet {
     /// execute traffic, rewrite rules, or attempt general regex inclusion proofs.
     pub fn audit(&self) -> Vec<RuleAuditFinding> {
         let mut findings = Vec::new();
+        let mut pairs = 0usize;
         for (index, compiled) in self.rules.iter().enumerate() {
             let rule = &compiled.rule;
             if !rule.enabled {
@@ -674,21 +684,44 @@ impl RuleSet {
                 });
             }
 
-            let host_pattern = rule.host.trim();
-            if let Some(earlier) = self.rules[..index].iter().find(|earlier| {
-                earlier.rule.enabled
-                    && earlier.rule.host.trim() == host_pattern
-                    && (earlier.rule.path == rule.path
-                        || (earlier.rule.is_host_only() && rule.is_host_only()))
-            }) {
-                findings.push(RuleAuditFinding {
-                    rule_id: rule.id.clone(),
-                    kind: RuleAuditKind::Shadowed,
-                    message: format!(
-                        "与更靠前的启用规则 `{}` 的 host 与 path 匹配范围相同；因首个同时命中的规则生效，本规则不会命中任何请求。可调整顺序、收窄前一条或停用其中之一。",
-                        earlier.rule.id
-                    ),
-                });
+            // Conservative overlap/reachability analysis over earlier enabled
+            // rules. Bounded by MAX_AUDIT_PAIRS to keep the UI responsive.
+            for earlier in self.rules[..index].iter().filter(|item| item.rule.enabled) {
+                if pairs >= crate::rule_audit::MAX_AUDIT_PAIRS {
+                    break;
+                }
+                pairs += 1;
+                use crate::rule_audit::OverlapVerdict::*;
+                match crate::rule_audit::compare_rules(&earlier.rule, rule) {
+                    Unreachable => {
+                        findings.push(RuleAuditFinding {
+                            rule_id: rule.id.clone(),
+                            kind: RuleAuditKind::Shadowed,
+                            message: format!(
+                                "与更靠前的启用规则 `{}` 的 host 与 path 匹配范围存在包含关系；因首个同时命中的规则生效，本规则不会命中任何请求。可调整顺序、收窄前一条或停用其中之一。",
+                                earlier.rule.id
+                            ),
+                        });
+                        break;
+                    }
+                    PartialOverlap => findings.push(RuleAuditFinding {
+                        rule_id: rule.id.clone(),
+                        kind: RuleAuditKind::PartialOverlap,
+                        message: format!(
+                            "与更靠前的启用规则 `{}` 的 host 和 path 范围部分重叠：存在两者都能匹配的请求，但两者都不完全包含对方。两规则可能按请求不同交替命中，请确认优先级是否符合预期。",
+                            earlier.rule.id
+                        ),
+                    }),
+                    NeedsReview => findings.push(RuleAuditFinding {
+                        rule_id: rule.id.clone(),
+                        kind: RuleAuditKind::NeedsManualReview,
+                        message: format!(
+                            "与更靠前的启用规则 `{}` 的 host/path 可能重叠，但表达式过于复杂，无法静态证明；两者含相同字面片段。请人工检查 host/path 表达式与优先级，本提示不表示一定冲突。",
+                            earlier.rule.id
+                        ),
+                    }),
+                    NoFinding => {}
+                }
             }
         }
         findings
