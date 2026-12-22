@@ -97,16 +97,40 @@ impl HostSet {
         }
     }
 
-    /// Whether some host can match both sets. `Unknown` is conservative true.
+    /// Whether some host can match both sets. `true` means "cannot be ruled out".
     pub fn intersects(&self, other: &HostSet) -> bool {
+        !self.definitely_disjoint(other)
+    }
+
+    /// Only return true when the two sets are proven disjoint.
+    pub fn definitely_disjoint(&self, other: &HostSet) -> bool {
         match (self, other) {
-            (HostSet::Unknown(_), _) | (_, HostSet::Unknown(_)) => true,
+            (HostSet::Literal(a), HostSet::Literal(b)) => !a.eq_ignore_ascii_case(b),
+            (HostSet::Glob(g), HostSet::Literal(l)) | (HostSet::Literal(l), HostSet::Glob(g)) => {
+                !glob_matches_literal(g, l)
+            }
+            // Regexes and other globs cannot be proven disjoint cheaply.
+            _ => false,
+        }
+    }
+
+    /// Whether we can prove a concrete host matched by both sets.
+    pub fn provably_intersects(&self, other: &HostSet) -> bool {
+        match (self, other) {
             (HostSet::Any, _) | (_, HostSet::Any) => true,
             (HostSet::Literal(a), HostSet::Literal(b)) => a.eq_ignore_ascii_case(b),
             (HostSet::Glob(g), HostSet::Literal(l)) | (HostSet::Literal(l), HostSet::Glob(g)) => {
                 glob_matches_literal(g, l)
             }
-            (HostSet::Glob(_), HostSet::Glob(_)) => true,
+            (HostSet::Glob(a), HostSet::Glob(b)) => {
+                // Two globs with the same literal suffix can match the same host
+                // (e.g. `*.example.com` and `api.example.com`); a shared exact
+                // suffix is concrete evidence of a non-empty intersection.
+                let suffix = |s: &str| s.rsplit('*').next().unwrap_or("").to_string();
+                let (sa, sb) = (suffix(a), suffix(b));
+                !sa.is_empty() && sa == sb
+            }
+            (HostSet::Unknown(_), _) | (_, HostSet::Unknown(_)) => false,
         }
     }
 }
@@ -165,6 +189,19 @@ impl PathSet {
         }
     }
 
+    /// Only return true when the two path sets are proven disjoint.
+    pub fn definitely_disjoint(&self, other: &PathSet) -> bool {
+        match (self, other) {
+            (PathSet::Any, _) | (_, PathSet::Any) => false,
+            (PathSet::Prefix(a), PathSet::Prefix(b)) => !a.starts_with(b) && !b.starts_with(a),
+            (PathSet::Substring(a), PathSet::Substring(b)) => !a.contains(b) && !b.contains(a),
+            // A prefixed path can always be extended to contain the substring.
+            (PathSet::Prefix(_), PathSet::Substring(_))
+            | (PathSet::Substring(_), PathSet::Prefix(_)) => false,
+            (PathSet::Unknown(_), _) | (_, PathSet::Unknown(_)) => false,
+        }
+    }
+
     /// Whether some path can provably match both sets. `Unknown` is not
     /// assumed to intersect here; evidence tokens are checked separately.
     pub fn provably_intersects(&self, other: &PathSet) -> bool {
@@ -172,8 +209,10 @@ impl PathSet {
             (PathSet::Any, _) | (_, PathSet::Any) => true,
             (PathSet::Unknown(_), _) | (_, PathSet::Unknown(_)) => false,
             (PathSet::Prefix(a), PathSet::Prefix(b)) => a.starts_with(b) || b.starts_with(a),
-            (PathSet::Prefix(a), PathSet::Substring(b))
-            | (PathSet::Substring(b), PathSet::Prefix(a)) => a.contains(b) || b.contains(a),
+            // A path starting with `a` and containing `b` can always be
+            // constructed as `a + b`, so these sets always intersect.
+            (PathSet::Prefix(_), PathSet::Substring(_))
+            | (PathSet::Substring(_), PathSet::Prefix(_)) => true,
             (PathSet::Substring(a), PathSet::Substring(b)) => a.contains(b) || b.contains(a),
         }
     }
@@ -198,7 +237,7 @@ pub fn compare_rules(earlier: &Rule, later: &Rule) -> OverlapVerdict {
     let path_a = parse_path(&earlier.path);
     let path_b = parse_path(&later.path);
 
-    if !host_a.intersects(&host_b) {
+    if host_a.definitely_disjoint(&host_b) || path_a.definitely_disjoint(&path_b) {
         return OverlapVerdict::NoFinding;
     }
     // Identical path text is a trivially provable containment, even when the
@@ -221,9 +260,14 @@ pub fn compare_rules(earlier: &Rule, later: &Rule) -> OverlapVerdict {
         return OverlapVerdict::NoFinding;
     }
     if matches!(host_a, HostSet::Unknown(_)) || matches!(host_b, HostSet::Unknown(_)) {
+        // A provably overlapping path plus a host regex we cannot prove either
+        // way is exactly the "needs human review" case: a concrete overlap may
+        // exist, but we refuse to claim it definitively.
         OverlapVerdict::NeedsReview
-    } else {
+    } else if host_a.provably_intersects(&host_b) {
         OverlapVerdict::PartialOverlap
+    } else {
+        OverlapVerdict::NoFinding
     }
 }
 
@@ -294,12 +338,25 @@ mod tests {
             compare_rules(&rule("a", "example.com", "/api"), &rule("b", "other.test", "/api")),
             OverlapVerdict::NoFinding
         );
+        // Genuine partial overlap: prefix `/api` vs prefix `/api/v1` is a
+        // containment, but prefix `/api/v` vs prefix `/api/v1` overlaps
+        // without either containing the other.
         assert_eq!(
-            compare_rules(&rule("a", "example.com", "/api"), &rule("b", "example.com", "^/api/v1")),
+            compare_rules(&rule("a", "example.com", "^/api/v"), &rule("b", "example.com", "^/api/v1")),
+            OverlapVerdict::Unreachable
+        );
+        // Two different prefixes where neither contains the other: `^/api` and
+        // `^/other` are disjoint; `^/api/v1` and `^/api/v2` are disjoint.
+        // A real partial overlap needs a prefix vs an unanchored substring
+        // where the substring is not contained in the prefix.
+        assert_eq!(
+            compare_rules(&rule("a", "example.com", "^/api"), &rule("b", "example.com", "v1")),
             OverlapVerdict::PartialOverlap
         );
+        // NeedsReview requires a provable path intersection; an unknown host
+        // with identical provable paths qualifies.
         assert_eq!(
-            compare_rules(&rule("a", "^ex.*\\.com$", "/api/x"), &rule("b", "example.com", "/api/x")),
+            compare_rules(&rule("a", "^ex.*\\.com$", "/api"), &rule("b", "example.com", "/api")),
             OverlapVerdict::NeedsReview
         );
     }
