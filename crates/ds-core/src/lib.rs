@@ -7,6 +7,7 @@ pub mod autostart;
 pub mod ca;
 pub mod config;
 pub mod diagnostics;
+pub mod dns_routing;
 pub mod exit_guard;
 pub mod proxy;
 pub mod rule_audit;
@@ -23,11 +24,19 @@ pub use autostart::{
     registry as autostart_registry, state as autostart_state,
 };
 pub use ca::{CaPaths, CertificateAuthority};
-pub use config::{Config, ConfigStore, ServerConfig, SystemProxyConfig, default_home};
+pub use config::{
+    Config, ConfigStore, DnsRoutingConfig, ServerConfig, SystemProxyConfig, default_home,
+};
 pub use diagnostics::{
     CheckStatus, DIAGNOSTIC_PORT, DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage,
     DiagnosticStageKind, DiagnosticsOptions, TcpCandidate, run_github_diagnostics,
     run_github_diagnostics_blocking,
+};
+pub use dns_routing::{
+    AppliedRoute, ApplyOutcome, CandidateProbe, DnsRouter, DnsRoutingSnapshot, PROBE_CACHE_TTL,
+    ROUTING_PORT, ROUTING_TARGETS, RouteFallback, SkippedRoute, TargetProbeReport,
+    canonical_routing_target, is_routing_target, probe_routing_targets, probe_target,
+    run_routing_probes_blocking,
 };
 pub use exit_guard::{
     ExitDecision, ExitGuardState, OwnedResource, RecoveryOutcome, apply_decision,

@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    net::SocketAddr,
+    future::Future,
+    net::{IpAddr, SocketAddr},
     path::Path,
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
@@ -25,6 +26,7 @@ use url::Url;
 use crate::{
     ca::{CertificateAuthority, crypto_provider},
     config::Config,
+    dns_routing::{DnsRouter, canonical_routing_target, run_auto_refresh_loop},
     rules::{Action, RuleSet, normalize_host},
     stats::{Outcome, Stats, TrafficRecord},
 };
@@ -138,6 +140,7 @@ struct ProxyRuntime {
     secure_client: TlsConnector,
     insecure_client: TlsConnector,
     upstream_pool: UpstreamPool,
+    dns_router: Arc<DnsRouter>,
 }
 
 trait IoStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -155,7 +158,20 @@ pub struct RunningProxy {
 impl RunningProxy {
     /// Bind the configured address, load/create the local CA and start accepting connections.
     pub fn start(config: &Config, home: &Path, stats: Arc<Stats>) -> Result<Self> {
+        Self::start_with_router(config, home, stats, Arc::new(DnsRouter::new()))
+    }
+
+    /// Start with an existing in-memory DNS router. The GUI uses this to share
+    /// user-applied routes with the proxy runtime; tests can use it with an
+    /// isolated router. Routes are process-local and never persisted.
+    pub fn start_with_router(
+        config: &Config,
+        home: &Path,
+        stats: Arc<Stats>,
+        dns_router: Arc<DnsRouter>,
+    ) -> Result<Self> {
         config.validate().context("配置校验失败")?;
+        dns_router.configure(&config.dns_routing);
         let bind_addr: SocketAddr = format!("{}:{}", config.server.host, config.server.port)
             .parse()
             .with_context(|| {
@@ -188,6 +204,7 @@ impl RunningProxy {
             secure_client,
             insecure_client,
             upstream_pool: UpstreamPool::new(),
+            dns_router: dns_router.clone(),
         });
 
         let runtime = Builder::new_multi_thread()
@@ -225,6 +242,7 @@ impl RunningProxy {
                 }
             }
         });
+        runtime.spawn(run_auto_refresh_loop(dns_router));
         stats.reset();
 
         Ok(Self {
@@ -435,60 +453,37 @@ async fn handle_connect(
 
     // No matching rule: keep the connection opaque. This is also the safe mode for HTTPS.
     let timeout_duration = Duration::from_millis(state.options.timeout_ms);
-    let mut upstream =
-        match timeout(timeout_duration, TcpStream::connect((host.as_str(), port))).await {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(error)) => {
-                let message = format!("无法连接 {host}:{port}: {error}");
-                let _ = write_simple_response(
-                    &mut client,
-                    502,
-                    "Bad Gateway",
-                    &text_headers(),
-                    message.as_bytes(),
-                )
-                .await;
-                record_traffic(
-                    &state.stats,
-                    "CONNECT",
-                    &host,
-                    "/",
-                    "CONNECT 隧道",
-                    Outcome::Failed,
-                    None,
-                    Some(502),
-                    started,
-                    message.len() as u64,
-                    Some(message),
-                );
-                return Ok(());
-            }
-            Err(_) => {
-                let message = format!("连接 {host}:{port} 超时");
-                let _ = write_simple_response(
-                    &mut client,
-                    504,
-                    "Gateway Timeout",
-                    &text_headers(),
-                    message.as_bytes(),
-                )
-                .await;
-                record_traffic(
-                    &state.stats,
-                    "CONNECT",
-                    &host,
-                    "/",
-                    "CONNECT 隧道",
-                    Outcome::Failed,
-                    None,
-                    Some(504),
-                    started,
-                    message.len() as u64,
-                    Some(message),
-                );
-                return Ok(());
-            }
-        };
+    let mut upstream = match connect_tcp_with_route(&state, &host, port, timeout_duration).await {
+        Ok(stream) => stream,
+        Err((message, status, reason)) => {
+            let _ = write_simple_response(
+                &mut client,
+                status,
+                reason,
+                &text_headers(),
+                message.as_bytes(),
+            )
+            .await;
+            record_traffic(
+                &state.stats,
+                "CONNECT",
+                &host,
+                "/",
+                "CONNECT 隧道",
+                Outcome::Failed,
+                None,
+                Some(status),
+                started,
+                message.len() as u64,
+                Some(message),
+            );
+            return Ok(());
+        }
+    };
+    // If a route survived the connect, this tunnel is pinned to its IP. A
+    // later interruption evicts it for subsequent connections, but cannot
+    // replay bytes already exchanged through the opaque tunnel.
+    let active_route_ip = state.dns_router.route_for(&host).map(|route| route.ip);
 
     client
         .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: dev-sidecar-gpui\r\n\r\n")
@@ -509,21 +504,107 @@ async fn handle_connect(
             sent.saturating_add(received),
             None,
         ),
-        Err(error) => record_traffic(
-            &state.stats,
-            "CONNECT",
-            &host,
-            "/",
-            "CONNECT 隧道",
-            Outcome::Failed,
-            None,
-            Some(200),
-            started,
-            0,
-            Some(format!("隧道中断: {error}")),
-        ),
+        Err(error) => {
+            let message = format!("隧道中断: {error}");
+            if let Some(ip) = active_route_ip {
+                state.dns_router.route_failed(&host, ip, &message);
+            }
+            record_traffic(
+                &state.stats,
+                "CONNECT",
+                &host,
+                "/",
+                "CONNECT 隧道",
+                Outcome::Failed,
+                None,
+                Some(200),
+                started,
+                0,
+                Some(message),
+            );
+        }
     }
     Ok(())
+}
+
+/// Connect to an original upstream target, preferring its applied user-space
+/// route. A failed/timed-out routed TCP attempt is evicted and falls back to
+/// system DNS exactly once. Non-whitelist targets and disabled routing never
+/// enter this path.
+async fn connect_tcp_with_route(
+    state: &ProxyRuntime,
+    target: &str,
+    port: u16,
+    timeout_duration: Duration,
+) -> std::result::Result<TcpStream, (String, u16, &'static str)> {
+    with_route_fallback(
+        &state.dns_router,
+        target,
+        |ip| async move { connect_tcp_once(target, port, timeout_duration, Some(ip)).await },
+        || async move { connect_tcp_once(target, port, timeout_duration, None).await },
+    )
+    .await
+}
+
+async fn connect_tcp_once(
+    target: &str,
+    port: u16,
+    timeout_duration: Duration,
+    route_ip: Option<IpAddr>,
+) -> std::result::Result<TcpStream, (String, u16, &'static str)> {
+    let connect = async {
+        match route_ip {
+            Some(ip) => TcpStream::connect(SocketAddr::new(ip, port)).await,
+            None => TcpStream::connect((target, port)).await,
+        }
+    };
+    match timeout(timeout_duration, connect).await {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(error)) => {
+            let via = route_ip
+                .map(|ip| format!("（优选 IP {ip}）"))
+                .unwrap_or_default();
+            Err((
+                format!("无法连接 {target}:{port}{via}: {error}"),
+                502,
+                "Bad Gateway",
+            ))
+        }
+        Err(_) => {
+            let via = route_ip
+                .map(|ip| format!("（优选 IP {ip}）"))
+                .unwrap_or_default();
+            Err((
+                format!("连接 {target}:{port}{via} 超时"),
+                504,
+                "Gateway Timeout",
+            ))
+        }
+    }
+}
+
+/// Run a routed attempt when one is applied; on any failure evict that route
+/// and call the system-DNS attempt exactly once. The two attempts share this
+/// state machine so TCP-only tunnels and verified-TLS upstreams cannot drift.
+async fn with_route_fallback<T, FR, FS>(
+    router: &DnsRouter,
+    target: &str,
+    route_attempt: impl FnOnce(IpAddr) -> FR,
+    system_attempt: impl FnOnce() -> FS,
+) -> std::result::Result<T, (String, u16, &'static str)>
+where
+    FR: Future<Output = std::result::Result<T, (String, u16, &'static str)>>,
+    FS: Future<Output = std::result::Result<T, (String, u16, &'static str)>>,
+{
+    if let Some(route) = router.route_for(target) {
+        match route_attempt(route.ip).await {
+            Ok(value) => return Ok(value),
+            Err((message, _, _)) => {
+                router.route_failed(target, route.ip, &message);
+            }
+        }
+    }
+    system_attempt().await
 }
 
 fn upstream_pool_key(
@@ -552,32 +633,68 @@ fn upstream_pool_key(
     }
 }
 
+#[derive(Clone, Copy)]
+struct UpstreamConnectSpec<'a> {
+    scheme: &'a str,
+    host: &'a str,
+    port: u16,
+    sni: Option<&'a str>,
+    insecure: bool,
+    timeout: Duration,
+    route_target: Option<&'a str>,
+}
+
 async fn open_upstream_connection(
     state: &ProxyRuntime,
-    scheme: &str,
-    upstream_host: &str,
-    upstream_port: u16,
-    upstream_sni: Option<&str>,
-    insecure_upstream: bool,
-    timeout_duration: Duration,
+    spec: &UpstreamConnectSpec<'_>,
 ) -> std::result::Result<Box<dyn IoStream>, (String, u16, &'static str)> {
-    let tcp = match timeout(
-        timeout_duration,
-        TcpStream::connect((upstream_host, upstream_port)),
+    with_route_fallback(
+        &state.dns_router,
+        spec.route_target.unwrap_or(""),
+        |ip| async move { open_upstream_connection_once(state, spec, Some(ip)).await },
+        || async move { open_upstream_connection_once(state, spec, None).await },
     )
     .await
-    {
+}
+
+async fn open_upstream_connection_once(
+    state: &ProxyRuntime,
+    spec: &UpstreamConnectSpec<'_>,
+    route_ip: Option<IpAddr>,
+) -> std::result::Result<Box<dyn IoStream>, (String, u16, &'static str)> {
+    let UpstreamConnectSpec {
+        scheme,
+        host: upstream_host,
+        port: upstream_port,
+        sni: upstream_sni,
+        insecure: insecure_upstream,
+        timeout: timeout_duration,
+        route_target: _,
+    } = *spec;
+    let connect = async {
+        match route_ip {
+            Some(ip) => TcpStream::connect(SocketAddr::new(ip, upstream_port)).await,
+            None => TcpStream::connect((upstream_host, upstream_port)).await,
+        }
+    };
+    let tcp = match timeout(timeout_duration, connect).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(error)) => {
+            let via = route_ip
+                .map(|ip| format!("（优选 IP {ip}）"))
+                .unwrap_or_default();
             return Err((
-                format!("无法连接上游 {upstream_host}:{upstream_port}: {error}"),
+                format!("无法连接上游 {upstream_host}:{upstream_port}{via}: {error}"),
                 502,
                 "Bad Gateway",
             ));
         }
         Err(_) => {
+            let via = route_ip
+                .map(|ip| format!("（优选 IP {ip}）"))
+                .unwrap_or_default();
             return Err((
-                format!("连接上游 {upstream_host}:{upstream_port} 超时"),
+                format!("连接上游 {upstream_host}:{upstream_port}{via} 超时"),
                 504,
                 "Gateway Timeout",
             ));
@@ -923,7 +1040,23 @@ where
     };
 
     let timeout_duration = Duration::from_millis(state.options.timeout_ms);
-    let try_upstream_reuse = allow_local_keep_alive && !websocket_upgrade;
+    // DNS routing applies only to an unmodified original whitelist target.
+    // A rewrite to another host/port/SNI is an explicit different upstream and
+    // must never inherit the original target's selected IP. Routed targets do
+    // not enter the upstream keep-alive pool, so pooled connections cannot
+    // outlive or cross an IP route change.
+    let route_target = if upstream_host.eq_ignore_ascii_case(&target.host)
+        && upstream_port == target.port
+        && upstream_sni.is_none()
+        && !matches!(
+            rule.as_ref().map(|rule| &rule.action),
+            Some(Action::RewriteHost { .. })
+        ) {
+        canonical_routing_target(&target.host).map(str::to_string)
+    } else {
+        None
+    };
+    let try_upstream_reuse = allow_local_keep_alive && !websocket_upgrade && route_target.is_none();
     let upstream_key = upstream_pool_key(
         &target.scheme,
         &upstream_host,
@@ -959,12 +1092,15 @@ where
             Some(stream) => stream,
             None => match open_upstream_connection(
                 state,
-                &target.scheme,
-                &upstream_host,
-                upstream_port,
-                upstream_sni.as_deref(),
-                insecure_upstream,
-                timeout_duration,
+                &UpstreamConnectSpec {
+                    scheme: &target.scheme,
+                    host: &upstream_host,
+                    port: upstream_port,
+                    sni: upstream_sni.as_deref(),
+                    insecure: insecure_upstream,
+                    timeout: timeout_duration,
+                    route_target: route_target.as_deref(),
+                },
             )
             .await
             {
@@ -2556,6 +2692,8 @@ impl ServerCertVerifier for NoCertificateVerification {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diagnostics::{CheckStatus, DiagnosticStage, DiagnosticStageKind, TcpCandidate};
+    use crate::dns_routing::{CandidateProbe, TargetProbeReport};
     use crate::rules::Rule;
     use std::{
         fs,
@@ -2596,6 +2734,56 @@ mod tests {
         config.system_proxy.auto_enable = false;
         config.rules = rules;
         config
+    }
+
+    fn install_test_route(router: &DnsRouter, target: &str, ip: IpAddr) {
+        let now = Instant::now();
+        let report = TargetProbeReport {
+            target: target.to_string(),
+            port: crate::dns_routing::ROUTING_PORT,
+            probed_at: now,
+            total_ms: 1,
+            system_dns: DiagnosticStage {
+                kind: DiagnosticStageKind::SystemDns,
+                status: CheckStatus::Passed,
+                summary: "test".into(),
+                detail: None,
+                latency_ms: Some(1),
+            },
+            doh: DiagnosticStage {
+                kind: DiagnosticStageKind::Doh,
+                status: CheckStatus::Passed,
+                summary: "test".into(),
+                detail: None,
+                latency_ms: Some(1),
+            },
+            candidates: vec![CandidateProbe {
+                address: ip,
+                tcp: TcpCandidate {
+                    address: ip,
+                    reachable: true,
+                    latency_ms: 1,
+                    error: None,
+                },
+                tls_verified: true,
+                tls_latency_ms: Some(1),
+                tls_error: None,
+                http_verified: true,
+                http_status: Some(200),
+                http_latency_ms: Some(1),
+                http_error: None,
+            }],
+            fastest_verified: Some(ip),
+            fastest_tls_latency_ms: Some(1),
+        };
+        router.record_report(report).unwrap();
+        let outcome = router.apply_fastest(now).unwrap();
+        assert!(
+            outcome
+                .applied
+                .iter()
+                .any(|route| route.target == target && route.ip == ip)
+        );
     }
 
     fn raw_http(addr: SocketAddr, request: &str) -> String {
@@ -5033,6 +5221,188 @@ mod tests {
         assert_eq!(snapshot.total, 2);
         assert_eq!(snapshot.forwarded, 2);
         assert_eq!(snapshot.failed, 0);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn route_fallback_helper_evicts_failed_route_and_retries_system_dns_once() {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let router = DnsRouter::new();
+            router.configure(&crate::config::DnsRoutingConfig {
+                enabled: true,
+                ..Default::default()
+            });
+            install_test_route(&router, "github.com", "127.0.0.2".parse().unwrap());
+            let system_calls = std::sync::atomic::AtomicUsize::new(0);
+            let result: std::result::Result<&str, (String, u16, &'static str)> =
+                with_route_fallback(
+                    &router,
+                    "github.com",
+                    |ip| async move {
+                        assert_eq!(ip, "127.0.0.2".parse::<IpAddr>().unwrap());
+                        Err::<&str, _>(("上游 TLS 握手超时".to_string(), 504, "Gateway Timeout"))
+                    },
+                    || async {
+                        system_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok::<&str, (String, u16, &'static str)>("fallback")
+                    },
+                )
+                .await;
+            assert_eq!(result.unwrap(), "fallback");
+            assert_eq!(system_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert!(router.route_for("github.com").is_none());
+            let events = router.drain_fallback_events();
+            assert_eq!(events.len(), 1);
+            assert!(events[0].reason.contains("TLS"));
+        });
+    }
+
+    #[test]
+    fn route_fallback_helper_does_not_retry_system_dns_after_route_success() {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let router = DnsRouter::new();
+            router.configure(&crate::config::DnsRoutingConfig {
+                enabled: true,
+                ..Default::default()
+            });
+            install_test_route(&router, "github.com", "127.0.0.2".parse().unwrap());
+            let system_calls = std::sync::atomic::AtomicUsize::new(0);
+            let result: std::result::Result<&str, (String, u16, &'static str)> =
+                with_route_fallback(
+                    &router,
+                    "github.com",
+                    |ip| async move {
+                        assert_eq!(ip, "127.0.0.2".parse::<IpAddr>().unwrap());
+                        Ok::<&str, (String, u16, &'static str)>("routed")
+                    },
+                    || async {
+                        system_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok::<&str, (String, u16, &'static str)>("system")
+                    },
+                )
+                .await;
+            assert_eq!(result.unwrap(), "routed");
+            assert_eq!(system_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(
+                router.route_for("github.com").unwrap().ip,
+                "127.0.0.2".parse::<IpAddr>().unwrap()
+            );
+            assert!(router.drain_fallback_events().is_empty());
+        });
+    }
+
+    #[test]
+    fn routed_opaque_connect_uses_selected_ip_without_system_dns() {
+        let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_thread = thread::spawn(move || {
+            let (mut socket, _) = origin.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let mut ping = [0u8; 4];
+            socket.read_exact(&mut ping).unwrap();
+            assert_eq!(&ping, b"ping");
+            socket.write_all(b"pong").unwrap();
+        });
+        let mut config = test_config(vec![]);
+        config.dns_routing.enabled = true;
+        let router = Arc::new(DnsRouter::new());
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start_with_router(&config, &home, stats, router.clone()).unwrap();
+        install_test_route(&router, "github.com", "127.0.0.1".parse().unwrap());
+
+        let mut client = std::net::TcpStream::connect(proxy.local_addr()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        client
+            .write_all(
+                format!(
+                    "CONNECT github.com:{origin_port} HTTP/1.1\r\nHost: github.com:{origin_port}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        client.flush().unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            client.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let head_text = String::from_utf8(head).unwrap();
+        assert!(head_text.starts_with("HTTP/1.1 200"), "{head_text}");
+        client.write_all(b"ping").unwrap();
+        client.flush().unwrap();
+        let mut pong = [0u8; 4];
+        client.read_exact(&mut pong).unwrap();
+        assert_eq!(&pong, b"pong");
+        let _ = client.shutdown(std::net::Shutdown::Both);
+        proxy.stop();
+        origin_thread.join().unwrap();
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn rewrite_host_target_does_not_inherit_original_whitelist_route() {
+        let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_thread = thread::spawn(move || {
+            let (mut socket, _) = origin.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let mut buffer = [0u8; 4096];
+            let read = socket.read(&mut buffer).unwrap();
+            let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nrewritten",
+                )
+                .unwrap();
+            request
+        });
+        let mut config = test_config(vec![rule(
+            "rewrite-away",
+            "github.com",
+            ".*",
+            Action::RewriteHost {
+                host: "127.0.0.1".into(),
+                port: Some(origin_port),
+                sni: None,
+                insecure: false,
+                request_headers: BTreeMap::new(),
+                response_headers: BTreeMap::new(),
+            },
+        )]);
+        config.dns_routing.enabled = true;
+        let router = Arc::new(DnsRouter::new());
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start_with_router(&config, &home, stats, router.clone()).unwrap();
+        // If the original whitelist route leaked into the rewritten target,
+        // this unreachable address would make the request fail.
+        install_test_route(&router, "github.com", "127.0.0.2".parse().unwrap());
+
+        let response = raw_http(
+            proxy.local_addr(),
+            "GET http://github.com/rewrite HTTP/1.1\r\nHost: github.com\r\nConnection: close\r\n\r\n",
+        );
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.ends_with("rewritten"), "{response}");
+        let request = origin_thread.join().unwrap();
+        assert!(
+            request.starts_with("GET /rewrite HTTP/1.1\r\n"),
+            "{request}"
+        );
+        proxy.stop();
         let _ = fs::remove_dir_all(home);
     }
 }

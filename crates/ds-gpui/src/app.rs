@@ -5,18 +5,19 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use ds_core::{
     Action, AutostartPlan, CertificateAuthority, CheckStatus, Config, ConfigStore, DIAGNOSTIC_PORT,
     DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage, DiagnosticStageKind, DiagnosticsOptions,
-    ExitDecision, ExitGuardState, ImportFindingKind, ImportOutcome, Outcome, RepairPlan, Rule,
-    RuleAuditKind, RuleSet, RunningProxy, Stats, StatsSnapshot, Tool, ToolchainManager,
-    ToolchainState, ToolchainStatus, apply_autostart, apply_decision, apply_plan,
-    autostart_registry, autostart_supported, block_after_failure, blocked_message, command_line,
-    convert_rule_text, default_home, plan_autostart, plan_from_finding, rule_templates,
-    run_github_diagnostics_blocking, system_proxy, undo_plan,
+    DnsRouter, ExitDecision, ExitGuardState, ImportFindingKind, ImportOutcome, Outcome,
+    ROUTING_TARGETS, RepairPlan, Rule, RuleAuditKind, RuleSet, RunningProxy, Stats, StatsSnapshot,
+    TargetProbeReport, Tool, ToolchainManager, ToolchainState, ToolchainStatus, apply_autostart,
+    apply_decision, apply_plan, autostart_registry, autostart_supported, block_after_failure,
+    blocked_message, command_line, convert_rule_text, default_home, plan_autostart,
+    plan_from_finding, rule_templates, run_github_diagnostics_blocking,
+    run_routing_probes_blocking, system_proxy, undo_plan,
 };
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement, PathPromptOptions, Render,
@@ -79,7 +80,7 @@ impl Page {
             Self::Certificate => "本地根证书、叶证书与信任说明",
             Self::System => "系统代理、监听端口与代理选项",
             Self::Toolchain => "Git、npm、pip 的用户级本地代理配置",
-            Self::Diagnostics => "GitHub 的 DNS、DoH、TCP、TLS 与 HTTP 分层探测",
+            Self::Diagnostics => "GitHub 分层探测与显式 opt-in 的 DNS 优选路由",
             Self::About => "项目来源、实现范围与构建方式",
         }
     }
@@ -89,6 +90,8 @@ struct Notice {
     text: String,
     error: bool,
 }
+
+type DnsProbeSlot = Arc<Mutex<Option<Result<Vec<TargetProbeReport>, String>>>>;
 
 impl Notice {
     fn ok(text: impl Into<String>) -> Self {
@@ -124,6 +127,9 @@ pub struct DevSidecarApp {
     diagnostics_slot: Arc<Mutex<Option<DiagnosticReport>>>,
     diagnostics_running: bool,
     diagnostics_report: Option<DiagnosticReport>,
+    dns_router: Arc<DnsRouter>,
+    dns_probe_slot: DnsProbeSlot,
+    dns_probe_running: bool,
     import_report: Option<ImportOutcome>,
     import_error: Option<String>,
     /// Repair awaiting explicit user confirmation. Nothing is written before
@@ -172,9 +178,14 @@ impl DevSidecarApp {
         let toolchain = ToolchainManager::new(home.clone());
         let toolchain_statuses = toolchain.inspect_all();
         let diagnostics_slot: Arc<Mutex<Option<DiagnosticReport>>> = Arc::new(Mutex::new(None));
+        let dns_probe_slot: DnsProbeSlot = Arc::new(Mutex::new(None));
+        let dns_router = Arc::new(DnsRouter::new());
+        dns_router.configure(&config.dns_routing);
 
         let stats_for_tick = stats.clone();
         let diagnostics_for_tick = diagnostics_slot.clone();
+        let dns_probe_for_tick = dns_probe_slot.clone();
+        let dns_router_for_tick = dns_router.clone();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -185,6 +196,11 @@ impl DevSidecarApp {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .take();
+                let finished_dns_probe = dns_probe_for_tick
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                let fallback_events = dns_router_for_tick.drain_fallback_events();
                 if this
                     .update(cx, |this, cx| {
                         this.snapshot = snapshot;
@@ -196,6 +212,29 @@ impl DevSidecarApp {
                                 Notice::error("网络诊断完成：发现不可达环节，请查看分层结果")
                             });
                             this.diagnostics_report = Some(report);
+                        }
+                        if let Some(result) = finished_dns_probe {
+                            this.dns_probe_running = false;
+                            this.notice = Some(match result {
+                                Ok(reports) => {
+                                    let count = reports.len();
+                                    match this.dns_router.record_reports(reports) {
+                                        Ok(()) => Notice::ok(format!(
+                                            "DNS 测速完成：已更新 {count} 个白名单目标；点击“应用最快 IP”后才会生效"
+                                        )),
+                                        Err(error) => Notice::error(format!(
+                                            "保存 DNS 测速结果失败：{error:#}"
+                                        )),
+                                    }
+                                }
+                                Err(error) => Notice::error(format!("DNS 测速失败：{error}")),
+                            });
+                        }
+                        if let Some(last) = fallback_events.last() {
+                            this.notice = Some(Notice::error(format!(
+                                "优选 IP {} 连接失败，已淘汰并回退系统 DNS（{}）：{}",
+                                last.ip, last.target, last.reason
+                            )));
                         }
                         cx.notify();
                     })
@@ -225,6 +264,9 @@ impl DevSidecarApp {
             diagnostics_slot,
             diagnostics_running: false,
             diagnostics_report: None,
+            dns_router,
+            dns_probe_slot,
+            dns_probe_running: false,
             import_report: None,
             import_error: None,
             pending_repair: None,
@@ -343,7 +385,12 @@ impl DevSidecarApp {
         if self.running.is_some() {
             return;
         }
-        match RunningProxy::start(&self.config, &self.home, self.stats.clone()) {
+        match RunningProxy::start_with_router(
+            &self.config,
+            &self.home,
+            self.stats.clone(),
+            self.dns_router.clone(),
+        ) {
             Ok(proxy) => {
                 let addr = proxy.local_addr();
                 self.running = Some(proxy);
@@ -516,6 +563,150 @@ impl DevSidecarApp {
                 Notice::error(format!("无法启动网络诊断线程：{error}"))
             }
         });
+        cx.notify();
+    }
+
+    fn run_dns_probe(&mut self, cx: &mut Context<Self>) {
+        if self.dns_probe_running {
+            self.notice = Some(Notice::error("DNS 测速正在进行，请等待本次结果"));
+            cx.notify();
+            return;
+        }
+        *self
+            .dns_probe_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.dns_probe_running = true;
+        let slot = self.dns_probe_slot.clone();
+        let timeout = Duration::from_millis(self.config.dns_routing.probe_timeout_ms);
+        let concurrency = self.config.dns_routing.max_concurrent_targets;
+        let spawned = std::thread::Builder::new()
+            .name("ds-dns-probe".to_string())
+            .spawn(move || {
+                let result = run_routing_probes_blocking(timeout, concurrency)
+                    .map_err(|error| format!("{error:#}"));
+                if let Ok(mut slot) = slot.lock() {
+                    *slot = Some(result);
+                }
+            });
+        self.notice = Some(match spawned {
+            Ok(_) => Notice::ok("正在测速固定 GitHub 白名单目标，请稍候…"),
+            Err(error) => {
+                self.dns_probe_running = false;
+                Notice::error(format!("无法启动 DNS 测速线程：{error}"))
+            }
+        });
+        cx.notify();
+    }
+
+    fn apply_dns_fastest(&mut self, cx: &mut Context<Self>) {
+        let running = self.running.is_some();
+        let outcome = match self.dns_router.apply_fastest(Instant::now()) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.notice = Some(Notice::error(format!("{error:#}")));
+                cx.notify();
+                return;
+            }
+        };
+        if outcome.applied.is_empty() {
+            let reasons = outcome
+                .skipped
+                .iter()
+                .take(3)
+                .map(|skipped| format!("{}：{}", skipped.target, skipped.reason))
+                .collect::<Vec<_>>()
+                .join("；");
+            self.notice = Some(Notice::error(format!(
+                "没有可应用的 TLS 与 HTTP 响应校验通过结果，请先测速。{}{}",
+                if reasons.is_empty() { "" } else { " " },
+                reasons
+            )));
+            cx.notify();
+            return;
+        }
+        let routes = outcome
+            .applied
+            .iter()
+            .take(3)
+            .map(|route| format!("{} → {}", route.target, route.ip))
+            .collect::<Vec<_>>()
+            .join("；");
+        let suffix = if running {
+            ""
+        } else {
+            "（代理未运行，将在启动后生效）"
+        };
+        let skipped = outcome.skipped.len();
+        self.notice = Some(Notice::ok(format!(
+            "已应用 {} 条优选路由：{}{}{}",
+            outcome.applied.len(),
+            routes,
+            if skipped > 0 {
+                format!("；{skipped} 个目标未应用")
+            } else {
+                String::new()
+            },
+            suffix
+        )));
+        cx.notify();
+    }
+
+    fn restore_system_dns_route(&mut self, cx: &mut Context<Self>) {
+        let cleared = self.dns_router.clear_routes();
+        self.notice = Some(if cleared > 0 {
+            Notice::ok(format!(
+                "已清除 {cleared} 条优选路由；后续上游连接使用系统 DNS（未修改系统 DNS 设置）"
+            ))
+        } else {
+            Notice::ok("当前没有已应用的优选路由，后续上游连接使用系统 DNS")
+        });
+        cx.notify();
+    }
+
+    fn toggle_dns_routing(&mut self, cx: &mut Context<Self>) {
+        let previous = self.config.dns_routing.clone();
+        self.config.dns_routing.enabled = !previous.enabled;
+        let enabled = self.config.dns_routing.enabled;
+        match self.store.save(&self.config) {
+            Ok(()) => {
+                self.dns_router.configure(&self.config.dns_routing);
+                self.notice = Some(Notice::ok(if enabled {
+                    "DNS 优选路由已开启；请先测速并点击“应用最快 IP”"
+                } else {
+                    "DNS 优选路由已关闭；内存路由已清空，恢复系统 DNS"
+                }));
+            }
+            Err(error) => {
+                self.config.dns_routing = previous;
+                self.notice = Some(Notice::error(format!("保存 DNS 路由设置失败：{error:#}")));
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_dns_auto_refresh(&mut self, cx: &mut Context<Self>) {
+        let previous = self.config.dns_routing.clone();
+        self.config.dns_routing.auto_refresh = !previous.auto_refresh;
+        let enabled = self.config.dns_routing.auto_refresh;
+        let interval = self.config.dns_routing.refresh_interval_secs;
+        match self.store.save(&self.config) {
+            Ok(()) => {
+                self.dns_router.configure(&self.config.dns_routing);
+                let active = enabled && self.config.dns_routing.enabled && self.running.is_some();
+                self.notice = Some(Notice::ok(if !enabled {
+                    "自动刷新已关闭；等待中的刷新已取消".to_string()
+                } else if active {
+                    format!("自动刷新已开启：将立即测速，并每 {interval} 秒刷新缓存与已应用路由")
+                } else {
+                    format!("自动刷新已开启；仅在启用 DNS 路由且代理运行时每 {interval} 秒执行")
+                }));
+            }
+            Err(error) => {
+                self.config.dns_routing = previous;
+                self.notice = Some(Notice::error(format!("保存自动刷新设置失败：{error:#}")));
+            }
+        }
         cx.notify();
     }
 
@@ -3176,7 +3367,7 @@ impl DevSidecarApp {
         };
         let mut root = div().flex().flex_col().gap_4().w_full().child(page_header(
             "网络诊断",
-            "按需检查 GitHub 的系统 DNS、DoH、候选 IP TCP 延迟、TLS 握手与 HTTP 响应；只读诊断，不会修改 DNS、系统代理或规则。".into(),
+            "按需检查 GitHub 的系统 DNS、DoH、候选 IP TCP 延迟、TLS 握手与 HTTP 响应；下方可显式启用用户态 DNS 路由优选（默认关闭，不改系统 DNS）。".into(),
         ));
         if let Some(notice) = self.render_notice() {
             root = root.child(notice);
@@ -3221,7 +3412,7 @@ impl DevSidecarApp {
                             div()
                                 .text_xs()
                                 .text_color(rgb(MUTED))
-                                .child("只有点击按钮才会发起探测；不会自动轮询、不会把结果写入 traffic.jsonl，也不会自动选择或切换上游路由。"),
+                                .child("本卡片只有点击按钮才会发起单目标探测；不写入 traffic.jsonl。下方的 DNS 优选路由默认关闭，只有显式开启自动刷新且代理运行时才会周期探测。"),
                         ),
                 )
                 .child(
@@ -3319,6 +3510,8 @@ impl DevSidecarApp {
             );
         }
 
+        root = root.child(self.render_dns_routing_panel(cx));
+
         root = root.child(
             div()
                 .w_full()
@@ -3332,10 +3525,359 @@ impl DevSidecarApp {
                 .gap_1()
                 .text_xs()
                 .text_color(rgb(WARN))
-                .child("网络与隐私：探测会直接向你点击时使用的固定目标 github.com:443 与内置 DoH 端点 dns.alidns.com、doh.pub、doh.360.cn、dns.google、cloudflare-dns.com 发起 HTTPS/TCP 请求，不经过本地代理，不携带 Cookie、规则、查询串或流量内容；TLS 使用内置可信根证书校验。DoH 服务会看到对固定域名 github.com 的解析请求。")
-                .child("本页只给出本次观测结果，不代表 GitHub 服务等级承诺；诊断通过也不会自动修复 DNS、代理规则或上游连通性。"),
+                .child("网络与隐私：分层诊断直接探测 github.com:443；DNS 优选测速会对固定 GitHub 白名单目标与内置 DoH 端点 dns.alidns.com、doh.pub、doh.360.cn、dns.google、cloudflare-dns.com 发起 HTTPS/TCP 请求，不携带 Cookie、规则、查询串或流量内容；TLS 使用内置可信根证书校验。DoH 服务会看到对这些固定域名的解析请求。")
+                .child("用户态路由只修改本进程代理连接的目标 IP，不修改系统 DNS、hosts、注册表或系统代理；测速缓存仅在内存保留 30 分钟。诊断通过或应用 IP 都不代表 GitHub 服务等级承诺，也不保证绕过整条直连路径的封锁。"),
         );
         root.into_any_element()
+    }
+
+    fn render_dns_routing_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let snapshot = self.dns_router.snapshot();
+        let probe_running = self.dns_probe_running;
+        let route_count = snapshot.routes.len();
+        let mut panel = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .rounded_xl()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("DNS 优选与用户态路由"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child("默认关闭。只影响本进程代理出站连接；不修改系统 DNS、hosts、注册表或系统代理。"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(pill(
+                                if snapshot.enabled {
+                                    "路由已开启"
+                                } else {
+                                    "路由未开启"
+                                },
+                                if snapshot.enabled { ACCENT } else { MUTED },
+                                if snapshot.enabled {
+                                    ACCENT_SOFT
+                                } else {
+                                    PANEL_ALT
+                                },
+                            ))
+                            .child(pill(
+                                if snapshot.auto_refresh {
+                                    "自动刷新开"
+                                } else {
+                                    "自动刷新关"
+                                },
+                                if snapshot.auto_refresh { BLUE } else { MUTED },
+                                if snapshot.auto_refresh {
+                                    BLUE_SOFT
+                                } else {
+                                    PANEL_ALT
+                                },
+                            ))
+                            .child(pill(
+                                format!("已应用 {route_count} 条"),
+                                TEXT_SOFT,
+                                PANEL_ALT,
+                            )),
+                    ),
+            )
+            .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                "固定白名单 {} 个目标 · 测速缓存仅内存保留 30 分钟 · 单步超时 {} ms · 并发 {} · 自动刷新间隔 {} 秒",
+                ROUTING_TARGETS.len(),
+                snapshot.probe_timeout_ms,
+                snapshot.max_concurrent_targets,
+                snapshot.refresh_interval_secs
+            )))
+            .child(setting_toggle_row(
+                "启用 DNS 优选路由",
+                "关闭后立即清空内存路由；只有开启并点击“应用最快 IP”后，代理才会使用同时通过可信 TLS 与最小 HTTP 响应校验的候选 IP。",
+                snapshot.enabled,
+                false,
+                "toggle-dns-routing",
+                cx.listener(|this, _, _, cx| this.toggle_dns_routing(cx)),
+            ))
+            .child(setting_toggle_row(
+                "自动刷新",
+                "默认关闭。仅在已启用 DNS 路由且本地代理运行时，按配置间隔刷新缓存与已应用路由；不会自动应用尚未点击过的目标，关闭开关或停止代理即取消任务。",
+                snapshot.auto_refresh,
+                false,
+                "toggle-dns-auto-refresh",
+                cx.listener(|this, _, _, cx| this.toggle_dns_auto_refresh(cx)),
+            ));
+
+        let probe_kind = if probe_running {
+            ButtonKind::Secondary
+        } else {
+            ButtonKind::Primary
+        };
+        let apply_kind = if snapshot.enabled {
+            ButtonKind::Primary
+        } else {
+            ButtonKind::Secondary
+        };
+        let mut actions = div().flex().flex_wrap().items_center().gap_2().pt_1();
+        actions = actions.child(
+            button(
+                if probe_running {
+                    "测速中…"
+                } else {
+                    "测速"
+                },
+                probe_kind,
+            )
+            .id("dns-routing-probe")
+            .hover(move |style| style.bg(rgb(hover_bg(probe_kind))))
+            .on_click(cx.listener(|this, _, _, cx| this.run_dns_probe(cx))),
+        );
+        actions = actions.child(
+            button("应用最快 IP", apply_kind)
+                .id("dns-routing-apply")
+                .hover(move |style| style.bg(rgb(hover_bg(apply_kind))))
+                .on_click(cx.listener(|this, _, _, cx| this.apply_dns_fastest(cx))),
+        );
+        actions = actions.child(
+            button("恢复系统 DNS", ButtonKind::Secondary)
+                .id("dns-routing-clear")
+                .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                .on_click(cx.listener(|this, _, _, cx| this.restore_system_dns_route(cx))),
+        );
+        panel = panel.child(actions);
+
+        if let Some(last) = &snapshot.last_fallback {
+            panel = panel.child(
+                div()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(rgb(WARN_SOFT))
+                    .border_1()
+                    .border_color(rgb(0x5b4625))
+                    .text_xs()
+                    .text_color(rgb(WARN))
+                    .child(format!(
+                        "最近回退：{} 的优选 IP {} 已淘汰，后续连接使用系统 DNS。原因：{}",
+                        last.target, last.ip, last.reason
+                    )),
+            );
+        }
+
+        let now = Instant::now();
+        let mut rows = div().flex().flex_col().gap_2();
+        for target in ROUTING_TARGETS {
+            let report = snapshot
+                .reports
+                .iter()
+                .find(|report| report.target.as_str() == *target);
+            let route = snapshot
+                .routes
+                .iter()
+                .find(|route| route.target.as_str() == *target);
+            let mut row = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded_lg()
+                .bg(rgb(PANEL_ALT))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child((*target).to_string()),
+                        )
+                        .child(if let Some(route) = route {
+                            pill(
+                                format!("已应用 {}（TLS {} ms）", route.ip, route.tls_latency_ms),
+                                ACCENT,
+                                ACCENT_SOFT,
+                            )
+                        } else if snapshot
+                            .last_fallback
+                            .as_ref()
+                            .is_some_and(|fallback| fallback.target.as_str() == *target)
+                        {
+                            pill("已回退系统 DNS", WARN, WARN_SOFT)
+                        } else {
+                            pill("系统 DNS", MUTED, PANEL_ALT)
+                        }),
+                );
+            if let Some(report) = report {
+                if report.is_expired(now) {
+                    row = row.child(pill("测速结果已过期，请重新测速", WARN, WARN_SOFT));
+                }
+                row = row.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(TEXT_SOFT))
+                                .child(format!("系统 DNS：{}", report.system_dns.summary)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(TEXT_SOFT))
+                                .child(format!("DoH：{}", report.doh.summary)),
+                        ),
+                );
+                if report.candidates.is_empty() {
+                    row = row.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("没有候选 IP（系统 DNS 与 DoH 均未返回地址）。"),
+                    );
+                } else {
+                    for candidate in &report.candidates {
+                        let tcp = if candidate.tcp.reachable {
+                            format!("TCP {} ms", candidate.tcp.latency_ms)
+                        } else {
+                            format!("TCP 失败 {} ms", candidate.tcp.latency_ms)
+                        };
+                        let tls = if candidate.tls_verified {
+                            format!("TLS {} ms", candidate.tls_latency_ms.unwrap_or(0))
+                        } else if let Some(error) = &candidate.tls_error {
+                            format!("TLS 失败：{error}")
+                        } else if !candidate.tcp.reachable {
+                            format!(
+                                "TCP 失败：{}",
+                                candidate.tcp.error.as_deref().unwrap_or("未知错误")
+                            )
+                        } else {
+                            "TLS 未验证".to_string()
+                        };
+                        let http = if candidate.http_verified {
+                            format!(
+                                "HTTP {} · {} ms",
+                                candidate.http_status.unwrap_or(0),
+                                candidate.http_latency_ms.unwrap_or(0)
+                            )
+                        } else if let Some(error) = &candidate.http_error {
+                            format!("HTTP 校验失败：{error}")
+                        } else {
+                            "HTTP 未验证".to_string()
+                        };
+                        row = row.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_xs()
+                                        .text_color(rgb(TEXT_SOFT))
+                                        .child(candidate.address.to_string()),
+                                )
+                                .child(pill(
+                                    tcp,
+                                    if candidate.tcp.reachable {
+                                        BLUE
+                                    } else {
+                                        DANGER
+                                    },
+                                    if candidate.tcp.reachable {
+                                        BLUE_SOFT
+                                    } else {
+                                        DANGER_SOFT
+                                    },
+                                ))
+                                .child(pill(
+                                    tls,
+                                    if candidate.tls_verified {
+                                        ACCENT
+                                    } else {
+                                        DANGER
+                                    },
+                                    if candidate.tls_verified {
+                                        ACCENT_SOFT
+                                    } else {
+                                        DANGER_SOFT
+                                    },
+                                ))
+                                .child(pill(
+                                    http,
+                                    if candidate.http_verified {
+                                        ACCENT
+                                    } else {
+                                        DANGER
+                                    },
+                                    if candidate.http_verified {
+                                        ACCENT_SOFT
+                                    } else {
+                                        DANGER_SOFT
+                                    },
+                                )),
+                        );
+                    }
+                    if let Some(ip) = report.fastest_verified {
+                        row = row.child(div().text_xs().text_color(rgb(ACCENT)).child(format!(
+                            "最快可用候选（TLS 与 HTTP 响应校验通过）：{}（TLS {} ms）",
+                            ip,
+                            report.fastest_tls_latency_ms.unwrap_or(0)
+                        )));
+                    } else {
+                        row = row.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(DANGER))
+                                .child("没有同时通过 TLS 与 HTTP 响应校验的候选，不能应用路由。"),
+                        );
+                    }
+                }
+            } else {
+                row = row.child(div().text_xs().text_color(rgb(MUTED)).child(
+                    "尚未测速。点击“测速”后显示系统 DNS/DoH 候选、TCP 延迟、TLS 校验与最小 HTTP 响应结果。",
+                ));
+            }
+            rows = rows.child(row);
+        }
+        panel = panel.child(rows);
+        panel
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("测速要求 TLS 证书校验通过且 HEAD / 在超时内返回 HTTP 响应，避免选中“能握手但不回包”的 IP。应用后仅对未被 rewrite_host 改写的白名单原始目标使用选定 IP，仍保留原 Host/SNI 并用内置可信根校验证书；连接失败/超时会淘汰该 IP 并回退一次系统 DNS。"),
+            )
+            .into_any_element()
     }
 
     fn render_diagnostic_stage(&self, stage: &DiagnosticStage) -> AnyElement {

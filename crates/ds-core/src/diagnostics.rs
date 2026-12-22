@@ -143,40 +143,46 @@ impl DiagnosticReport {
 struct DohProvider {
     name: &'static str,
     host: &'static str,
-    path: &'static str,
+    endpoint: &'static str,
+}
+
+impl DohProvider {
+    fn query_path(&self, target: &str) -> String {
+        format!("{}?name={target}&type=A", self.endpoint)
+    }
 }
 
 const DOH_PROVIDERS: [DohProvider; 5] = [
     DohProvider {
         name: "阿里云公共 DNS",
         host: "dns.alidns.com",
-        path: "/resolve?name=github.com&type=A",
+        endpoint: "/resolve",
     },
     DohProvider {
         name: "DNSPod DoH",
         host: "doh.pub",
-        path: "/dns-query?name=github.com&type=A",
+        endpoint: "/dns-query",
     },
     DohProvider {
         name: "360 DoH",
         host: "doh.360.cn",
-        path: "/resolve?name=github.com&type=A",
+        endpoint: "/resolve",
     },
     DohProvider {
         name: "Google Public DNS",
         host: "dns.google",
-        path: "/resolve?name=github.com&type=A",
+        endpoint: "/resolve",
     },
     DohProvider {
         name: "Cloudflare DoH",
         host: "cloudflare-dns.com",
-        path: "/dns-query?name=github.com&type=A",
+        endpoint: "/dns-query",
     },
 ];
 
-struct DohOutcome {
-    stage: DiagnosticStage,
-    addresses: Vec<IpAddr>,
+pub(crate) struct DohOutcome {
+    pub(crate) stage: DiagnosticStage,
+    pub(crate) addresses: Vec<IpAddr>,
 }
 
 /// Run all diagnostics on a dedicated current-thread runtime.
@@ -197,10 +203,11 @@ pub async fn run_github_diagnostics(options: &DiagnosticsOptions) -> DiagnosticR
     let mut stages = Vec::with_capacity(5);
     let mut candidates = Vec::new();
 
-    let (system_stage, system_addresses) = probe_system_dns(options.timeout).await;
+    let (system_stage, system_addresses) =
+        probe_system_dns_for(DIAGNOSTIC_TARGET, options.timeout).await;
     stages.push(system_stage);
 
-    let doh = probe_doh(options.timeout).await;
+    let doh = probe_doh_for(DIAGNOSTIC_TARGET, options.timeout).await;
     stages.push(doh.stage);
     let selected = select_candidates(&doh.addresses, &system_addresses, MAX_TCP_CANDIDATES);
     if selected.is_empty() {
@@ -266,14 +273,12 @@ pub async fn run_github_diagnostics(options: &DiagnosticsOptions) -> DiagnosticR
     }
 }
 
-async fn probe_system_dns(timeout_duration: Duration) -> (DiagnosticStage, Vec<IpAddr>) {
+pub(crate) async fn probe_system_dns_for(
+    target: &str,
+    timeout_duration: Duration,
+) -> (DiagnosticStage, Vec<IpAddr>) {
     let started = Instant::now();
-    match timeout(
-        timeout_duration,
-        lookup_host((DIAGNOSTIC_TARGET, DIAGNOSTIC_PORT)),
-    )
-    .await
-    {
+    match timeout(timeout_duration, lookup_host((target, DIAGNOSTIC_PORT))).await {
         Ok(Ok(addresses)) => {
             let mut ips = Vec::new();
             for address in addresses {
@@ -330,11 +335,11 @@ async fn probe_system_dns(timeout_duration: Duration) -> (DiagnosticStage, Vec<I
     }
 }
 
-async fn probe_doh(timeout_duration: Duration) -> DohOutcome {
+pub(crate) async fn probe_doh_for(target: &str, timeout_duration: Duration) -> DohOutcome {
     let overall_started = Instant::now();
     let mut errors = Vec::new();
     for provider in &DOH_PROVIDERS {
-        match timeout(timeout_duration, fetch_doh(provider)).await {
+        match timeout(timeout_duration, fetch_doh(provider, target)).await {
             Ok(Ok(addresses)) => {
                 let detail = format!(
                     "解析器：{}（{}） · {}",
@@ -377,7 +382,7 @@ async fn probe_doh(timeout_duration: Duration) -> DohOutcome {
     }
 }
 
-async fn fetch_doh(provider: &DohProvider) -> Result<Vec<IpAddr>> {
+async fn fetch_doh(provider: &DohProvider, target: &str) -> Result<Vec<IpAddr>> {
     let tcp = TcpStream::connect((provider.host, DIAGNOSTIC_PORT))
         .await
         .with_context(|| format!("无法连接 DoH 服务 {}", provider.host))?;
@@ -389,7 +394,8 @@ async fn fetch_doh(provider: &DohProvider) -> Result<Vec<IpAddr>> {
         .with_context(|| format!("DoH TLS 握手失败：{}", provider.host))?;
     let request = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: application/dns-json\r\nUser-Agent: dev-sidecar-gpui-diagnostics\r\nConnection: close\r\n\r\n",
-        provider.path, provider.host
+        provider.query_path(target),
+        provider.host
     );
     stream
         .write_all(request.as_bytes())
@@ -408,7 +414,11 @@ async fn fetch_doh(provider: &DohProvider) -> Result<Vec<IpAddr>> {
     parse_doh_document(&response.body)
 }
 
-async fn probe_tcp(address: IpAddr, port: u16, timeout_duration: Duration) -> TcpCandidate {
+pub(crate) async fn probe_tcp(
+    address: IpAddr,
+    port: u16,
+    timeout_duration: Duration,
+) -> TcpCandidate {
     let started = Instant::now();
     match timeout(
         timeout_duration,
@@ -609,7 +619,7 @@ fn tls_failure(
     )
 }
 
-fn tls_connector() -> Result<TlsConnector> {
+pub(crate) fn tls_connector() -> Result<TlsConnector> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let mut config = ClientConfig::builder_with_provider(crypto_provider())
@@ -624,7 +634,11 @@ fn sort_ipv4_first(addresses: &mut [IpAddr]) {
     addresses.sort_by_key(|address| if address.is_ipv4() { 0 } else { 1 });
 }
 
-fn select_candidates(primary: &[IpAddr], fallback: &[IpAddr], limit: usize) -> Vec<IpAddr> {
+pub(crate) fn select_candidates(
+    primary: &[IpAddr],
+    fallback: &[IpAddr],
+    limit: usize,
+) -> Vec<IpAddr> {
     let mut candidates = Vec::new();
     for address in primary.iter().chain(fallback.iter()) {
         if !candidates.contains(address) {
@@ -636,7 +650,7 @@ fn select_candidates(primary: &[IpAddr], fallback: &[IpAddr], limit: usize) -> V
     candidates
 }
 
-fn elapsed_ms(started: Instant) -> u64 {
+pub(crate) fn elapsed_ms(started: Instant) -> u64 {
     started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
 }
 
@@ -709,9 +723,9 @@ fn dns_error_name(code: u16) -> &'static str {
 }
 
 #[derive(Debug)]
-struct HttpResponse {
-    status: u16,
-    body: Vec<u8>,
+pub(crate) struct HttpResponse {
+    pub(crate) status: u16,
+    pub(crate) body: Vec<u8>,
 }
 
 struct HttpResponseHead {
@@ -785,7 +799,7 @@ fn parse_response_head(buffer: &[u8]) -> Result<Option<HttpResponseHead>> {
     }
 }
 
-async fn read_http_response<S>(
+pub(crate) async fn read_http_response<S>(
     stream: &mut S,
     max_bytes: usize,
     expect_body: bool,
@@ -1098,7 +1112,10 @@ mod tests {
             ]
         );
         for provider in &DOH_PROVIDERS {
-            assert!(provider.path.contains("name=github.com&type=A"));
+            assert_eq!(
+                provider.query_path(DIAGNOSTIC_TARGET),
+                format!("{}?name=github.com&type=A", provider.endpoint)
+            );
             assert!(!provider.host.is_empty());
         }
     }

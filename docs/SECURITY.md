@@ -85,13 +85,13 @@ Windows 上应用通过 HKCU `Internet Settings` 写入 `ProxyEnable`、`ProxySe
 
 这是与只读网络诊断分开的显式 opt-in 功能，默认 `dns_routing.enabled = false`、`dns_routing.auto_refresh = false`，安装和启动不产生外部探测，也不会修改系统 DNS、hosts、注册表、浏览器设置或系统代理。它只影响本进程代理自身对白名单目标的上游连接：
 
-- 目标白名单固定为 `github.com`、`api.github.com`、`github.githubassets.com`、`avatars.githubusercontent.com`、`raw.githubusercontent.com`、`objects.githubusercontent.com`、`codeload.github.com`（端口 443）。UI 只能从白名单选择，不接受任意主机、IP、端口或 URL。每个目标使用与诊断相同的 5 个内置 DoH 解析器（地区优先、国际回退，首个成功即停止）和系统 DNS；候选去重、IPv4 优先、最多 4 个；每个候选分别做有超时的 TCP 与 TLS 校验，TLS 使用 `webpki-roots` 与原始目标 SNI，失败不会被当作可应用候选。
-- 只有点击“测速”才手动触发一轮白名单探测。测速结果只保存在本次进程内存：每个目标最多保留一份报告，记录时间戳、候选 IP/延迟/错误与 TLS 结果，30 分钟后视为过期，不写入配置或 `traffic.jsonl`。界面可显示这些网络元数据。
-- “应用最快 IP”只在 `dns_routing.enabled = true` 且存在未过期的 TLS 验证成功结果时，把每个白名单目标的最快已验证 IP 写入内存路由表；不把仅 TCP 可达或未测通的候选标为已应用。点击“恢复系统 DNS”或关闭路由开关会清空内存路由表；重启应用后路由表默认为空。
+- 目标白名单固定为 `github.com`、`api.github.com`、`github.githubassets.com`、`avatars.githubusercontent.com`、`raw.githubusercontent.com`、`objects.githubusercontent.com`、`codeload.github.com`（端口 443）。UI 只能从白名单选择，不接受任意主机、IP、端口或 URL。每个目标使用与诊断相同的 5 个内置 DoH 解析器（地区优先、国际回退，首个成功即停止）和系统 DNS；候选去重、IPv4 优先、最多 4 个；每个候选分别做有超时的 TCP 与 TLS 校验，TLS 使用 `webpki-roots` 与原始目标 SNI；TLS 成功后还在同一连接上发送带原目标 Host 的最小 HTTP/1.1 `HEAD /`（无 Cookie/认证/规则/查询串，只读有界响应头），必须收到 2xx–5xx 最终响应头才视为可应用。这样可排除“TCP 可连、TLS 可握手但不回 HTTP 包”的候选；任何阶段失败都不会被当作可应用候选。
+- 只有点击“测速”才手动触发一轮白名单探测。测速结果只保存在本次进程内存：每个目标最多保留一份报告，记录时间戳、候选 IP/延迟/错误、TLS 与 HTTP 响应校验结果，30 分钟后视为过期，不写入配置或 `traffic.jsonl`。界面可显示这些网络元数据。
+- “应用最快 IP”只在 `dns_routing.enabled = true` 且存在未过期、同时通过 TLS 与 HTTP 响应校验的结果时，把每个白名单目标已校验候选里 TLS 延迟最小的 IP 写入内存路由表；不把仅 TCP 可达、TLS 成功但 HTTP 超时/失败或未测通的候选标为已应用。点击“恢复系统 DNS”或关闭路由开关会清空内存路由表；重启应用后路由表默认为空。
 - 只有原始请求主机命中白名单、且规则没有用 `rewrite_host` 改写上游主机/端口/SNI 时，代理才把 TCP 连接目标换成该 IP；客户端看到的 Host 与出站 TLS 的 ServerName 仍为原目标主机，证书继续按原主机名和现有 `verify_upstream_tls` 设置校验，不降低校验级别，不跟随到镜像或改写后的主机。路由命中时该次请求不使用上游 keep-alive 空闲池，避免跨 IP 复用。
 - 选定 IP 的 TCP 连接失败/超时，或 MITM 上游 TLS 握手/证书校验失败时，代理立即淘汰该 IP 并记录可见的回退事件，然后用系统 DNS 透明重试一次；系统 DNS 重试也失败时返回原有 502/504。对不透明 `CONNECT` 隧道，代理看不到隧道内的 TLS 证书；若隧道在建立后中断，只淘汰该路由供后续连接回退系统 DNS，不重放已经开始传输的隧道。
 - 只有在 `dns_routing.enabled = true`、`dns_routing.auto_refresh = true` 且本地代理正在运行时，后台任务才按 `refresh_interval_secs`（默认 900，允许 60–86400）对白名单做有界探测。单步超时 `probe_timeout_ms` 默认 3000（允许 500–10000），目标并发 `max_concurrent_targets` 默认 2（允许 1–4）。自动刷新只更新缓存并刷新已经应用的路由，不会替用户自动应用从未点击过“应用最快 IP”的目标。关闭任一开关、停止代理或退出应用会取消等待中的刷新并丢弃在途探测结果。
-- 风险与限制：DoH 服务会看到对固定白名单主机的查询与本机公网 IP；自动刷新是用户显式开启的周期性外部请求。选中的 IP 仍可能是被干扰或已失效的节点，路由失败会回退但可能表现为一次请求先等待到超时；TLS 证书校验保持开启，因此错误 IP 不能冒充 GitHub。该功能不是 VPN、不提供加密出口，也不能绕过对整条直连路径的封锁。
+- 风险与限制：DoH 服务会看到对固定白名单主机的查询与本机公网 IP；测速时 GitHub 的目标 IP 会收到最小 `HEAD /` 请求（仅带固定 Host 与探测 User-Agent，不携带用户流量）。自动刷新是用户显式开启的周期性外部请求。HTTP 校验通过也不保证后续大流量稳定，选中的 IP 仍可能被干扰或失效，路由失败会回退但可能表现为一次请求先等待到超时；TLS 证书校验保持开启，因此错误 IP 不能冒充 GitHub。该功能不是 VPN、不提供加密出口，也不能绕过对整条直连路径的封锁。
 
 ## 请求体上限与 HTTP 帧边界
 

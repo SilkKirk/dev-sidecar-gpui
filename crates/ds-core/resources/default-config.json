@@ -13,6 +13,13 @@
     "auto_enable": true,
     "bypass": ["localhost", "127.*", "10.*", "172.16.*", "192.168.*", "<local>"]
   },
+  "dns_routing": {
+    "enabled": false,
+    "auto_refresh": false,
+    "refresh_interval_secs": 900,
+    "probe_timeout_ms": 3000,
+    "max_concurrent_targets": 2
+  },
   "rules": [
     {
       "id": "github-release-mirror",
