@@ -1,90 +1,62 @@
-"""Generate the original dev-sidecar-gpui application icon.
+"""Build the dev-sidecar-gpui application icon from the project artwork.
 
-The artwork is an original geometric mark (two opposing arrows on a rounded
-blue gradient tile). It is not copied from the upstream project or any other
-trademark. Run with Pillow installed:
+The source artwork (`crates/ds-gpui/assets/app-source.png`) is a 360x360
+square crop of a user-provided illustration: it is cropped to focus on the
+character's face and flower. This script adds a rounded, transparent-corner
+mask so it reads well as a Windows icon and exports the multi-size ICO.
+
+Run with Pillow installed:
 
     python scripts/generate_app_icon.py
 
 Outputs:
-    crates/ds-gpui/assets/app.ico   (16/24/32/48/64/128/256 px)
     crates/ds-gpui/assets/app.png   (256 px preview)
+    crates/ds-gpui/assets/app.ico   (16/24/32/48/64/128/256 px)
 """
 
 from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-MASTER = 1024
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "crates" / "ds-gpui" / "assets"
-
-START = (37, 99, 235)   # #2563EB
-END = (15, 46, 107)     # #0F2E6B
-ARROW = (255, 255, 255, 255)
-
-
-def lerp(a, b, t):
-    return tuple(round(a[i] + (b[i] - a[i]) * t) for i in range(3))
+SOURCE = ASSETS / "app-source.png"
+SIZES = [16, 24, 32, 48, 64, 128, 256]
+CORNER_RADIUS = 0.22
 
 
-def build_master() -> Image.Image:
-    gradient = Image.new("RGBA", (MASTER, MASTER))
-    pixels = gradient.load()
-    for y in range(MASTER):
-        for x in range(MASTER):
-            t = (x + y) / (2 * (MASTER - 1))
-            pixels[x, y] = lerp(START, END, t) + (255,)
-
-    tile_mask = Image.new("L", (MASTER, MASTER), 0)
-    ImageDraw.Draw(tile_mask).rounded_rectangle(
-        [0, 0, MASTER - 1, MASTER - 1], radius=int(MASTER * 0.22), fill=255
+def rounded(image: Image.Image, radius_fraction: float = CORNER_RADIUS) -> Image.Image:
+    """Apply a rounded-corner alpha mask; outside the mask stays transparent."""
+    width, height = image.size
+    mask = Image.new("L", (width, height), 0)
+    ImageDraw.Draw(mask).rounded_rectangle(
+        [0, 0, width - 1, height - 1],
+        radius=int(min(width, height) * radius_fraction),
+        fill=255,
     )
-    tile = Image.new("RGBA", (MASTER, MASTER), (0, 0, 0, 0))
-    tile.paste(gradient, (0, 0), tile_mask)
-
-    arrows = Image.new("RGBA", (MASTER, MASTER), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(arrows)
-    m = MASTER
-
-    # Top arrow: points right (proxy request going upstream).
-    draw.rectangle([0.20 * m, 0.335 * m, 0.70 * m, 0.420 * m], fill=ARROW)
-    draw.polygon(
-        [
-            (0.63 * m, 0.220 * m),
-            (0.86 * m, 0.3775 * m),
-            (0.63 * m, 0.535 * m),
-        ],
-        fill=ARROW,
-    )
-
-    # Bottom arrow: points left (response coming back).
-    draw.rectangle([0.30 * m, 0.585 * m, 0.80 * m, 0.670 * m], fill=ARROW)
-    draw.polygon(
-        [
-            (0.37 * m, 0.470 * m),
-            (0.14 * m, 0.6275 * m),
-            (0.37 * m, 0.785 * m),
-        ],
-        fill=ARROW,
-    )
-
-    return Image.alpha_composite(tile, arrows)
+    out = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    out.paste(image, (0, 0), mask)
+    return out
 
 
 def main() -> None:
-    ASSETS.mkdir(parents=True, exist_ok=True)
-    master = build_master()
-    preview = master.resize((256, 256), Image.LANCZOS)
-    preview.save(ASSETS / "app.png", optimize=True)
+    master = Image.open(SOURCE).convert("RGBA")
+    if master.width != master.height:
+        side = min(master.width, master.height)
+        left = (master.width - side) // 2
+        top = (master.height - side) // 2
+        master = master.crop((left, top, left + side, top + side))
 
-    sizes = [16, 24, 32, 48, 64, 128, 256]
-    frames = [master.resize((size, size), Image.LANCZOS) for size in sizes]
-    frames[-1].save(
+    frames = {
+        size: rounded(master.resize((size, size), Image.LANCZOS)) for size in SIZES
+    }
+    frames[256].save(ASSETS / "app.png", optimize=True)
+    # Pillow's ICO writer derives every requested size from the base image, so
+    # the 256 px rounded frame yields proportionally rounded smaller frames.
+    frames[256].save(
         ASSETS / "app.ico",
         format="ICO",
-        sizes=[(size, size) for size in sizes],
-        append_images=frames[:-1],
+        sizes=[(size, size) for size in SIZES],
     )
     print(f"wrote {ASSETS / 'app.ico'} and {ASSETS / 'app.png'}")
 
