@@ -8,7 +8,7 @@
 
 > 这是一个可编译、可运行、可持续演进的**原生重写基线（MVP）**，不是对上游所有插件和平台能力的逐行等价移植。完整的迁移对照与边界见[迁移说明](docs/MIGRATION.md)。
 >
-> 下面描述的是 `main` 分支的最新源码，包含 `v0.4.0` 之后的未发布增量（chunked 转发响应客户端 keep-alive、无长度 close-delimited 转发响应经 chunked 重新分帧后的客户端 keep-alive、限定范围的固定长度与干净 chunked 上游 keep-alive 连接复用，以及本地静态规则模板库）；当前 `v0.4.0` 从发布提交 `7ed40516d6221b48b503c5a05c7c60e08f8ecaba` 构建，已包含 WebSocket 升级穿透、包源预设与持久化、规则安全审计、本地与定长转发客户端 keep-alive、静态响应头等能力，但不含本段新描述的 chunked/无长度重分帧复用、上游 keep-alive 池与规则模板库；未迁移项仍以本文和迁移说明为准。
+> 下面描述的是 `main` 分支的最新源码，已包含 `v0.6.0` 的全部能力（另含 `v0.6.0` 之后尚未发布的 DNS 路由设计门文档，仅设计边界、无运行时实现）；最新发布 `v0.6.0` 从发布提交 `8514f9895f210defe9677da53c8654fc639cdc21` 构建，包含 chunked/close-delimited 转发客户端 keep-alive、有界上游空闲池、本地静态规则模板库、本地 JSON5 规则安全导入预览、规则重叠/可达性分析与交互式修复、退出/停止恢复保护、用户级开机自启、应用图标与版本元数据等；未迁移项仍以本文和迁移说明为准。
 
 ## 为什么是 Rust + GPUI
 
@@ -94,13 +94,13 @@
 
 ## 下载已发布版本
 
-最新版本：[**DevSidecar GPUI v0.4.0 · Windows x64（WebSocket / 包源 / 规则审计 / keep-alive / 静态响应头）**](https://github.com/SilkKirk/dev-sidecar-gpui/releases/tag/v0.4.0)。
+最新版本：[**DevSidecar GPUI v0.6.0 · Windows x64（规则生态 / 恢复保护 / 开机自启 / 应用图标）**](https://github.com/SilkKirk/dev-sidecar-gpui/releases/tag/v0.6.0)。
 
-直接下载：[`dev-sidecar-gpui-windows-x64.exe`](https://github.com/SilkKirk/dev-sidecar-gpui/releases/download/v0.4.0/dev-sidecar-gpui-windows-x64.exe)（**17,615,872 字节**，无需安装 Rust 或 Node.js，也无需 GitHub 登录）。
+直接下载：[`dev-sidecar-gpui-windows-x64.exe`](https://github.com/SilkKirk/dev-sidecar-gpui/releases/download/v0.6.0/dev-sidecar-gpui-windows-x64.exe)（**18,183,168 字节**，无需安装 Rust 或 Node.js，也无需 GitHub 登录）。
 
-`v0.4.0` 累积发布 v0.3.1 后的功能：按需 MITM **WebSocket 升级穿透**；npm/pip **包源预设**、组合快照、旧 v1 迁移、停止/退出只清代理而保留显式持久包源，以及当前包源**只读脱敏展示**；规则宽泛拦截/关闭上游校验/凭据泄露/遮蔽**只读安全审计**；Redirect/Block/Mock 经校验的**静态响应头**；本地成功响应与单一定长 `Content-Length` 转发响应的**客户端顺序 keep-alive**（无流水线、无上游连接池，固定长度不足会失败关闭）。同时保留 v0.3.1 的地区优先 DoH 顺序（阿里云 → DNSPod → 360 → Google → Cloudflare）、开发工具代理配置、chunked/`Expect`、`rewrite_host` 头编辑、按需 HTTPS MITM 与无黑窗 GUI。旧版本继续保留用于追溯，Windows 用户请下载 `v0.4.0`。
+`v0.6.0` 累积发布 `v0.4.0` 后的功能：chunked 与 close-delimited 转发响应的客户端 keep-alive 复用、有界上游 keep-alive 空闲池（定长与干净 chunked 响应）；9 个本地静态规则模板；本地 JSON5 规则安全导入（仅映射静态 redirect/proxy，预览确认后写入）；规则重叠/可达性只读分析增强（不可达/部分重叠/需人工审查）；仅用户确认的交互式修复（停用被遮蔽规则、复制建议）；退出/停止恢复保护（恢复失败阻塞提示、重试/取消/强制退出）；Windows 用户级开机自启；应用图标与版本元数据（窗口标题/关于页显示版本、PE 资源嵌入与校验）。同时保留 `v0.4.0` 的 WebSocket 升级穿透、npm/pip 包源预设与持久化、规则安全审计、静态响应头、本地/定长转发客户端 keep-alive、地区优先 DoH 诊断、开发工具代理配置、chunked/`Expect`、`rewrite_host` 头编辑与按需 HTTPS MITM。旧版本继续保留用于追溯，Windows 用户请下载 `v0.6.0`。
 
-`v0.4.0` SHA-256：`47050840672f3cde790f0490488e8f2bb45e8a3596120474309031b9952e97b1`。
+`v0.6.0` SHA-256：`9d33b5875af97ae314dfaf037e9dea0ba21fdee319a17922743ed074ffd32758`。
 
 > 仓库为公开仓库，Release 附件可直接下载。可执行文件未做代码签名，Windows SmartScreen 可能提示未知发布者；请核对下文 SHA-256。
 
@@ -261,6 +261,8 @@ GPUI 依赖通过 crates.io 的 `gpui = "0.3.0"` 与 `gpui_platform = "0.3.0"` �
 CI 日志是测试结果的权威来源。
 
 ### 构建验证记录
+
+- **2026-12-22 · v0.6.0**：构建源码提交 `8514f9895f210defe9677da53c8654fc639cdc21`（标签 `v0.6.0`）的 GitHub Actions run [`50995888158`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50995888158) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **111 passed / 0 failed**；其他目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2 (Windows GUI)`，optional-header magic `0x20B`）、图标/版本资源校验（`Expected version = 0.6.0`；`FileVersion=0.6.0; ProductVersion=0.6.0; FileDescription=DevSidecar GPUI; ProductName=DevSidecar GPUI; OriginalFilename=dev-sidecar-gpui.exe`；`Resource types = 3, 14, 16, 24`）与产物上传。父提交 `d5f9e7ccfff554e4a408f203c9a99897758e1d15` 将工作区版本升至 `0.6.0`，其 run `50995023127` 全绿；该轮 `cargo-lock` 产物把 `ds-core`/`ds-gpui` 版本字段更新为 `0.6.0`，已回写为当前构建提交。Release `v0.6.0`（Release id `492419278`）附件 `dev-sidecar-gpui-windows-x64.exe`（附件 id `920241090`）来自本成功运行的 `dev-sidecar-gpui-windows-x64` 产物（Actions 归档 **7,221,976 字节**，SHA-256 `468b02f1514a359e2ca3f66cf509507a7a7babf7478cf8769e917880798422d5`），解压后原样上传并重命名为 `dev-sidecar-gpui-windows-x64.exe`：**18,183,168 字节**，`MZ=0x5A4D`、PE 签名有效、optional-header magic `0x20B`、`subsystem=2`，`FileVersion/ProductVersion=0.6.0`、`FileDescription/ProductName=DevSidecar GPUI`、`OriginalFilename=dev-sidecar-gpui.exe`，SHA-256 **`9d33b5875af97ae314dfaf037e9dea0ba21fdee319a17922743ed074ffd32758`**。GitHub Release API 报告附件状态 `uploaded`、大小与 `sha256` 摘要一致，Release 已非草稿正式发布；公开下载/实机运行由用户完成。同轮 `formatted-source`（Artifact ID `17519978738`，归档 665,932 字节，SHA-256 `70602aea54cb279954464e6be291d6eadf3ab1f769a46b99680371ed98af48eb`）与构建提交树 `de6a8e7ff5db16475b1fe02543d6c78ed81cc933` 的 18 个 `.rs` 文件逐一比较无差异；`cargo-lock`（Artifact ID `17521510248`，归档 42,559 字节，SHA-256 `5624f708e9474079293c8264eb50fe35ecb1103e9468542a281a0ef1ee397574`）解压后的 `Cargo.lock` 规范化换行后与仓库一致（183,405 字节，SHA-256 `0f1f1dec3f086991c6049deb45cdb53c73f51d3e398e5a248364a55883649cbf`）。本版自 `v0.4.0` 后累积：chunked/close-delimited 客户端 keep-alive 与有界上游空闲池、9 个静态规则模板、本地 JSON5 规则安全导入、规则重叠/可达性分析与交互式修复、退出/停止恢复保护、开机自启、应用图标（用户提供插画裁剪）与版本元数据；另含 DNS 路由设计门文档（无运行时实现）。自动化测试 111 项来自该发布提交 CI；未在本机运行 exe、安装证书或修改系统设置，真实浏览器/工具交互、窗口与图标显示、系统代理/工具链恢复、开机自启与镜像可用性由下载者验证。
 
 - **2026-12-22 · main 应用图标与版本元数据（路线图阶段 2.3，未发布）**：源码提交 `0e3ae0352ce51f1c95f47af20af48e5f25702c9b` 的 GitHub Actions run [`50990336567`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/50990336567) 全绿：格式、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **111 passed / 0 failed**；其他目标 0 项）、release 构建、PE 子系统校验（`PE subsystem = 2`，optional-header magic `0x20B`）、图标/版本资源校验（`Expected version = 0.4.0`；`FileVersion=0.4.0; ProductVersion=0.4.0; FileDescription=DevSidecar GPUI; ProductName=DevSidecar GPUI; OriginalFilename=dev-sidecar-gpui.exe`；`Resource types = 3, 14, 16, 24`，即 RT_ICON/RT_GROUP_ICON/RT_VERSION/RT_MANIFEST）与产物上传。首次实现提交 `254d8c94` 的 run `50988622433` 同样全绿；其 `cargo-lock` 产物（Artifact ID `17517174286`）回写了新增的 `winresource 0.1.34` 依赖为提交 `6944e05`（随后 run 因并发取消，最终以 `0e3ae03` 的 run 验证）。最终 run 的 `formatted-source`（Artifact ID `17517738235`，归档 665,934 字节，SHA-256 `4d4cb711f5f216144e60f6288d2d3ed61791f6047920cf846e6cf3e1017d72d7`）中 `crates/**/*.rs` 与 `assets/` 均与仓库一致（rustfmt 无差异）；`cargo-lock`（Artifact ID `17518817418`，归档 42,561 字节，SHA-256 `f3aaf76f18e4d7e10565e841f915d2e1506ac272959189745dc5711236dad659`）与仓库 `Cargo.lock` 一致；`dev-sidecar-gpui-windows-x64` 产物（Artifact ID `17518327743`，归档 7,221,719 字节，SHA-256 `3ce59d0f3a2e69df0a11a3ec43115818d5f822cc0be2d9fe0259b65540871808`）解压后的 `dev-sidecar-gpui.exe` 为 18,178,560 字节、SHA-256 `da0afa5e9cb67516add93174f73183341f5eaefa880f1d917d2865cc91783c57`，其 `FileVersion/ProductVersion` 均为 `0.4.0`、`FileDescription` 为 `DevSidecar GPUI`。图标为用户提供的插画裁剪（`assets/app-source.png` 360×360 加圆角蒙版，非上游商标），`scripts/generate_app_icon.py` 可复现导出 16–256 多尺寸 ICO；窗口标题与“关于与迁移”页显示版本。未在本机运行 exe 或查看资源管理器图标，实际窗口标题与任务栏图标显示需用户实机确认；该增量仍在 `main` 开发中，不在已发布的 `v0.4.0` 下载包内。
 
