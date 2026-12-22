@@ -33,7 +33,7 @@ pub use diagnostics::{
     run_github_diagnostics_blocking,
 };
 pub use dns_routing::{
-    ApplyOutcome, AppliedRoute, CandidateProbe, DnsRouter, DnsRoutingSnapshot, PROBE_CACHE_TTL,
+    AppliedRoute, ApplyOutcome, CandidateProbe, DnsRouter, DnsRoutingSnapshot, PROBE_CACHE_TTL,
     ROUTING_PORT, ROUTING_TARGETS, RouteFallback, SkippedRoute, TargetProbeReport,
     canonical_routing_target, is_routing_target, probe_routing_targets, probe_target,
     run_routing_probes_blocking,

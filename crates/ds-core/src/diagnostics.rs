@@ -278,12 +278,7 @@ pub(crate) async fn probe_system_dns_for(
     timeout_duration: Duration,
 ) -> (DiagnosticStage, Vec<IpAddr>) {
     let started = Instant::now();
-    match timeout(
-        timeout_duration,
-        lookup_host((target, DIAGNOSTIC_PORT)),
-    )
-    .await
-    {
+    match timeout(timeout_duration, lookup_host((target, DIAGNOSTIC_PORT))).await {
         Ok(Ok(addresses)) => {
             let mut ips = Vec::new();
             for address in addresses {

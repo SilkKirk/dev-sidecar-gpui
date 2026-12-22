@@ -11,13 +11,13 @@ use std::{
 use ds_core::{
     Action, AutostartPlan, CertificateAuthority, CheckStatus, Config, ConfigStore, DIAGNOSTIC_PORT,
     DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage, DiagnosticStageKind, DiagnosticsOptions,
-    DnsRouter, ExitDecision, ExitGuardState, ImportFindingKind, ImportOutcome, Outcome, RepairPlan,
-    ROUTING_TARGETS, Rule, RuleAuditKind, RuleSet, RunningProxy, Stats, StatsSnapshot,
+    DnsRouter, ExitDecision, ExitGuardState, ImportFindingKind, ImportOutcome, Outcome,
+    ROUTING_TARGETS, RepairPlan, Rule, RuleAuditKind, RuleSet, RunningProxy, Stats, StatsSnapshot,
     TargetProbeReport, Tool, ToolchainManager, ToolchainState, ToolchainStatus, apply_autostart,
     apply_decision, apply_plan, autostart_registry, autostart_supported, block_after_failure,
     blocked_message, command_line, convert_rule_text, default_home, plan_autostart,
-    plan_from_finding, rule_templates, run_github_diagnostics_blocking, run_routing_probes_blocking,
-    system_proxy, undo_plan,
+    plan_from_finding, rule_templates, run_github_diagnostics_blocking,
+    run_routing_probes_blocking, system_proxy, undo_plan,
 };
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement, PathPromptOptions, Render,
@@ -693,17 +693,13 @@ impl DevSidecarApp {
         match self.store.save(&self.config) {
             Ok(()) => {
                 self.dns_router.configure(&self.config.dns_routing);
-                let active = enabled
-                    && self.config.dns_routing.enabled
-                    && self.running.is_some();
+                let active = enabled && self.config.dns_routing.enabled && self.running.is_some();
                 self.notice = Some(Notice::ok(if !enabled {
                     "自动刷新已关闭；等待中的刷新已取消".to_string()
                 } else if active {
                     format!("自动刷新已开启：将立即测速，并每 {interval} 秒刷新缓存与已应用路由")
                 } else {
-                    format!(
-                        "自动刷新已开启；仅在启用 DNS 路由且代理运行时每 {interval} 秒执行"
-                    )
+                    format!("自动刷新已开启；仅在启用 DNS 路由且代理运行时每 {interval} 秒执行")
                 }));
             }
             Err(error) => {
@@ -3828,16 +3824,11 @@ impl DevSidecarApp {
                         );
                     }
                     if let Some(ip) = report.fastest_verified {
-                        row = row.child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(ACCENT))
-                                .child(format!(
-                                    "最快 TLS 验证通过候选：{}（{} ms）",
-                                    ip,
-                                    report.fastest_tls_latency_ms.unwrap_or(0)
-                                )),
-                        );
+                        row = row.child(div().text_xs().text_color(rgb(ACCENT)).child(format!(
+                            "最快 TLS 验证通过候选：{}（{} ms）",
+                            ip,
+                            report.fastest_tls_latency_ms.unwrap_or(0)
+                        )));
                     } else {
                         row = row.child(
                             div()
@@ -3848,12 +3839,9 @@ impl DevSidecarApp {
                     }
                 }
             } else {
-                row = row.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child("尚未测速。点击“测速”后显示系统 DNS/DoH 候选、TCP 延迟与 TLS 校验结果。"),
-                );
+                row = row.child(div().text_xs().text_color(rgb(MUTED)).child(
+                    "尚未测速。点击“测速”后显示系统 DNS/DoH 候选、TCP 延迟与 TLS 校验结果。",
+                ));
             }
             rows = rows.child(row);
         }

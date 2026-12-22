@@ -14,19 +14,14 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use rustls::pki_types::ServerName;
-use tokio::{
-    net::TcpStream,
-    runtime::Builder,
-    sync::watch,
-    time::timeout,
-};
+use tokio::{net::TcpStream, runtime::Builder, sync::watch, time::timeout};
 use tokio_rustls::TlsConnector;
 
 use crate::{
     config::DnsRoutingConfig,
     diagnostics::{
-        DohOutcome, DiagnosticStage, TcpCandidate, elapsed_ms, probe_doh_for,
-        probe_system_dns_for, select_candidates, tls_connector,
+        DiagnosticStage, DohOutcome, TcpCandidate, elapsed_ms, probe_doh_for, probe_system_dns_for,
+        select_candidates, tls_connector,
     },
 };
 
@@ -205,8 +200,7 @@ pub async fn probe_target(target: &str, timeout_duration: Duration) -> Result<Ta
     let canonical = canonical_routing_target(target)
         .with_context(|| format!("目标 `{target}` 不在 DNS 路由白名单内"))?;
     let started = Instant::now();
-    let (system_dns, system_addresses) =
-        probe_system_dns_for(canonical, timeout_duration).await;
+    let (system_dns, system_addresses) = probe_system_dns_for(canonical, timeout_duration).await;
     let DohOutcome {
         stage: doh,
         addresses: doh_addresses,
@@ -588,7 +582,6 @@ impl DnsRouter {
         }
         updated
     }
-
 }
 
 /// Background task owned by the proxy runtime. It is woken by config changes,
@@ -667,7 +660,11 @@ mod tests {
         }
     }
 
-    fn report(target: &str, candidates: Vec<CandidateProbe>, probed_at: Instant) -> TargetProbeReport {
+    fn report(
+        target: &str,
+        candidates: Vec<CandidateProbe>,
+        probed_at: Instant,
+    ) -> TargetProbeReport {
         let fastest = best_verified_candidate(&candidates);
         TargetProbeReport {
             target: target.to_string(),

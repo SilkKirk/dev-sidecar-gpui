@@ -673,9 +673,7 @@ async fn open_upstream_connection_once(
     } = *spec;
     let connect = async {
         match route_ip {
-            Some(ip) => {
-                TcpStream::connect(SocketAddr::new(ip, upstream_port)).await
-            }
+            Some(ip) => TcpStream::connect(SocketAddr::new(ip, upstream_port)).await,
             None => TcpStream::connect((upstream_host, upstream_port)).await,
         }
     };
@@ -1053,14 +1051,12 @@ where
         && !matches!(
             rule.as_ref().map(|rule| &rule.action),
             Some(Action::RewriteHost { .. })
-        )
-    {
+        ) {
         canonical_routing_target(&target.host).map(str::to_string)
     } else {
         None
     };
-    let try_upstream_reuse =
-        allow_local_keep_alive && !websocket_upgrade && route_target.is_none();
+    let try_upstream_reuse = allow_local_keep_alive && !websocket_upgrade && route_target.is_none();
     let upstream_key = upstream_pool_key(
         &target.scheme,
         &upstream_host,
@@ -5241,11 +5237,7 @@ mod tests {
                     "github.com",
                     |ip| async move {
                         assert_eq!(ip, "127.0.0.2".parse::<IpAddr>().unwrap());
-                        Err::<&str, _>((
-                            "上游 TLS 握手超时".to_string(),
-                            504,
-                            "Gateway Timeout",
-                        ))
+                        Err::<&str, _>(("上游 TLS 握手超时".to_string(), 504, "Gateway Timeout"))
                     },
                     || async {
                         system_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -5254,10 +5246,7 @@ mod tests {
                 )
                 .await;
             assert_eq!(result.unwrap(), "fallback");
-            assert_eq!(
-                system_calls.load(std::sync::atomic::Ordering::SeqCst),
-                1
-            );
+            assert_eq!(system_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
             assert!(router.route_for("github.com").is_none());
             let events = router.drain_fallback_events();
             assert_eq!(events.len(), 1);
@@ -5319,8 +5308,7 @@ mod tests {
         let router = Arc::new(DnsRouter::new());
         let home = temp_home();
         let stats = Arc::new(Stats::new(None));
-        let proxy =
-            RunningProxy::start_with_router(&config, &home, stats, router.clone()).unwrap();
+        let proxy = RunningProxy::start_with_router(&config, &home, stats, router.clone()).unwrap();
         install_test_route(&router, "github.com", "127.0.0.1".parse().unwrap());
 
         let mut client = std::net::TcpStream::connect(proxy.local_addr()).unwrap();
@@ -5394,8 +5382,7 @@ mod tests {
         let router = Arc::new(DnsRouter::new());
         let home = temp_home();
         let stats = Arc::new(Stats::new(None));
-        let proxy =
-            RunningProxy::start_with_router(&config, &home, stats, router.clone()).unwrap();
+        let proxy = RunningProxy::start_with_router(&config, &home, stats, router.clone()).unwrap();
         // If the original whitelist route leaked into the rewritten target,
         // this unreachable address would make the request fail.
         install_test_route(&router, "github.com", "127.0.0.2".parse().unwrap());
@@ -5407,7 +5394,10 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(response.ends_with("rewritten"), "{response}");
         let request = origin_thread.join().unwrap();
-        assert!(request.starts_with("GET /rewrite HTTP/1.1\r\n"), "{request}");
+        assert!(
+            request.starts_with("GET /rewrite HTTP/1.1\r\n"),
+            "{request}"
+        );
         proxy.stop();
         let _ = fs::remove_dir_all(home);
     }
