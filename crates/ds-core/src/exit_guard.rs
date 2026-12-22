@@ -33,10 +33,7 @@ pub enum ExitGuardState {
     /// Normal operation; no pending exit.
     Idle,
     /// An exit/stop was requested and recovery failed; user must decide.
-    Blocked {
-        reasons: Vec<String>,
-        attempts: u32,
-    },
+    Blocked { reasons: Vec<String>, attempts: u32 },
 }
 
 /// What the UI should do next, as decided by the user.
@@ -94,10 +91,7 @@ pub fn evaluate_recovery(
 }
 
 /// Apply a user decision while in the blocked state.
-pub fn apply_decision(
-    state: &ExitGuardState,
-    decision: ExitDecision,
-) -> (ExitGuardState, bool) {
+pub fn apply_decision(state: &ExitGuardState, decision: ExitDecision) -> (ExitGuardState, bool) {
     match (state, decision) {
         (ExitGuardState::Blocked { .. }, ExitDecision::Retry) => {
             let attempts = match state {
@@ -143,7 +137,10 @@ mod tests {
             (OwnedResource::SystemProxy, Ok(())),
             (OwnedResource::ToolchainProxy, Ok(())),
         ];
-        assert_eq!(evaluate_recovery(&owned, &results), RecoveryOutcome::Restored);
+        assert_eq!(
+            evaluate_recovery(&owned, &results),
+            RecoveryOutcome::Restored
+        );
     }
 
     #[test]
@@ -184,10 +181,13 @@ mod tests {
         let blocked = block_after_failure(vec!["error".into()]);
         let (retry, should_exit) = apply_decision(&blocked, ExitDecision::Retry);
         assert!(!should_exit);
-        assert_eq!(retry, ExitGuardState::Blocked {
-            reasons: vec!["error".into()],
-            attempts: 1,
-        });
+        assert_eq!(
+            retry,
+            ExitGuardState::Blocked {
+                reasons: vec!["error".into()],
+                attempts: 1,
+            }
+        );
         let (_, should_exit) = apply_decision(&blocked, ExitDecision::ForceQuit);
         assert!(should_exit);
         let (idle, should_exit) = apply_decision(&blocked, ExitDecision::Cancel);

@@ -13,7 +13,7 @@ use ds_core::{
     DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage, DiagnosticStageKind, DiagnosticsOptions,
     ExitDecision, ExitGuardState, ImportFindingKind, ImportOutcome, Outcome, RepairPlan, Rule,
     RuleAuditKind, RuleSet, RunningProxy, Stats, StatsSnapshot, Tool, ToolchainManager,
-    ToolchainState, ToolchainStatus, apply_plan, apply_decision, block_after_failure,
+    ToolchainState, ToolchainStatus, apply_decision, apply_plan, block_after_failure,
     blocked_message, convert_rule_text, default_home, plan_from_finding, rule_templates,
     run_github_diagnostics_blocking, system_proxy, undo_plan,
 };
@@ -259,8 +259,10 @@ impl DevSidecarApp {
             return true;
         }
         self.toolchain.inspect_all().iter().any(|status| {
-            matches!(&status.state, ToolchainState::Applied | ToolchainState::Modified)
-                && status.applied_proxy.is_some()
+            matches!(
+                &status.state,
+                ToolchainState::Applied | ToolchainState::Modified
+            ) && status.applied_proxy.is_some()
         })
     }
 
@@ -3594,7 +3596,10 @@ impl Render for DevSidecarApp {
                                             .id("exit-guard-cancel")
                                             .hover(|style| style.bg(rgb(PANEL_HOVER)))
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.handle_guard_decision(ExitDecision::Cancel, cx);
+                                                this.handle_guard_decision(
+                                                    ExitDecision::Cancel,
+                                                    cx,
+                                                );
                                             })),
                                     )
                                     .child(
@@ -3602,7 +3607,10 @@ impl Render for DevSidecarApp {
                                             .id("exit-guard-force")
                                             .hover(|style| style.bg(rgb(0x552831)))
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.handle_guard_decision(ExitDecision::ForceQuit, cx);
+                                                this.handle_guard_decision(
+                                                    ExitDecision::ForceQuit,
+                                                    cx,
+                                                );
                                             })),
                                     ),
                             ),
