@@ -11,9 +11,10 @@ use std::{
 use ds_core::{
     Action, CertificateAuthority, CheckStatus, Config, ConfigStore, DIAGNOSTIC_PORT,
     DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage, DiagnosticStageKind, DiagnosticsOptions,
-    ImportFindingKind, ImportOutcome, Outcome, RepairPlan, Rule, RuleAuditKind, RuleSet,
-    RunningProxy, Stats, StatsSnapshot, Tool, ToolchainManager, ToolchainState, ToolchainStatus,
-    apply_plan, convert_rule_text, default_home, plan_from_finding, rule_templates,
+    ExitDecision, ExitGuardState, ImportFindingKind, ImportOutcome, Outcome, RepairPlan, Rule,
+    RuleAuditKind, RuleSet, RunningProxy, Stats, StatsSnapshot, Tool, ToolchainManager,
+    ToolchainState, ToolchainStatus, apply_plan, apply_decision, block_after_failure,
+    blocked_message, convert_rule_text, default_home, plan_from_finding, rule_templates,
     run_github_diagnostics_blocking, system_proxy, undo_plan,
 };
 use gpui::{
@@ -22,6 +23,13 @@ use gpui::{
 };
 
 use crate::theme::*;
+
+/// Whether a blocked recovery arose from an explicit stop or from a window exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuardContext {
+    Stop,
+    Exit,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -120,6 +128,10 @@ pub struct DevSidecarApp {
     /// Repair awaiting explicit user confirmation. Nothing is written before
     /// the user clicks the confirm button.
     pending_repair: Option<RepairPlan>,
+    /// Exit/stop recovery guard: when recovery fails, the window must not
+    /// close until the user explicitly retries, cancels or force-quits.
+    exit_guard: ExitGuardState,
+    guard_context: GuardContext,
 }
 
 impl DevSidecarApp {
@@ -215,6 +227,104 @@ impl DevSidecarApp {
             import_report: None,
             import_error: None,
             pending_repair: None,
+            exit_guard: ExitGuardState::Idle,
+            guard_context: GuardContext::Stop,
+        }
+    }
+
+    /// Attempt to restore all owned system-proxy/toolchain state.
+    /// Returns the readable reasons for any failures. This is the single
+    /// cleanup path used by stop, retry and exit, so a retry can recover from
+    /// a transient failure without duplicating logic.
+    fn restore_owned_state(&mut self) -> Vec<String> {
+        let mut reasons = Vec::new();
+        let (_, tool_errors) = self.clear_applied_toolchain_proxies();
+        reasons.extend(tool_errors);
+        if self.system_proxy_owned.load(Ordering::SeqCst)
+            && let Err(error) = system_proxy::disable()
+        {
+            reasons.push(format!("恢复系统代理失败：{error:#}"));
+        } else {
+            // Only clear ownership when disable actually succeeded (or there
+            // was nothing to disable). A failure keeps the flag set so a retry
+            // can attempt again.
+            self.system_proxy_owned.store(false, Ordering::SeqCst);
+        }
+        reasons
+    }
+
+    /// Whether this application currently owns any state that needs restoring.
+    fn has_owned_state(&self) -> bool {
+        if self.system_proxy_owned.load(Ordering::SeqCst) {
+            return true;
+        }
+        self.toolchain.inspect_all().iter().any(|status| {
+            matches!(&status.state, ToolchainState::Applied | ToolchainState::Modified)
+                && status.applied_proxy.is_some()
+        })
+    }
+
+    /// Whether an exit is currently blocked by an unresolved recovery failure.
+    pub(crate) fn is_exit_blocked(&self) -> bool {
+        matches!(self.exit_guard, ExitGuardState::Blocked { .. })
+    }
+
+    /// Begin a guarded exit: if owned state cannot be restored, block the exit
+    /// and show an actionable panel instead of exiting or faking success.
+    pub(crate) fn begin_guarded_exit(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.has_owned_state() {
+            self.exit_guard = ExitGuardState::Idle;
+            return true;
+        }
+        let reasons = self.restore_owned_state();
+        if reasons.is_empty() {
+            self.exit_guard = ExitGuardState::Idle;
+            return true;
+        }
+        self.guard_context = GuardContext::Exit;
+        self.exit_guard = block_after_failure(reasons);
+        self.notice = Some(Notice::error(blocked_message(match &self.exit_guard {
+            ExitGuardState::Blocked { reasons, .. } => reasons,
+            _ => &[],
+        })));
+        cx.notify();
+        false
+    }
+
+    fn handle_guard_decision(&mut self, decision: ExitDecision, cx: &mut Context<Self>) {
+        let (next, should_exit) = apply_decision(&self.exit_guard, decision);
+        match decision {
+            ExitDecision::Retry => {
+                let reasons = self.restore_owned_state();
+                if reasons.is_empty() {
+                    self.exit_guard = ExitGuardState::Idle;
+                    self.notice = Some(Notice::ok("恢复成功，可安全退出"));
+                    cx.notify();
+                    if self.guard_context == GuardContext::Exit {
+                        cx.quit();
+                    }
+                    return;
+                }
+                self.exit_guard = block_after_failure(reasons);
+                self.notice = Some(Notice::error(blocked_message(match &self.exit_guard {
+                    ExitGuardState::Blocked { reasons, .. } => reasons,
+                    _ => &[],
+                })));
+            }
+            ExitDecision::Cancel => {
+                self.notice = Some(Notice::ok("已取消退出，代理与配置保持不变"));
+            }
+            ExitDecision::ForceQuit => {
+                self.notice = Some(Notice::error(
+                    "已强制退出：本机代理/工具链配置可能未恢复，请按提示手工检查",
+                ));
+            }
+        }
+        self.exit_guard = next;
+        if should_exit {
+            cx.quit();
+        } else {
+            cx.notify();
         }
     }
 
@@ -262,46 +372,24 @@ impl DevSidecarApp {
     }
 
     fn stop_proxy(&mut self, cx: &mut Context<Self>) {
-        let mut cleanup_errors = Vec::new();
-        let (restored_tools, tool_errors) = self.clear_applied_toolchain_proxies();
-        cleanup_errors.extend(tool_errors);
-        if self.system_proxy_owned.swap(false, Ordering::SeqCst)
-            && let Err(error) = system_proxy::disable()
-        {
-            cleanup_errors.push(format!("恢复系统代理失败：{error:#}"));
-        }
+        // The proxy listener always stops, even if restoring owned state fails.
         if let Some(proxy) = self.running.take() {
             proxy.stop();
         }
+        let reasons = self.restore_owned_state();
         self.system_status = system_proxy::status();
         self.snapshot = self.stats.snapshot();
-        self.notice = Some(if cleanup_errors.is_empty() {
-            let mut restored = Vec::new();
-            if self.config.system_proxy.auto_enable {
-                restored.push("系统代理已恢复直连");
-            }
-            if restored_tools > 0 {
-                if self
-                    .toolchain_statuses
-                    .iter()
-                    .any(|status| status.applied_source.is_some())
-                {
-                    restored.push("已移除本地工具代理配置（显式包源保留）");
-                } else {
-                    restored.push("已应用的工具代理配置已移除");
-                }
-            }
-            if restored.is_empty() {
-                Notice::ok("代理已停止")
-            } else {
-                Notice::ok(format!("代理已停止，{}", restored.join("，")))
-            }
+        if reasons.is_empty() {
+            self.exit_guard = ExitGuardState::Idle;
+            self.notice = Some(Notice::ok("代理已停止，相关系统代理/工具链配置已恢复"));
         } else {
-            Notice::error(format!(
-                "代理已停止，但部分配置未能恢复：{}",
-                cleanup_errors.join("；")
-            ))
-        });
+            // Block further destructive actions until the user resolves the
+            // recovery failure; show an actionable message instead of faking
+            // success. The proxy is already stopped at this point.
+            self.guard_context = GuardContext::Stop;
+            self.exit_guard = block_after_failure(reasons.clone());
+            self.notice = Some(Notice::error(blocked_message(&reasons)));
+        }
         cx.notify();
     }
 
@@ -3430,31 +3518,106 @@ impl Render for DevSidecarApp {
         };
         let sidebar = self.render_sidebar(cx);
         let topbar = self.render_topbar(cx);
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(topbar)
+            .child(
+                div().flex_1().min_w_0().overflow_hidden().child(
+                    div()
+                        .id("page-scroll")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .child(div().w_full().p_6().child(page)),
+                ),
+            );
+        // Blocking recovery panel: while shown, the user must explicitly
+        // retry, cancel or force-quit. No exit is performed silently.
+        if let ExitGuardState::Blocked { reasons, attempts } = &self.exit_guard {
+            content = content.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgb(0x00000099))
+                    .child(
+                        div()
+                            .w(px(560.0))
+                            .rounded_xl()
+                            .bg(rgb(PANEL))
+                            .border_1()
+                            .border_color(rgb(DANGER))
+                            .p_6()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(DANGER))
+                                    .child("退出前恢复失败"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(TEXT_SOFT))
+                                    .child(blocked_message(reasons)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(format!("已尝试恢复 {attempts} 次")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        button("重试恢复", ButtonKind::Primary)
+                                            .id("exit-guard-retry")
+                                            .hover(|style| style.bg(rgb(ACCENT_HOVER)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.handle_guard_decision(ExitDecision::Retry, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        button("取消退出", ButtonKind::Secondary)
+                                            .id("exit-guard-cancel")
+                                            .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.handle_guard_decision(ExitDecision::Cancel, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        button("强制退出", ButtonKind::Danger)
+                                            .id("exit-guard-force")
+                                            .hover(|style| style.bg(rgb(0x552831)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.handle_guard_decision(ExitDecision::ForceQuit, cx);
+                                            })),
+                                    ),
+                            ),
+                    ),
+            );
+        }
         div()
             .size_full()
             .flex()
+            .relative()
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .font_family("Microsoft YaHei")
             .child(sidebar)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(topbar)
-                    .child(
-                        div().flex_1().min_w_0().overflow_hidden().child(
-                            div()
-                                .id("page-scroll")
-                                .size_full()
-                                .overflow_y_scroll()
-                                .child(div().w_full().p_6().child(page)),
-                        ),
-                    ),
-            )
+            .child(content)
     }
 }
 

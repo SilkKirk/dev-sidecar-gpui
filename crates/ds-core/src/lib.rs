@@ -6,6 +6,7 @@
 pub mod ca;
 pub mod config;
 pub mod diagnostics;
+pub mod exit_guard;
 pub mod proxy;
 pub mod rule_audit;
 pub mod rule_import;

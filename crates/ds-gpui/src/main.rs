@@ -32,9 +32,28 @@ fn main() {
                 app_id: Some("dev-sidecar-gpui".into()),
                 ..Default::default()
             };
-            cx.open_window(options, move |_, cx| {
+            cx.open_window(options, move |window, cx| {
                 let flag = flag_for_window.clone();
-                cx.new(move |cx| DevSidecarApp::new(flag, cx))
+                let app = cx.new(move |cx| DevSidecarApp::new(flag, cx));
+                // Intercept the window close request. When owned proxy state
+                // cannot be restored, keep the window open and show the
+                // blocking recovery panel instead of exiting silently.
+                window.on_window_should_close(cx, {
+                    let app = app.downgrade();
+                    move |_window, cx| {
+                        app.update(cx, |this, cx| {
+                            if this.is_exit_blocked() {
+                                // A recovery failure is already pending; do
+                                // not close until the user resolves it.
+                                false
+                            } else {
+                                this.begin_guarded_exit(cx)
+                            }
+                        })
+                        .unwrap_or(false)
+                    }
+                });
+                app
             })
             .detach_and_log_err(cx);
             cx.activate(true);
