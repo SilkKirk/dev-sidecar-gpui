@@ -21,6 +21,9 @@ pub struct Config {
     pub server: ServerConfig,
     #[serde(default)]
     pub system_proxy: SystemProxyConfig,
+    /// Opt-in, process-local DNS preference and user-space upstream routing.
+    #[serde(default)]
+    pub dns_routing: DnsRoutingConfig,
     /// Whether the application registers a per-user run-at-login entry.
     /// Stored so the UI reflects the intended state; the actual registry entry
     /// is written only when the user explicitly toggles it.
@@ -82,6 +85,9 @@ impl Config {
         if self.rules.len() > 1024 {
             bail!("规则数量不能超过 1024");
         }
+        self.dns_routing
+            .validate()
+            .context("dns_routing 配置校验失败")?;
 
         let mut ids = std::collections::HashSet::new();
         for rule in &self.rules {
@@ -167,6 +173,48 @@ impl Default for SystemProxyConfig {
                 "<local>".into(),
             ],
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DnsRoutingConfig {
+    /// Enables applying and using in-memory upstream IP routes. Defaults to off.
+    pub enabled: bool,
+    /// Allows periodic probes while the proxy is running. Defaults to off.
+    pub auto_refresh: bool,
+    /// Delay between automatic probe rounds, in seconds.
+    pub refresh_interval_secs: u64,
+    /// Per-step timeout for DNS, TCP and TLS work, in milliseconds.
+    pub probe_timeout_ms: u64,
+    /// Maximum number of whitelist targets probed at the same time.
+    pub max_concurrent_targets: usize,
+}
+
+impl Default for DnsRoutingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto_refresh: false,
+            refresh_interval_secs: 900,
+            probe_timeout_ms: 3_000,
+            max_concurrent_targets: 2,
+        }
+    }
+}
+
+impl DnsRoutingConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !(60..=86_400).contains(&self.refresh_interval_secs) {
+            bail!("dns_routing.refresh_interval_secs 必须在 60..=86400 之间");
+        }
+        if !(500..=10_000).contains(&self.probe_timeout_ms) {
+            bail!("dns_routing.probe_timeout_ms 必须在 500..=10000 之间");
+        }
+        if !(1..=4).contains(&self.max_concurrent_targets) {
+            bail!("dns_routing.max_concurrent_targets 必须在 1..=4 之间");
+        }
+        Ok(())
     }
 }
 
@@ -294,5 +342,37 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(server.client_address(), "127.0.0.1:31181");
+    }
+
+    #[test]
+    fn dns_routing_defaults_off_and_old_configs_remain_compatible() {
+        let config = Config::default();
+        assert!(!config.dns_routing.enabled);
+        assert!(!config.dns_routing.auto_refresh);
+        assert_eq!(config.dns_routing.refresh_interval_secs, 900);
+        assert_eq!(config.dns_routing.probe_timeout_ms, 3_000);
+        assert_eq!(config.dns_routing.max_concurrent_targets, 2);
+
+        let legacy = parse_config_text(r#"{"version":1,"rules":[]}"#).unwrap();
+        assert_eq!(legacy.dns_routing, DnsRoutingConfig::default());
+    }
+
+    #[test]
+    fn dns_routing_rejects_out_of_range_timing_and_concurrency() {
+        let mut routing = DnsRoutingConfig::default();
+        routing.refresh_interval_secs = 59;
+        assert!(routing.validate().is_err());
+        routing.refresh_interval_secs = 86_401;
+        assert!(routing.validate().is_err());
+        routing = DnsRoutingConfig::default();
+        routing.probe_timeout_ms = 499;
+        assert!(routing.validate().is_err());
+        routing.probe_timeout_ms = 10_001;
+        assert!(routing.validate().is_err());
+        routing = DnsRoutingConfig::default();
+        routing.max_concurrent_targets = 0;
+        assert!(routing.validate().is_err());
+        routing.max_concurrent_targets = 5;
+        assert!(routing.validate().is_err());
     }
 }
