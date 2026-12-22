@@ -44,9 +44,9 @@
 | `port` | `31181` | 与上游一致的默认端口，范围 1024–65535（界面限制；配置校验只要求非 0）。 |
 | `intercept` | `true` | 是否对命中启用非 `pass` 规则的 HTTPS 主机做 MITM。关闭后 HTTPS 只做隧道转发，HTTPS 上的规则动作不生效。 |
 | `verify_upstream_tls` | `true` | 校验上游 TLS 证书。关闭会接受任意上游证书，仅建议排障时使用。 |
-| `default_timeout_ms` | `20000` | 上游 TCP 连接、TLS 握手、首次读取响应头的超时（毫秒）。 |
+| `default_timeout_ms` | `20000` | 上游 TCP 连接、TLS 握手、首次读取上游响应头，以及响应头跨首读聚合阶段后续读取的完成截止时间（毫秒）。 |
 | `max_request_body_bytes` | `33554432` | 单请求体上限（32 MiB）。 |
-| `max_header_bytes` | `65536` | 请求头上限（64 KiB）。 |
+| `max_header_bytes` | `65536` | 请求头上限，以及需完整收集的转发响应头上限（64 KiB）。 |
 
 ### `dns_routing`
 
@@ -111,23 +111,24 @@
 满足请求条件时：
 
 - **本地成功响应**使用 `Connection: keep-alive` 并仍带准确 `Content-Length`。
-- **定长转发响应**（`rewrite_host`、`pass` 或未命中规则的直连转发）还必须满足：上游首次读取已包含完整响应头；状态为 200–599 且非 101；没有任何 `Transfer-Encoding`；`204`/`205`/`304` 无正文响应按 0 字节处理；其他状态必须恰有一个仅含 ASCII 数字的非空 `Content-Length` 头并可解析为整数。缺失/重复/非法长度、任何 TE、响应头跨多次读取、1xx/101、WebSocket 请求路径都继续走原有关闭路径。
-- **chunked 转发响应**（同样适用于 `rewrite_host`、`pass` 或未命中规则的直连转发）还必须满足：上游首次读取已包含完整响应头且为 HTTP/1.1；状态为 200–599 且不是 `204`/`205`/`304`；恰有一个 `Transfer-Encoding` 头，其值忽略大小写和首尾空白后恰为 `chunked`；没有任何 `Content-Length`。多 TE 头、`gzip, chunked` 等其他编码、缺少 TE、TE 与 CL 共存、`204`/`205`/`304` 带 TE、HTTP/1.0、响应头跨多次读取、1xx/101、WebSocket 请求路径都继续走原有关闭路径。
-- **close-delimited 重分帧转发响应**（同样适用于 `rewrite_host`、`pass` 或未命中规则的直连转发）还必须满足：上游首次读取已包含完整响应头且为 HTTP/1.1；状态为 200–599 且不是 `204`/`205`/`304`；没有任何 `Content-Length` 或 `Transfer-Encoding` 头。HTTP/1.0、任何 TE（包括 `identity`）、存在 CL、包括 204/205/304 在内的无正文状态、响应头跨多次读取、1xx/101、WebSocket 请求路径都继续走原有关闭路径。该模式以 `Connection: close` 的上游响应结束作为正文边界：上游正常 EOF 表示响应完成；若上游读取出错则失败关闭。
-- 对可复用的转发响应，代理先按用户的 `response_headers` 编辑头：定长与 chunked 模式强制只发送一个 `Connection: keep-alive` 并移除 `Proxy-Connection`；close-delimited 重分帧模式另外写入 `Transfer-Encoding: chunked` 并移除上游 `Trailer` 头，避免声明不存在的 trailer 字段。上游原有的 `Connection: close` 不会转给客户端，`Content-Length`、`Transfer-Encoding` 等帧边界头不能被用户头编辑修改。符合客户端复用条件且非 WebSocket 的转发 GET 向上游请求发送 `Connection: keep-alive`（其完整无多余字节的定长或 chunked 响应可能按下一节进入空闲池），其余请求仍发送 `Connection: close`：定长响应只把响应头及精确的 `Content-Length` 字节（已经读到的前缀 + 后续流式读取）写给客户端；chunked 响应原样流式转发分块长度行（含扩展）、数据块、CRLF 与 trailer，直到最末零长度块后的空 trailer 行；close-delimited 重分帧模式把首读前缀与后续每次上游读取（最多 16 KiB）各编码为一个十六进制长度的 chunk，上游正常 EOF 后写入 `0\r\n\r\n`，完成后丢弃上游连接。三种模式都不会整体缓冲响应体；定长超出声明长度、chunked 终止块之后或 close-delimited EOF 之后的上游多余字节不会被转发。
+- **跨首读完整响应头（阶段 4.1）**：当请求满足上述客户端复用条件且非 WebSocket 时，如果首次上游读取未包含空行结束的完整头，代理在 `max_header_bytes` 内继续读取；首次读取受 `default_timeout_ms` 限制，后续读取共享一个不超过 `default_timeout_ms` 的完成截止时间。只缓存有界响应头及随读取带入的正文前缀，不整体缓存正文；取得完整头后再按定长/chunked/close-delimited 条件判断并应用 `response_header_edits`（不满足复用条件时继续原关闭路径）。聚合阶段超限、提前 EOF、读错或畸形头会在向客户端写任何字节前记录 `Failed`、返回 502 并关闭连接；超时返回 504/Failed。
+- **定长转发响应**（`rewrite_host`、`pass` 或未命中规则的直连转发）还必须满足：完整响应头已取得（允许跨首读聚合）；状态为 200–599 且非 101；没有任何 `Transfer-Encoding`；`204`/`205`/`304` 无正文响应按 0 字节处理；其他状态必须恰有一个仅含 ASCII 数字的非空 `Content-Length` 头并可解析为整数。缺失/重复/非法长度、任何 TE、1xx/101、WebSocket 请求路径都继续走原有关闭路径。
+- **chunked 转发响应**（同样适用于 `rewrite_host`、`pass` 或未命中规则的直连转发）还必须满足：完整响应头已取得（允许跨首读聚合）且为 HTTP/1.1；状态为 200–599 且不是 `204`/`205`/`304`；恰有一个 `Transfer-Encoding` 头，其值忽略大小写和首尾空白后恰为 `chunked`；没有任何 `Content-Length`。多 TE 头、`gzip, chunked` 等其他编码、缺少 TE、TE 与 CL 共存、`204`/`205`/`304` 带 TE、HTTP/1.0、1xx/101、WebSocket 请求路径都继续走原有关闭路径。
+- **close-delimited 重分帧转发响应**（同样适用于 `rewrite_host`、`pass` 或未命中规则的直连转发）还必须满足：完整响应头已取得（允许跨首读聚合）且为 HTTP/1.1；状态为 200–599 且不是 `204`/`205`/`304`；没有任何 `Content-Length` 或 `Transfer-Encoding` 头。HTTP/1.0、任何 TE（包括 `identity`）、存在 CL、包括 204/205/304 在内的无正文状态、1xx/101、WebSocket 请求路径都继续走原有关闭路径。该模式以 `Connection: close` 的上游响应结束作为正文边界：上游正常 EOF 表示响应完成；若上游读取出错则失败关闭。
+- 对可复用的转发响应，代理先按用户的 `response_headers` 编辑头：定长与 chunked 模式强制只发送一个 `Connection: keep-alive` 并移除 `Proxy-Connection`；close-delimited 重分帧模式另外写入 `Transfer-Encoding: chunked` 并移除上游 `Trailer` 头，避免声明不存在的 trailer 字段。上游原有的 `Connection: close` 不会转给客户端，`Content-Length`、`Transfer-Encoding` 等帧边界头不能被用户头编辑修改。符合客户端复用条件且非 WebSocket 的转发 GET 向上游请求发送 `Connection: keep-alive`（其完整无多余字节的定长或 chunked 响应可能按下一节进入空闲池），其余请求仍发送 `Connection: close`：定长响应只把响应头及精确的 `Content-Length` 字节（已经读到的前缀 + 后续流式读取）写给客户端；chunked 响应原样流式转发分块长度行（含扩展）、数据块、CRLF 与 trailer，直到最末零长度块后的空 trailer 行；close-delimited 重分帧模式把已读取的正文前缀与后续每次上游读取（最多 16 KiB）各编码为一个十六进制长度的 chunk，上游正常 EOF 后写入 `0\r\n\r\n`，完成后丢弃上游连接。三种模式都不会整体缓冲响应体；定长超出声明长度、chunked 终止块之后或 close-delimited EOF 之后的上游多余字节不会被转发。
 - 若上游在声明长度或 chunked 终止块/空 trailer 行之前 EOF/读错、向客户端写出错，或分块长度非 ASCII 十六进制/数值溢出、数据块后缺少 CRLF、长度行/trailer 单行超过 8 KiB、trailer 总量超过 64 KiB，则记录 `Failed` 并关闭客户端（不置为可复用）；错误消息不回显分块内容或正文。close-delimited 重分帧路径若上游读取或客户端写出错，同样记录 `Failed` 并关闭客户端，且不会写出 `0\r\n\r\n` 终止块，客户端因此能识别响应被截断。绝不把截断或畸形分块响应当完整响应复用；close-delimited 的干净 EOF 按协议即正文结束，无法与网络层干净提前 FIN 区分。
 - 满足响应条件后，代理在同一客户端连接上等待下一个请求头，每一轮都重新受 `max_header_bytes` 限制、重新匹配规则并单独记录一条流量；两次请求之间的空闲读超时是 `default_timeout_ms`。客户端 EOF、空闲超时、后续请求头格式错误或读取失败都会安静关闭该连接（单条请求本身的错误仍按普通流程处理）。
 
-以下路径不复用并关闭连接：参数/请求体错误、上游失败、`HEAD`/`POST` 等非 GET 方法、HTTP/1.0、带 Upgrade 的请求、客户端显式 `Connection: close`，以及不符合上述定长、chunked 或 close-delimited 重分帧条件的转发响应（包括响应头跨首读分块、未知/多重 TE、TE 与 CL 共存，以及 HTTP/1.0 或无正文状态上出现无长度响应头）。WebSocket `101` 仍使用上节的双向隧道，不受此顺序 keep-alive 限制。当前不支持 HTTP 流水线、响应解压或请求/响应全双工复用；上游连接复用仅限下一节所述符合条件的 GET 定长响应，其他请求仍使用独立上游连接。
+以下路径不复用并关闭连接：参数/请求体错误、上游失败、`HEAD`/`POST` 等非 GET 方法、HTTP/1.0、带 Upgrade 的请求、客户端显式 `Connection: close`，以及不符合上述定长、chunked 或 close-delimited 重分帧条件的转发响应（包括未知/多重 TE、TE 与 CL 共存，以及 HTTP/1.0 或无正文状态上出现无长度响应头）。WebSocket `101` 仍使用上节的双向隧道，不受此顺序 keep-alive 限制。当前不支持 HTTP 流水线、响应解压或请求/响应全双工复用；上游连接复用仅限下一节所述符合条件的 GET 定长或完整 chunked 响应，其他请求仍使用独立上游连接。
 
 ### 上游连接 keep-alive（限定复用）
 
 没有新增配置字段。只有同时满足以下条件的转发请求才在向上游的请求中发送 `Connection: keep-alive`，并在定长或 chunked 响应完整转发后尝试把上游连接放回空闲池；其余请求仍发送 `Connection: close` 并在每次请求后关闭上游连接：
 
 - 请求满足上一节客户端复用条件（HTTP/1.1 `GET`、无请求体帧头/`Expect`/`Upgrade`、无 `Connection`/`Proxy-Connection: close`、首轮 `rest` 为空）且非 WebSocket；
-- 上游首次读取已包含完整 HTTP/1.1 响应头，状态为 200–599，且响应 framing 为以下之一：定长（无任何 `Transfer-Encoding`；`204`/`205`/`304` 按零正文，其他状态恰有一个仅含 ASCII 数字的非空 `Content-Length`），或合法 chunked（唯一 `Transfer-Encoding: chunked`、无 `Content-Length`、非 `204`/`205`/`304`，分块长度/扩展/数据 CRLF/trailer 均通过前述有界校验并到达终止块与空 trailer 行）；
+- 完整 HTTP/1.1 响应头已取得（允许在 max_header_bytes 内跨首读聚合），状态为 200–599，且响应 framing 为以下之一：定长（无任何 `Transfer-Encoding`；`204`/`205`/`304` 按零正文，其他状态恰有一个仅含 ASCII 数字的非空 `Content-Length`），或合法 chunked（唯一 `Transfer-Encoding: chunked`、无 `Content-Length`、非 `204`/`205`/`304`，分块长度/扩展/数据 CRLF/trailer 均通过前述有界校验并到达终止块与空 trailer 行）；
 - 响应头中的 `Connection`/`Proxy-Connection`（若有）按逗号拆分后的非空 token 仅允许 `keep-alive`（缺失连接头按 HTTP/1.1 默认保持连接）；出现 `close`、`Upgrade`、未知 token 或无法解析的头值时不放回池；
-- 定长正文已按准确长度、或 chunked 已到终止块与空 trailer 行完整写给客户端，并且首读前缀与后续每次上游读取都未发现超出声明长度/终止块之后的额外字节；请求、上游响应或向客户端写出任一步失败均不放回。
+- 定长正文已按准确长度、或 chunked 已到终止块与空 trailer 行完整写给客户端，并且已读取的正文前缀与后续每次上游读取都未发现超出声明长度/终止块之后的额外字节；请求、上游响应或向客户端写出任一步失败均不放回。
 
 池的边界与生命周期：
 
@@ -333,7 +334,7 @@ TCP 连接到改写后的 `host:port`，Host 头随之改写，出站 TLS 使用
 - 请求：`Host`、`Content-Length`、`Transfer-Encoding`、`Connection`、`Proxy-Connection`、`Proxy-Authorization`、`Proxy-Authenticate`、`Keep-Alive`、`TE`、`Trailer`、`Upgrade`、`Expect`、`HTTP2-Settings`、`Content-Encoding`、`Sec-WebSocket-Key`、`Sec-WebSocket-Version`、`Sec-WebSocket-Protocol`、`Sec-WebSocket-Extensions`、`Sec-WebSocket-Accept`。
 - 响应：`Content-Length`、`Transfer-Encoding`、`Connection`、`Proxy-Connection`、`Proxy-Authorization`、`Proxy-Authenticate`、`Keep-Alive`、`TE`、`Trailer`、`Upgrade`、`HTTP2-Settings`、`Content-Encoding`、`Sec-WebSocket-Accept`、`Sec-WebSocket-Protocol`、`Sec-WebSocket-Extensions`、`Sec-WebSocket-Key`、`Sec-WebSocket-Version`。
 
-请求头编辑发生在剥离客户端逐跳头/`Expect`、完成 chunked 解码并重写 `Content-Length` 之后；即使设置 `Connection` 为自定义值也已被校验阻止，上游 `Connection` 由客户端复用/上游 keep-alive 规则决定（符合条件时 `keep-alive`，其余 `close`）。响应编辑只有在收到完整上游响应头后才进行，保留原始状态行、其余未修改头与 `Content-Length`/`Transfer-Encoding` 帧边界；正文仍按原流程流式复制，不会为头改写而整体缓冲。启用响应头编辑时，若上游响应头超过 `max_header_bytes` 或在完成前关闭，则记录失败并返回 502。
+请求头编辑发生在剥离客户端逐跳头/`Expect`、完成 chunked 解码并重写 `Content-Length` 之后；即使设置 `Connection` 为自定义值也已被校验阻止，上游 `Connection` 由客户端复用/上游 keep-alive 规则决定（符合条件时 `keep-alive`，其余 `close`）。响应编辑只有在收到完整上游响应头后才进行，保留原始状态行、其余未修改头与 `Content-Length`/`Transfer-Encoding` 帧边界；正文仍按原流程流式复制，不会为头改写而整体缓冲。启用响应头编辑时，若上游响应头超过 `max_header_bytes` 或在完成前关闭，则记录失败并返回 502。对符合客户端复用条件的非 WebSocket 转发，即使没有响应头编辑，也会在相同 max_header_bytes 上限内跨首读聚合完整响应头（见前文）；正文前缀继续流式转发，聚合失败按 502/504 Failed 处理。
 
 ### `block`
 
