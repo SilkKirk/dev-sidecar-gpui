@@ -1352,8 +1352,7 @@ where
             )
             .await
         };
-        match send_result
-        {
+        match send_result {
             Ok(first_len) => break (candidate, first_len),
             Err((message, status, reason)) => {
                 drop(candidate);
@@ -2717,10 +2716,7 @@ fn host_header_value(host: &str, port: u16, scheme: &str) -> String {
 /// zero-length bodies keep the existing bounded buffering path. Invalid
 /// framing returns an error so the caller preserves the existing 400 response
 /// without opening an upstream connection.
-fn plan_streaming_request_body(
-    head: &ParsedHead,
-    max_body: usize,
-) -> Result<Option<usize>> {
+fn plan_streaming_request_body(head: &ParsedHead, max_body: usize) -> Result<Option<usize>> {
     let encodings = head
         .headers
         .iter()
@@ -6743,7 +6739,10 @@ mod tests {
             Some(10)
         );
         assert!(plan_streaming_request_body(&request(&[("Content-Length", "11")]), 10).is_err());
-        assert_eq!(plan_streaming_request_body(&request(&[]), 10).unwrap(), None);
+        assert_eq!(
+            plan_streaming_request_body(&request(&[]), 10).unwrap(),
+            None
+        );
         assert_eq!(
             plan_streaming_request_body(&request(&[("Content-Length", "0")]), 10).unwrap(),
             None
@@ -6754,10 +6753,7 @@ mod tests {
         );
         assert!(
             plan_streaming_request_body(
-                &request(&[
-                    ("Transfer-Encoding", "chunked"),
-                    ("Content-Length", "5"),
-                ]),
+                &request(&[("Transfer-Encoding", "chunked"), ("Content-Length", "5"),]),
                 10
             )
             .is_err()
@@ -6773,9 +6769,7 @@ mod tests {
         );
     }
 
-    fn read_test_origin_head_and_extra(
-        socket: &mut std::net::TcpStream,
-    ) -> (String, Vec<u8>) {
+    fn read_test_origin_head_and_extra(socket: &mut std::net::TcpStream) -> (String, Vec<u8>) {
         let mut received = Vec::new();
         let mut buffer = [0u8; 1024];
         let head_end = loop {
@@ -6829,10 +6823,7 @@ mod tests {
                 port: Some(origin_port),
                 sni: None,
                 insecure: false,
-                request_headers: BTreeMap::from([(
-                    "X-Added".to_string(),
-                    Some("yes".to_string()),
-                )]),
+                request_headers: BTreeMap::from([("X-Added".to_string(), Some("yes".to_string()))]),
                 response_headers: BTreeMap::new(),
             },
         )]);

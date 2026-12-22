@@ -319,7 +319,8 @@ mod tests {
     #[test]
     fn streaming_request_body_defaults_off_and_old_configs_remain_compatible() {
         assert!(!Config::default().server.stream_request_body);
-        let legacy = parse_config_text(r#"{"version":1,"server":{"port":31200},"rules":[]}"#).unwrap();
+        let legacy =
+            parse_config_text(r#"{"version":1,"server":{"port":31200},"rules":[]}"#).unwrap();
         assert!(!legacy.server.stream_request_body);
         assert_eq!(legacy.server.port, 31200);
     }
