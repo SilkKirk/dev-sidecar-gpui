@@ -359,20 +359,35 @@ mod tests {
 
     #[test]
     fn dns_routing_rejects_out_of_range_timing_and_concurrency() {
-        let mut routing = DnsRoutingConfig::default();
-        routing.refresh_interval_secs = 59;
+        let routing = DnsRoutingConfig {
+            refresh_interval_secs: 59,
+            ..DnsRoutingConfig::default()
+        };
         assert!(routing.validate().is_err());
-        routing.refresh_interval_secs = 86_401;
+        let routing = DnsRoutingConfig {
+            refresh_interval_secs: 86_401,
+            ..DnsRoutingConfig::default()
+        };
         assert!(routing.validate().is_err());
-        routing = DnsRoutingConfig::default();
-        routing.probe_timeout_ms = 499;
+        let routing = DnsRoutingConfig {
+            probe_timeout_ms: 499,
+            ..DnsRoutingConfig::default()
+        };
         assert!(routing.validate().is_err());
-        routing.probe_timeout_ms = 10_001;
+        let routing = DnsRoutingConfig {
+            probe_timeout_ms: 10_001,
+            ..DnsRoutingConfig::default()
+        };
         assert!(routing.validate().is_err());
-        routing = DnsRoutingConfig::default();
-        routing.max_concurrent_targets = 0;
+        let routing = DnsRoutingConfig {
+            max_concurrent_targets: 0,
+            ..DnsRoutingConfig::default()
+        };
         assert!(routing.validate().is_err());
-        routing.max_concurrent_targets = 5;
+        let routing = DnsRoutingConfig {
+            max_concurrent_targets: 5,
+            ..DnsRoutingConfig::default()
+        };
         assert!(routing.validate().is_err());
     }
 }

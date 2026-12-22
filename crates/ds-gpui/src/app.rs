@@ -91,6 +91,8 @@ struct Notice {
     error: bool,
 }
 
+type DnsProbeSlot = Arc<Mutex<Option<Result<Vec<TargetProbeReport>, String>>>>;
+
 impl Notice {
     fn ok(text: impl Into<String>) -> Self {
         Self {
@@ -126,7 +128,7 @@ pub struct DevSidecarApp {
     diagnostics_running: bool,
     diagnostics_report: Option<DiagnosticReport>,
     dns_router: Arc<DnsRouter>,
-    dns_probe_slot: Arc<Mutex<Option<Result<Vec<TargetProbeReport>, String>>>>,
+    dns_probe_slot: DnsProbeSlot,
     dns_probe_running: bool,
     import_report: Option<ImportOutcome>,
     import_error: Option<String>,
@@ -176,8 +178,7 @@ impl DevSidecarApp {
         let toolchain = ToolchainManager::new(home.clone());
         let toolchain_statuses = toolchain.inspect_all();
         let diagnostics_slot: Arc<Mutex<Option<DiagnosticReport>>> = Arc::new(Mutex::new(None));
-        let dns_probe_slot: Arc<Mutex<Option<Result<Vec<TargetProbeReport>, String>>>> =
-            Arc::new(Mutex::new(None));
+        let dns_probe_slot: DnsProbeSlot = Arc::new(Mutex::new(None));
         let dns_router = Arc::new(DnsRouter::new());
         dns_router.configure(&config.dns_routing);
 

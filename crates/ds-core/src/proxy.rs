@@ -633,60 +633,44 @@ fn upstream_pool_key(
     }
 }
 
+#[derive(Clone, Copy)]
+struct UpstreamConnectSpec<'a> {
+    scheme: &'a str,
+    host: &'a str,
+    port: u16,
+    sni: Option<&'a str>,
+    insecure: bool,
+    timeout: Duration,
+    route_target: Option<&'a str>,
+}
+
 async fn open_upstream_connection(
     state: &ProxyRuntime,
-    scheme: &str,
-    upstream_host: &str,
-    upstream_port: u16,
-    upstream_sni: Option<&str>,
-    insecure_upstream: bool,
-    timeout_duration: Duration,
-    route_target: Option<&str>,
+    spec: &UpstreamConnectSpec<'_>,
 ) -> std::result::Result<Box<dyn IoStream>, (String, u16, &'static str)> {
     with_route_fallback(
         &state.dns_router,
-        route_target.unwrap_or(""),
-        |ip| async move {
-            open_upstream_connection_once(
-                state,
-                scheme,
-                upstream_host,
-                upstream_port,
-                upstream_sni,
-                insecure_upstream,
-                timeout_duration,
-                Some(ip),
-            )
-            .await
-        },
-        || async move {
-            open_upstream_connection_once(
-                state,
-                scheme,
-                upstream_host,
-                upstream_port,
-                upstream_sni,
-                insecure_upstream,
-                timeout_duration,
-                None,
-            )
-            .await
-        },
+        spec.route_target.unwrap_or(""),
+        |ip| async move { open_upstream_connection_once(state, spec, Some(ip)).await },
+        || async move { open_upstream_connection_once(state, spec, None).await },
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn open_upstream_connection_once(
     state: &ProxyRuntime,
-    scheme: &str,
-    upstream_host: &str,
-    upstream_port: u16,
-    upstream_sni: Option<&str>,
-    insecure_upstream: bool,
-    timeout_duration: Duration,
+    spec: &UpstreamConnectSpec<'_>,
     route_ip: Option<IpAddr>,
 ) -> std::result::Result<Box<dyn IoStream>, (String, u16, &'static str)> {
+    let UpstreamConnectSpec {
+        scheme,
+        host: upstream_host,
+        port: upstream_port,
+        sni: upstream_sni,
+        insecure: insecure_upstream,
+        timeout: timeout_duration,
+        route_target: _,
+    } = *spec;
     let connect = async {
         match route_ip {
             Some(ip) => {
@@ -1112,13 +1096,15 @@ where
             Some(stream) => stream,
             None => match open_upstream_connection(
                 state,
-                &target.scheme,
-                &upstream_host,
-                upstream_port,
-                upstream_sni.as_deref(),
-                insecure_upstream,
-                timeout_duration,
-                route_target.as_deref(),
+                &UpstreamConnectSpec {
+                    scheme: &target.scheme,
+                    host: &upstream_host,
+                    port: upstream_port,
+                    sni: upstream_sni.as_deref(),
+                    insecure: insecure_upstream,
+                    timeout: timeout_duration,
+                    route_target: route_target.as_deref(),
+                },
             )
             .await
             {

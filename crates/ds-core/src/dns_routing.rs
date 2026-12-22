@@ -371,7 +371,7 @@ impl DnsRouter {
             if !config.enabled {
                 state.routes.clear();
                 state.next_refresh = None;
-            } else if !(config.enabled && config.auto_refresh) {
+            } else if !config.auto_refresh {
                 state.next_refresh = None;
             } else if !was_active || state.next_refresh.is_none() {
                 state.next_refresh = Some(now);
@@ -527,7 +527,7 @@ impl DnsRouter {
 
     fn auto_refresh_wait(&self, now: Instant) -> Option<Duration> {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        if !(state.config.enabled && state.config.auto_refresh) {
+        if !state.config.enabled || !state.config.auto_refresh {
             return None;
         }
         Some(
@@ -539,7 +539,7 @@ impl DnsRouter {
 
     fn begin_auto_refresh(&self, now: Instant) -> Option<AutoRefreshPlan> {
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        if !(state.config.enabled && state.config.auto_refresh) {
+        if !state.config.enabled || !state.config.auto_refresh {
             return None;
         }
         let interval = Duration::from_secs(state.config.refresh_interval_secs);
@@ -552,7 +552,7 @@ impl DnsRouter {
 
     fn apply_auto_reports(&self, reports: Vec<TargetProbeReport>) -> usize {
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        if !(state.config.enabled && state.config.auto_refresh) {
+        if !state.config.enabled || !state.config.auto_refresh {
             return 0;
         }
         let mut candidates = Vec::with_capacity(reports.len());
@@ -663,7 +663,7 @@ mod tests {
             },
             tls_verified: tls_ms.is_some(),
             tls_latency_ms: tls_ms,
-            tls_error: tls_ms.is_none().then(|| "证书校验失败".to_string()),
+            tls_error: tls_ms.is_none().then_some("证书校验失败".to_string()),
         }
     }
 
