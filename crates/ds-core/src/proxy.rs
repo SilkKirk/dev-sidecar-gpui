@@ -1162,8 +1162,7 @@ where
     // by max_header_bytes) so the existing keep-alive framing decision sees the
     // complete head. Any bytes already read past the head stay as the body
     // prefix; the body itself is never buffered as a whole.
-    let mut collected_response: Vec<u8> = Vec::new();
-    let response_prefix: &[u8] = if allow_local_keep_alive
+    let collected_response = if allow_local_keep_alive
         && !websocket_upgrade
         && header_end(&first[..first_len]).is_none()
     {
@@ -1175,10 +1174,7 @@ where
         )
         .await
         {
-            Ok(complete) => {
-                collected_response = complete;
-                &collected_response
-            }
+            Ok(complete) => Some(complete),
             Err((message, status, reason)) => {
                 return upstream_failure(
                     stream,
@@ -1197,8 +1193,11 @@ where
             }
         }
     } else {
-        &first[..first_len]
+        None
     };
+    let response_prefix: &[u8] = collected_response
+        .as_deref()
+        .unwrap_or(&first[..first_len]);
     let upstream_status = parse_status_code(response_prefix);
 
     // Forwarded responses normally stay close-delimited because upstream gets Connection: close.
