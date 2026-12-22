@@ -11,11 +11,9 @@ use std::{
 use ds_core::{
     Action, CertificateAuthority, CheckStatus, Config, ConfigStore, DIAGNOSTIC_PORT,
     DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage, DiagnosticStageKind, DiagnosticsOptions,
-    ImportFindingKind, ImportOutcome,
-    Outcome, Rule, RuleAuditKind, RuleSet, RunningProxy, Stats, StatsSnapshot, Tool,
-    ToolchainManager, ToolchainState, ToolchainStatus, convert_rule_text, default_home,
-    rule_templates,
-    run_github_diagnostics_blocking, system_proxy,
+    ImportFindingKind, ImportOutcome, Outcome, Rule, RuleAuditKind, RuleSet, RunningProxy, Stats,
+    StatsSnapshot, Tool, ToolchainManager, ToolchainState, ToolchainStatus, convert_rule_text,
+    default_home, rule_templates, run_github_diagnostics_blocking, system_proxy,
 };
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement, PathPromptOptions, Render,
@@ -604,43 +602,41 @@ impl DevSidecarApp {
             multiple: false,
             prompt: Some("选择本地 JSON5 规则文件".into()),
         });
-        cx.spawn(async move |this, cx| {
-            match receiver.await {
-                Ok(Ok(Some(paths))) => {
-                    let text = paths
-                        .first()
-                        .and_then(|path| std::fs::read_to_string(path).ok());
-                    match text {
-                        Some(text) => {
-                            this.update(cx, |this, cx| this.preview_import_text(text, cx))
-                                .ok();
-                        }
-                        None => {
-                            this.update(cx, |this, cx| {
-                                this.import_error = Some("无法读取所选文件".to_string());
-                                this.notice = Some(Notice::error("无法读取所选文件"));
-                                cx.notify();
-                            })
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(paths))) => {
+                let text = paths
+                    .first()
+                    .and_then(|path| std::fs::read_to_string(path).ok());
+                match text {
+                    Some(text) => {
+                        this.update(cx, |this, cx| this.preview_import_text(text, cx))
                             .ok();
-                        }
+                    }
+                    None => {
+                        this.update(cx, |this, cx| {
+                            this.import_error = Some("无法读取所选文件".to_string());
+                            this.notice = Some(Notice::error("无法读取所选文件"));
+                            cx.notify();
+                        })
+                        .ok();
                     }
                 }
-                Ok(Ok(None)) => {}
-                Ok(Err(error)) => {
-                    this.update(cx, |this, cx| {
-                        this.import_error = Some(format!("选择文件失败: {error}"));
-                        this.notice = Some(Notice::error(format!("选择文件失败: {error}")));
-                        cx.notify();
-                    })
-                    .ok();
-                }
-                Err(error) => {
-                    this.update(cx, |this, cx| {
-                        this.import_error = Some(format!("文件选择通道关闭: {error}"));
-                        cx.notify();
-                    })
-                    .ok();
-                }
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) => {
+                this.update(cx, |this, cx| {
+                    this.import_error = Some(format!("选择文件失败: {error}"));
+                    this.notice = Some(Notice::error(format!("选择文件失败: {error}")));
+                    cx.notify();
+                })
+                .ok();
+            }
+            Err(error) => {
+                this.update(cx, |this, cx| {
+                    this.import_error = Some(format!("文件选择通道关闭: {error}"));
+                    cx.notify();
+                })
+                .ok();
             }
         })
         .detach();
@@ -665,7 +661,9 @@ impl DevSidecarApp {
 
         if let Err(error) = RuleSet::compile(&self.config.rules) {
             self.config.rules.truncate(previous_len);
-            self.notice = Some(Notice::error(format!("导入规则编译失败，已回滚：{error:#}")));
+            self.notice = Some(Notice::error(format!(
+                "导入规则编译失败，已回滚：{error:#}"
+            )));
             cx.notify();
             return;
         }
@@ -674,7 +672,9 @@ impl DevSidecarApp {
         {
             self.config.rules.truncate(previous_len);
             let _ = proxy.reload_rules(&self.config);
-            self.notice = Some(Notice::error(format!("导入规则热更新失败，已回滚：{error:#}")));
+            self.notice = Some(Notice::error(format!(
+                "导入规则热更新失败，已回滚：{error:#}"
+            )));
             cx.notify();
             return;
         }
@@ -683,7 +683,9 @@ impl DevSidecarApp {
             if let Some(proxy) = &self.running {
                 let _ = proxy.reload_rules(&self.config);
             }
-            self.notice = Some(Notice::error(format!("导入规则保存失败，已回滚：{error:#}")));
+            self.notice = Some(Notice::error(format!(
+                "导入规则保存失败，已回滚：{error:#}"
+            )));
             cx.notify();
             return;
         }
@@ -1598,17 +1600,12 @@ impl DevSidecarApp {
             );
         }
         if let Some(outcome) = &self.import_report {
-            import_panel = import_panel
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child(format!(
-                            "预览：可添加 {} 条停用规则，拒绝 {} 条。",
-                            outcome.accepted_count(),
-                            outcome.rejected_count()
-                        )),
-                );
+            import_panel =
+                import_panel.child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                    "预览：可添加 {} 条停用规则，拒绝 {} 条。",
+                    outcome.accepted_count(),
+                    outcome.rejected_count()
+                )));
             for finding in &outcome.findings {
                 let (tone_fg, tone_bg) = match finding.kind {
                     ImportFindingKind::Accepted => (ACCENT, ACCENT_SOFT),
@@ -1638,12 +1635,7 @@ impl DevSidecarApp {
                                 .gap_1()
                                 .flex_1()
                                 .min_w_0()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(TEXT_SOFT))
-                                        .child(detail),
-                                )
+                                .child(div().text_xs().text_color(rgb(TEXT_SOFT)).child(detail))
                                 .child(
                                     div()
                                         .text_xs()

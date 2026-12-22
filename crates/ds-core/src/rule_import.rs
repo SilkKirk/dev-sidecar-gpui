@@ -105,7 +105,12 @@ fn static_target(value: &str) -> bool {
         && !value.contains('\n')
 }
 
-fn redirect_action(subject: &str, path: &str, raw: &str, findings: &mut Vec<ImportFinding>) -> Option<Action> {
+fn redirect_action(
+    subject: &str,
+    path: &str,
+    raw: &str,
+    findings: &mut Vec<ImportFinding>,
+) -> Option<Action> {
     if !static_target(raw) {
         reject(
             findings,
@@ -149,7 +154,12 @@ fn redirect_action(subject: &str, path: &str, raw: &str, findings: &mut Vec<Impo
     })
 }
 
-fn rewrite_action(subject: &str, path: &str, raw: &str, findings: &mut Vec<ImportFinding>) -> Option<Action> {
+fn rewrite_action(
+    subject: &str,
+    path: &str,
+    raw: &str,
+    findings: &mut Vec<ImportFinding>,
+) -> Option<Action> {
     if !static_target(raw) {
         reject(
             findings,
@@ -177,12 +187,7 @@ fn rewrite_action(subject: &str, path: &str, raw: &str, findings: &mut Vec<Impor
         return None;
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        reject(
-            findings,
-            subject,
-            path,
-            "proxy 内嵌用户名/密码，拒绝导入",
-        );
+        reject(findings, subject, path, "proxy 内嵌用户名/密码，拒绝导入");
         return None;
     }
     let Some(host) = parsed.host_str() else {
@@ -209,9 +214,7 @@ fn refusal_reason(key: &str) -> &'static str {
     match key {
         "script" | "tampermonkeyScript" => "包含脚本字段，本应用不在代理内执行 JS，拒绝导入",
         "sni" => "包含 SNI 改写，可能改变证书身份边界，拒绝导入",
-        "unVerifySsl" | "rejectUnauthorized" => {
-            "包含关闭上游证书校验的字段，拒绝导入"
-        }
+        "unVerifySsl" | "rejectUnauthorized" => "包含关闭上游证书校验的字段，拒绝导入",
         "replace" | "requestReplace" | "responseReplace" => {
             "包含动态头/内容替换，无法静态验证，拒绝导入"
         }
@@ -254,11 +257,21 @@ fn convert_entry(
     let has_redirect = table.contains_key("redirect");
     let has_proxy = table.contains_key("proxy");
     if has_redirect && has_proxy {
-        reject(findings, subject, path, "同时包含 redirect 与 proxy，无法静态确定动作");
+        reject(
+            findings,
+            subject,
+            path,
+            "同时包含 redirect 与 proxy，无法静态确定动作",
+        );
         return None;
     }
     if !has_redirect && !has_proxy {
-        reject(findings, subject, path, "没有可静态映射的 redirect/proxy 动作");
+        reject(
+            findings,
+            subject,
+            path,
+            "没有可静态映射的 redirect/proxy 动作",
+        );
         return None;
     }
 
@@ -346,7 +359,9 @@ pub fn convert_rule_text(text: &str, existing_rules: &[Rule]) -> Result<ImportOu
     if text.len() > MAX_IMPORT_BYTES {
         bail!("导入文本超过 {} 字节上限", MAX_IMPORT_BYTES);
     }
-    let value = parse_json5(text).map_err(anyhow::Error::msg).context("导入文本不是有效的 JSON5")?;
+    let value = parse_json5(text)
+        .map_err(anyhow::Error::msg)
+        .context("导入文本不是有效的 JSON5")?;
     let root = value.as_object().context("导入文本顶层必须是对象")?;
 
     let mut findings = Vec::new();
@@ -398,14 +413,9 @@ pub fn convert_rule_text(text: &str, existing_rules: &[Rule]) -> Result<ImportOu
                 reject(&mut findings, subject, path, "已超过单次导入规则数量上限");
                 continue;
             }
-            if let Some(rule) = convert_entry(
-                subject,
-                path,
-                entry,
-                existing_rules,
-                &rules,
-                &mut findings,
-            ) {
+            if let Some(rule) =
+                convert_entry(subject, path, entry, existing_rules, &rules, &mut findings)
+            {
                 findings.push(ImportFinding {
                     kind: ImportFindingKind::Accepted,
                     subject: subject.clone(),
@@ -446,9 +456,15 @@ mod tests {
         assert_eq!(outcome.rules.len(), 3);
         assert_eq!(outcome.rejected_count(), 0);
         assert!(outcome.rules.iter().all(|rule| !rule.enabled));
-        assert!(matches!(&outcome.rules[0].action, Action::Redirect { to, .. } if to == "https://ghfast.top/https://github.com"));
-        assert!(matches!(&outcome.rules[1].action, Action::Redirect { to, .. } if to == "https://mirror.example/https://github.com"));
-        assert!(matches!(&outcome.rules[2].action, Action::RewriteHost { host, port, insecure, .. } if host == "www.recaptcha.net" && port.is_none() && !insecure));
+        assert!(
+            matches!(&outcome.rules[0].action, Action::Redirect { to, .. } if to == "https://ghfast.top/https://github.com")
+        );
+        assert!(
+            matches!(&outcome.rules[1].action, Action::Redirect { to, .. } if to == "https://mirror.example/https://github.com")
+        );
+        assert!(
+            matches!(&outcome.rules[2].action, Action::RewriteHost { host, port, insecure, .. } if host == "www.recaptcha.net" && port.is_none() && !insecure)
+        );
         assert_eq!(
             outcome
                 .findings
@@ -498,7 +514,10 @@ mod tests {
     #[test]
     fn malformed_json5_and_oversized_text_fail_without_rules() {
         assert!(convert_rule_text("{ server: { intercepts: ", &[]).is_err());
-        let huge = format!("{{ server: {{ intercepts: {{ \"x\": {{ \"a\": {{ desc: \"{}\" }} }} }} }} }}", "x".repeat(MAX_IMPORT_BYTES));
+        let huge = format!(
+            "{{ server: {{ intercepts: {{ \"x\": {{ \"a\": {{ desc: \"{}\" }} }} }} }} }}",
+            "x".repeat(MAX_IMPORT_BYTES)
+        );
         assert!(convert_rule_text(&huge, &[]).is_err());
     }
 
