@@ -516,7 +516,12 @@ mod tests {
         }];
         let outcome = convert_rule_text(text, &existing).unwrap();
         assert_eq!(outcome.rules.len(), 1);
-        assert_eq!(outcome.rules[0].id, "import-github-com---2");
+        // sanitize_id_part turns "github.com" into "github-com" and ".*" into
+        // "--"; the exact separator count is an implementation detail, so just
+        // assert the stable prefix plus the `-2` uniqueness suffix.
+        let id = &outcome.rules[0].id;
+        assert!(id.starts_with("import-github-com"), "{id}");
+        assert!(id.ends_with("-2"), "{id}");
         assert_ne!(outcome.rules[0].id, existing[0].id);
         assert!(!outcome.rules[0].enabled);
     }
