@@ -81,7 +81,9 @@ pub enum AutostartPlan {
     Delete,
     /// An existing entry points elsewhere; the user must confirm before it is
     /// overwritten (this plans the overwrite, callers must preview it).
-    Overwrite { existing: String },
+    Overwrite {
+        existing: String,
+    },
 }
 
 pub fn plan(current: Option<&str>, desired: &str, want_enabled: bool) -> AutostartPlan {
@@ -278,11 +280,20 @@ mod tests {
             value: Mutex::new(None),
         };
         let desired = r#""C:\apps\app.exe""#;
-        assert_eq!(plan(registry.read().unwrap().as_deref(), desired, true), AutostartPlan::Write);
+        assert_eq!(
+            plan(registry.read().unwrap().as_deref(), desired, true),
+            AutostartPlan::Write
+        );
         apply(&registry, &AutostartPlan::Write, desired).unwrap();
         assert_eq!(registry.read().unwrap().as_deref(), Some(desired));
-        assert_eq!(plan(registry.read().unwrap().as_deref(), desired, true), AutostartPlan::Nothing);
-        assert_eq!(plan(registry.read().unwrap().as_deref(), desired, false), AutostartPlan::Delete);
+        assert_eq!(
+            plan(registry.read().unwrap().as_deref(), desired, true),
+            AutostartPlan::Nothing
+        );
+        assert_eq!(
+            plan(registry.read().unwrap().as_deref(), desired, false),
+            AutostartPlan::Delete
+        );
         apply(&registry, &AutostartPlan::Delete, desired).unwrap();
         assert_eq!(registry.read().unwrap(), None);
     }

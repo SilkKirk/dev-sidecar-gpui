@@ -958,14 +958,18 @@ impl DevSidecarApp {
     /// existing entry is reported rather than silently overwritten.
     fn toggle_autostart(&mut self, cx: &mut Context<Self>) {
         if !autostart_supported() {
-            self.notice = Some(Notice::error("当前平台不支持开机自启（仅 Windows 用户级 Run 项）"));
+            self.notice = Some(Notice::error(
+                "当前平台不支持开机自启（仅 Windows 用户级 Run 项）",
+            ));
             cx.notify();
             return;
         }
         let exe = match std::env::current_exe() {
             Ok(path) => path,
             Err(error) => {
-                self.notice = Some(Notice::error(format!("无法获取当前可执行文件路径：{error}")));
+                self.notice = Some(Notice::error(format!(
+                    "无法获取当前可执行文件路径：{error}"
+                )));
                 cx.notify();
                 return;
             }
