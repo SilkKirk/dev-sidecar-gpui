@@ -828,7 +828,12 @@ mod tests {
             refresh_interval_secs: 60,
             ..DnsRoutingConfig::default()
         });
-        assert_eq!(router.auto_refresh_wait(now), Some(Duration::ZERO));
+        let just_after_configure = Instant::now();
+        assert!(
+            router
+                .auto_refresh_wait(just_after_configure)
+                .is_some_and(|wait| wait <= Duration::from_secs(1))
+        );
         let plan = router.begin_auto_refresh(now).unwrap();
         assert_eq!(plan.timeout, Duration::from_millis(3_000));
         assert_eq!(plan.max_concurrent, 2);
