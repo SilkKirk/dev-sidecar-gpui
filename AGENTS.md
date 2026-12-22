@@ -282,6 +282,12 @@ cargo build --release -p ds-gpui
 - 每一步必须受 `DiagnosticsOptions.timeout` 限制；候选地址去重、IPv4 优先且最多 4 个，避免无限扫描。HTTP 读取必须有字节上限，正确处理 `Content-Length`、chunked 与提前 EOF，不得把无界响应读入内存。错误必须分层显示，不能把 TLS 失败误报成 HTTP 成功。
 - 外部网络探测只能放在 `ds-core`，UI 只负责在后台线程运行、轮询并展示结果，不得在 GPUI 主线程执行阻塞 DNS/TLS/HTTP。测试只能使用内存流、本地回环监听或纯解析函数，绝不能在 CI 访问公网 DoH、GitHub 或用户网络。
 
+### 6.9 应用图标与版本元数据（`ds-gpui/build.rs`、`assets/`）
+
+- Windows 构建通过 `build.rs` + `winresource`（仅 `cfg(windows)` 的 build-dependency）把 `crates/ds-gpui/assets/app.ico` 与 VERSIONINFO 嵌入 exe：图标为**用户提供的插画**裁剪（`assets/app-source.png` 360×360 → `scripts/generate_app_icon.py` 加圆角蒙版导出多尺寸 ICO），不是上游商标；版权与使用授权由用户自行确认。`build.rs` 对非 Windows 目标为空操作，不得在运行时联网或改变权限。
+- 版本号一律取自 `CARGO_PKG_VERSION`（与 `Cargo.toml` 同步）；窗口标题与“关于与迁移”页显示版本。CI 在 release 构建后读取 `FileVersionInfo` 校验 FileVersion/ProductVersion 与 FileDescription/ProductName，并解析 PE 资源目录确认 `RT_ICON(3)`、`RT_GROUP_ICON(14)`、`RT_VERSION(16)` 存在；不得删除该门禁或放宽断言。
+- 图标/资源是构建期静态资产：不得在运行时下载、替换或从网络读取；修改图标须同时更新 `assets/app-source.png`、`app.ico`、`app.png` 与生成脚本。
+
 ## 7. GPUI 界面规范
 
 - `gpui` 与 `gpui_platform` 必须保持相同版本（当前 `0.3.0`），由 `Cargo.lock` 锁定。
@@ -323,7 +329,7 @@ cargo build --release -p ds-gpui
 - 网络集成测试必须设置读超时和整体超时，失败时能退出而不是拖满 job 时限。
 - 代理测试至少覆盖：重定向/Mock/上游改写、HTTPS MITM 端到端、CA 持久化与重置、规则非法正则、
   停用规则、配置默认值与错误校验、统计与日志格式。
-- 当前 `main` 基线（开机自启后）为 111 项 `ds-core` 测试全部通过（退出/停止恢复保护后为 106 项；交互式修复动作后为 100 项；规则重叠/可达性分析后为 97 项；本地 JSON5 规则导入后为 92 项；静态规则模板库后为 86 项；`v0.4.0` 发布基线为 71 项；`v0.2.0` 发布基线为 24 项）。新增测试后更新相关文档中的基线数字，
+- 当前 `main` 基线（应用图标与版本元数据后）为 111 项 `ds-core` 测试全部通过（开机自启后为 111 项；退出/停止恢复保护后为 106 项；交互式修复动作后为 100 项；规则重叠/可达性分析后为 97 项；本地 JSON5 规则导入后为 92 项；静态规则模板库后为 86 项；`v0.4.0` 发布基线为 71 项；`v0.2.0` 发布基线为 24 项）。新增测试后更新相关文档中的基线数字，
   但不得把历史记录中的旧 run ID/旧哈希伪造成当前结果。
 - **CI 是测试结果的唯一权威**；不得在本地伪造“已运行”输出。
 

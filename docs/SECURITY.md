@@ -155,3 +155,5 @@ Windows 上应用通过 HKCU `Internet Settings` 写入 `ProxyEnable`、`ProxySe
 ## 构建供应链
 
 源码在本机编写，依赖解析与编译在 GitHub Actions 的 GitHub 托管 `windows-latest` runner 上完成。依赖来自 crates.io；GPUI 使用 crates.io 发布的 `0.3.0`。release 可执行文件当前**没有代码签名**，Windows SmartScreen 可能提示未知发布者；请只使用本仓库 Actions 产物，并核对下载来源。
+
+Windows 构建使用仅 `cfg(windows)` 的 build-dependency `winresource` 把 `assets/app.ico` 与 VERSIONINFO 嵌入 exe（版本号取自 `CARGO_PKG_VERSION`）。图标资源来自用户提供的插画裁剪（`assets/app-source.png`），不是上游商标；其版权与使用授权由用户自行确认。这些资源是构建期静态资产，不会在运行时联网下载或改变权限；CI 在 release 构建后校验版本字段与 `RT_ICON`/`RT_GROUP_ICON`/`RT_VERSION` 资源存在。
