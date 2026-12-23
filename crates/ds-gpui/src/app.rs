@@ -855,8 +855,22 @@ impl DevSidecarApp {
             return;
         }
         let label = self.config.rules[index].name.clone();
-        self.notice = Some(match self.store.save(&self.config) {
-            Ok(()) => Notice::ok(format!(
+        if let Err(error) = self.store.save(&self.config) {
+            self.config.rules[index].enabled = !enabled;
+            let reload_error = self
+                .running
+                .as_ref()
+                .and_then(|proxy| proxy.reload_rules(&self.config).err());
+            self.notice = Some(match reload_error {
+                Some(reload_error) => Notice::error(format!(
+                    "规则切换保存失败，已回滚内存规则，但重新加载旧规则也失败：保存错误 {error:#}；热更新错误 {reload_error:#}"
+                )),
+                None => Notice::error(format!(
+                    "规则切换保存失败，已回滚内存与运行中规则：{error:#}"
+                )),
+            });
+        } else {
+            self.notice = Some(Notice::ok(format!(
                 "规则「{label}」已{}，{}",
                 if enabled { "启用" } else { "停用" },
                 if self.running.is_some() {
@@ -864,9 +878,8 @@ impl DevSidecarApp {
                 } else {
                     "写入配置"
                 }
-            )),
-            Err(error) => Notice::error(format!("规则已切换，但保存配置失败：{error:#}")),
-        });
+            )));
+        }
         cx.notify();
     }
 
@@ -1238,10 +1251,14 @@ impl DevSidecarApp {
             cx.notify();
             return;
         }
+        let previous = self.config.server.port;
         self.config.server.port = next as u16;
         self.notice = Some(match self.store.save(&self.config) {
             Ok(()) => Notice::ok(format!("监听端口已设为 {}，下次启动生效", next)),
-            Err(error) => Notice::error(format!("保存端口失败：{error:#}")),
+            Err(error) => {
+                self.config.server.port = previous;
+                Notice::error(format!("保存端口失败，已回滚内存端口：{error:#}"))
+            }
         });
         cx.notify();
     }
@@ -1252,14 +1269,18 @@ impl DevSidecarApp {
             cx.notify();
             return;
         }
-        self.config.server.intercept = !self.config.server.intercept;
+        let previous = self.config.server.intercept;
+        self.config.server.intercept = !previous;
         let enabled = self.config.server.intercept;
         self.notice = Some(match self.store.save(&self.config) {
             Ok(()) => Notice::ok(format!(
                 "HTTPS 解密拦截已{}，下次启动生效",
                 if enabled { "开启" } else { "关闭" }
             )),
-            Err(error) => Notice::error(format!("保存设置失败：{error:#}")),
+            Err(error) => {
+                self.config.server.intercept = previous;
+                Notice::error(format!("保存设置失败，已回滚内存开关：{error:#}"))
+            }
         });
         cx.notify();
     }
@@ -1270,14 +1291,18 @@ impl DevSidecarApp {
             cx.notify();
             return;
         }
-        self.config.server.verify_upstream_tls = !self.config.server.verify_upstream_tls;
+        let previous = self.config.server.verify_upstream_tls;
+        self.config.server.verify_upstream_tls = !previous;
         let enabled = self.config.server.verify_upstream_tls;
         self.notice = Some(match self.store.save(&self.config) {
             Ok(()) => Notice::ok(format!(
                 "上游 TLS 证书校验已{}，下次启动生效",
                 if enabled { "开启" } else { "关闭" }
             )),
-            Err(error) => Notice::error(format!("保存设置失败：{error:#}")),
+            Err(error) => {
+                self.config.server.verify_upstream_tls = previous;
+                Notice::error(format!("保存设置失败，已回滚内存开关：{error:#}"))
+            }
         });
         cx.notify();
     }
@@ -1288,27 +1313,35 @@ impl DevSidecarApp {
             cx.notify();
             return;
         }
-        self.config.server.stream_request_body = !self.config.server.stream_request_body;
+        let previous = self.config.server.stream_request_body;
+        self.config.server.stream_request_body = !previous;
         let enabled = self.config.server.stream_request_body;
         self.notice = Some(match self.store.save(&self.config) {
             Ok(()) => Notice::ok(format!(
                 "请求体有界流式转发已{}，下次启动生效；固定长度与 chunked 均按有界流式处理",
                 if enabled { "开启" } else { "关闭" }
             )),
-            Err(error) => Notice::error(format!("保存设置失败：{error:#}")),
+            Err(error) => {
+                self.config.server.stream_request_body = previous;
+                Notice::error(format!("保存设置失败，已回滚内存开关：{error:#}"))
+            }
         });
         cx.notify();
     }
 
     fn toggle_auto_system_proxy(&mut self, cx: &mut Context<Self>) {
-        self.config.system_proxy.auto_enable = !self.config.system_proxy.auto_enable;
+        let previous = self.config.system_proxy.auto_enable;
+        self.config.system_proxy.auto_enable = !previous;
         let enabled = self.config.system_proxy.auto_enable;
         self.notice = Some(match self.store.save(&self.config) {
             Ok(()) => Notice::ok(format!(
                 "启动后自动设置系统代理已{}，下次启动生效",
                 if enabled { "开启" } else { "关闭" }
             )),
-            Err(error) => Notice::error(format!("保存设置失败：{error:#}")),
+            Err(error) => {
+                self.config.system_proxy.auto_enable = previous;
+                Notice::error(format!("保存设置失败，已回滚内存开关：{error:#}"))
+            }
         });
         cx.notify();
     }
