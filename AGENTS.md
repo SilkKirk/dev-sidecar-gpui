@@ -224,7 +224,7 @@ cargo build --release -p ds-gpui
 - 客户端对将被转发的有正文请求发送 `Expect: 100-continue` 时，代理先回复 `HTTP/1.1 100 Continue`
   再读取；本地 Redirect/Block/Mock 直接返回最终响应，不读取请求体。上游已拿到缓冲正文，不得转发 `Expect`。
 - `rewrite_host` 的请求头编辑在剥离原逐跳头/`Expect`、重写 `Content-Length` 后应用（覆盖同名头时必须先过滤原值，新增值按校验后的静态文本输出）；响应头编辑必须先收齐受 `max_header_bytes` 限制的完整响应头，保留状态行和未修改头/正文帧边界，头处理失败映射为 502/Failed，正文继续流式 `copy`，不得整体缓存。直接/Pass 路径与空映射保持原行为。
-- WebSocket 升级必须严格识别：仅 `GET`、无 `Content-Length`/`Transfer-Encoding`、`Connection` token 含 `Upgrade` 且恰好一个 `Upgrade: websocket`。转发时由代理重建 `Connection: Upgrade`/`Upgrade: websocket`，保留 `Sec-WebSocket-*` 与握手扩展头且禁止头编辑修改；`read_head` 剩余字节不得丢失，需在等待上游响应前写给上游。仅上游 `101` 才切换为 `copy_bidirectional` 原始隧道；任何非 101 按普通响应处理。101 后不解析帧、不设空闲超时，不把隧道缓冲为整体；隧道正常或中断时都只记一条 `TrafficRecord`（101/Forwarded 或 Failed）。HTTP/2 Extended CONNECT 与其他 Upgrade 协议不在范围内，必须按普通请求剥离升级头或明确不支持。
+- WebSocket 升级必须严格识别：仅 `GET`、无 `Content-Length`/`Transfer-Encoding`、`Connection` token 含 `Upgrade` 且恰好一个 `Upgrade: websocket`。转发时由代理重建 `Connection: Upgrade`/`Upgrade: websocket`，保留 `Sec-WebSocket-*` 与握手扩展头且禁止头编辑修改；`read_head` 剩余字节不得丢失，需在等待上游响应前写给上游。仅上游 `101` 才切换为原始双向字节隧道；任何非 101 按普通响应处理。默认 `server.websocket_idle_timeout_secs = 0` 时使用既有 `copy_bidirectional` 且不设空闲超时；显式开启后见 6.12。101 后不解析帧、不把隧道缓冲为整体；隧道正常或中断时都只记一条 `TrafficRecord`（101/Forwarded 或 Failed）。HTTP/2 Extended CONNECT 与其他 Upgrade 协议不在范围内，必须按普通请求剥离升级头或明确不支持。
 - 上游失败映射为 502/504 等可理解响应并记录 `Outcome::Failed`；成功转发记录 `Forwarded`；
   本地重定向、阻断、Mock 分别记录 `Redirected`、`Blocked`、`Mocked`，不得误计数。
 - 向客户端写完 EOF 与统计记录之间可能有调度竞态，测试必须轮询等待或使用同步点，不用脆弱的 sleep。
@@ -309,6 +309,14 @@ cargo build --release -p ds-gpui
 - 错误与统计：客户端正文提前 EOF、读超时或读错误返回 400/Failed；上游写失败返回 502/Failed、写/flush 或响应等待超时返回 504/Failed。发生正文流式错误后立即丢弃上游连接（已向上游发送的字节无法撤回，必须明确关闭且不得重试/放池），向客户端尽量写错误响应后关闭；一次请求仍只记一条 `TrafficRecord`。不得在恢复默认后把流式错误当成完整转发或缓存成功。
 - chunked 流式路径逐块校验长度行（含扩展、单行上限 8 KiB）与数据块 CRLF；在向上游声明每个新块前检查累计解码字节不超过 `max_request_body_bytes`，超限返回 400/Failed 并立即丢弃上游（已发送的先前块无法撤回）；客户端提前 EOF、畸形长度或缺少 CRLF 同样失败。非零块的长度行（含扩展）和数据字节原样流式透传；零长度块后的 trailer 逐行有界校验（单行 8 KiB、总量 64 KiB）但不向上游转发，终止块后由代理写空 trailer 段。
 
+### 6.12 WebSocket 可选空闲超时（`server.websocket_idle_timeout_secs`）
+
+- 配置字段 `server.websocket_idle_timeout_secs` 默认 `0` 表示关闭；合法值为 `0` 或 `1..=3600` 秒，旧配置缺字段必须兼容为 `0`。代理启动时读取，修改后需重启生效；本字段为配置文件高级选项，不新增 UI 控件。默认关闭路径必须保持既有 `copy_bidirectional` 原始双向透传语义，不改变连接寿命或统计。
+- 仅对确认的 WebSocket 升级且上游返回 `101` 后的隧道生效（转发路径与按需 MITM 的同一 HTTP/1.1 升级路径）；不透明 CONNECT、普通非 101 响应和其他 Upgrade 协议不受此超时控制。`default_timeout_ms` 仍只管建连/TLS/首响应；`max_request_body_bytes` 仍只限请求体，均不替代此空闲超时。
+- 开启后必须使用原始字节双向中继：不解析 WebSocket 帧、消息、掩码、opcode 或扩展，不检查消息内容，不设消息大小/速率/并发上限，不把长连接按总寿命截断。共享空闲期限在任一方向成功读取或写入数据时重置；任意原始字节（含协议控制帧）都只按字节计活动。每方向读取缓冲上限 16 KiB，正常 EOF 时沿用半关闭语义（shutdown 对端写方向并等待另一方向）。
+- 超过配置秒数内双向均无数据移动时，立即取消/丢弃中继与两侧连接；不合成 WebSocket Close 帧，不发送额外载荷，不自动重连，不把超时当成功。隧道仍只记一条 `TrafficRecord`：正常/半关闭完成记 `Forwarded`，空闲超时或其他错误记 `Failed`、status 保持 `101`，错误信息包含 `WebSocket 空闲超时`（毫秒数）；不新增握手审计字段或日志内容，原 `TrafficRecord` 格式不变。
+- 测试只能使用回环 socket 与临时目录：覆盖默认/旧配置兼容、边界校验、默认关闭时既有原始双向测试继续通过，以及开启后以非 WebSocket 帧的任意原始字节跨方向活动总时长短于/长于超时仍保持连接、停止活动后约在超时关闭、上游收到全部活动字节、统计 Failed/101/空闲超时。不得声称已做真实公网/TLS MITM 长连接或浏览器实机验证。
+
 ## 7. GPUI 界面规范
 
 - `gpui` 与 `gpui_platform` 必须保持相同版本（当前 `0.3.0`），由 `Cargo.lock` 锁定。
@@ -350,7 +358,7 @@ cargo build --release -p ds-gpui
 - 网络集成测试必须设置读超时和整体超时，失败时能退出而不是拖满 job 时限。
 - 代理测试至少覆盖：重定向/Mock/上游改写、HTTPS MITM 端到端、CA 持久化与重置、规则非法正则、
   停用规则、配置默认值与错误校验、统计与日志格式。
-- 当前 `main` 基线（`v0.6.0`）为 111 项 `ds-core` 测试全部通过；DNS 优选与用户态上游路由新增 14 项达到 125 项；响应头跨首读分块复用新增 6 项达到 131 项；上游连接池资格解耦新增 5 项达到 136 项；可选固定长度请求体流式转发新增 4 项达到 140 项；chunked 请求体流式转发新增 2 项，本分支基线为 142 项全部通过（应用图标与版本元数据后为 111 项；开机自启后为 111 项；退出/停止恢复保护后为 106 项；交互式修复动作后为 100 项；规则重叠/可达性分析后为 97 项；本地 JSON5 规则导入后为 92 项；静态规则模板库后为 86 项；`v0.4.0` 发布基线为 71 项；`v0.2.0` 发布基线为 24 项）。新增测试后更新相关文档中的基线数字，
+- 当前 `main` 基线（`v0.6.0`）为 111 项 `ds-core` 测试全部通过；DNS 优选与用户态上游路由新增 14 项达到 125 项；响应头跨首读分块复用新增 6 项达到 131 项；上游连接池资格解耦新增 5 项达到 136 项；可选固定长度请求体流式转发新增 4 项达到 140 项；chunked 请求体流式转发新增 2 项达到 142 项；WebSocket 可选空闲超时新增 2 项，本分支基线为 144 项全部通过（应用图标与版本元数据后为 111 项；开机自启后为 111 项；退出/停止恢复保护后为 106 项；交互式修复动作后为 100 项；规则重叠/可达性分析后为 97 项；本地 JSON5 规则导入后为 92 项；静态规则模板库后为 86 项；`v0.4.0` 发布基线为 71 项；`v0.2.0` 发布基线为 24 项）。新增测试后更新相关文档中的基线数字，
   但不得把历史记录中的旧 run ID/旧哈希伪造成当前结果。
 - **CI 是测试结果的唯一权威**；不得在本地伪造“已运行”输出。
 
