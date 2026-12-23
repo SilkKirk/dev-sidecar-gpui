@@ -344,6 +344,15 @@ pub struct AppliedRoute {
     pub target: String,
     pub ip: IpAddr,
     pub tls_latency_ms: u64,
+    /// Probe start time this route was verified at; routes expire after
+    /// [`PROBE_CACHE_TTL`] even if auto-refresh has not run yet.
+    pub verified_at: Instant,
+}
+
+impl AppliedRoute {
+    pub fn is_expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.verified_at) > PROBE_CACHE_TTL
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -507,6 +516,7 @@ impl DnsRouter {
                 target: (*target).to_string(),
                 ip: best.address,
                 tls_latency_ms: best.tls_latency_ms.unwrap_or(0),
+                verified_at: report.probed_at,
             };
             new_routes.insert((*target).to_string(), route.clone());
             outcome.applied.push(route);
@@ -526,12 +536,22 @@ impl DnsRouter {
 
     /// The selected route for an exact whitelist target, if routing is enabled.
     pub fn route_for(&self, target: &str) -> Option<AppliedRoute> {
+        self.route_for_at(target, Instant::now())
+    }
+
+    /// Deterministic variant of [`Self::route_for`] for fake-clock tests.
+    pub fn route_for_at(&self, target: &str, now: Instant) -> Option<AppliedRoute> {
         let canonical = canonical_routing_target(target)?;
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
         if !state.config.enabled {
             return None;
         }
-        state.routes.get(canonical).cloned()
+        let route = state.routes.get(canonical)?;
+        if route.is_expired(now) {
+            None
+        } else {
+            Some(route.clone())
+        }
     }
 
     /// Evict a failed route and queue a visible fallback event. Returns the
@@ -569,6 +589,7 @@ impl DnsRouter {
 
     pub fn snapshot(&self) -> DnsRoutingSnapshot {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
         let reports = ROUTING_TARGETS
             .iter()
             .filter_map(|target| state.reports.get(*target).cloned())
@@ -576,6 +597,7 @@ impl DnsRouter {
         let routes = ROUTING_TARGETS
             .iter()
             .filter_map(|target| state.routes.get(*target).cloned())
+            .filter(|route| !route.is_expired(now))
             .collect();
         DnsRoutingSnapshot {
             enabled: state.config.enabled,
@@ -614,12 +636,16 @@ impl DnsRouter {
         })
     }
 
+    /// Apply auto-refresh reports. Existing routes whose target has no fresh
+    /// report, or whose report has no TLS+HTTP verified candidate, are removed
+    /// and reported as visible fallback events instead of keeping stale IPs.
     fn apply_auto_reports(&self, reports: Vec<TargetProbeReport>) -> usize {
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         if !state.config.enabled || !state.config.auto_refresh {
             return 0;
         }
         let mut candidates = Vec::with_capacity(reports.len());
+        let mut refreshed = std::collections::HashSet::new();
         for report in reports {
             let Some(canonical) = canonical_routing_target(&report.target) else {
                 continue;
@@ -628,7 +654,9 @@ impl DnsRouter {
                 target: canonical.to_string(),
                 ip: candidate.address,
                 tls_latency_ms: candidate.tls_latency_ms.unwrap_or(0),
+                verified_at: report.probed_at,
             });
+            refreshed.insert(canonical.to_string());
             candidates.push((canonical.to_string(), best));
             let mut report = report;
             report.target = canonical.to_string();
@@ -636,21 +664,71 @@ impl DnsRouter {
         }
         let mut updated = 0usize;
         for (target, best) in candidates {
-            if !state.routes.contains_key(&target) {
+            let Some(existing) = state.routes.get(&target).cloned() else {
                 continue;
-            }
+            };
             if let Some(route) = best {
-                let changed = state
-                    .routes
-                    .get(&target)
-                    .is_some_and(|existing| existing.ip != route.ip);
+                let changed = existing.ip != route.ip;
                 state.routes.insert(target, route);
                 if changed {
                     updated += 1;
                 }
+            } else {
+                state.routes.remove(&target);
+                push_fallback(
+                    &mut state,
+                    &target,
+                    existing.ip,
+                    "自动刷新未找到同时通过 TLS 与 HTTP 校验的候选 IP",
+                );
             }
         }
+        let missing = state
+            .routes
+            .iter()
+            .filter(|(target, _)| !refreshed.contains(target.as_str()))
+            .map(|(target, route)| (target.clone(), route.ip))
+            .collect::<Vec<_>>();
+        for (target, ip) in missing {
+            state.routes.remove(&target);
+            push_fallback(&mut state, &target, ip, "自动刷新未返回该目标的测速结果");
+        }
         updated
+    }
+
+    /// Auto-refresh failed before producing reports. Withdraw all applied
+    /// routes so no stale IP is presented as verified, and record each removal
+    /// as a visible fallback event.
+    pub fn invalidate_auto_refresh(&self, reason: &str) -> usize {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if !state.config.enabled || !state.config.auto_refresh {
+            return 0;
+        }
+        let mut removed = Vec::new();
+        for target in ROUTING_TARGETS {
+            if let Some(route) = state.routes.remove(*target) {
+                removed.push((*target, route.ip));
+            }
+        }
+        let reason = format!("自动刷新失败：{reason}");
+        for (target, ip) in &removed {
+            push_fallback(&mut state, target, *ip, &reason);
+        }
+        removed.len()
+    }
+}
+
+fn push_fallback(state: &mut RouterState, target: &str, ip: IpAddr, reason: &str) {
+    let event = RouteFallback {
+        target: target.to_string(),
+        ip,
+        reason: reason.chars().take(240).collect(),
+        at: Instant::now(),
+    };
+    state.last_fallback = Some(event.clone());
+    state.fallback_events.push_back(event);
+    while state.fallback_events.len() > MAX_FALLBACK_EVENTS {
+        state.fallback_events.pop_front();
     }
 }
 
@@ -686,7 +764,10 @@ pub async fn run_auto_refresh_loop(router: Arc<DnsRouter>) {
                         let _ = router.apply_auto_reports(reports);
                     }
                     Err(error) => {
-                        eprintln!("[ds-dns-routing] 自动刷新失败: {error:#}");
+                        let cleared = router.invalidate_auto_refresh(&format!("{error:#}"));
+                        eprintln!(
+                            "[ds-dns-routing] 自动刷新失败，已撤下 {cleared} 条优选路由: {error:#}"
+                        );
                     }
                 }
             }
@@ -979,6 +1060,7 @@ mod tests {
             now,
         )]);
         assert_eq!(updated, 1);
+        assert!(router.route_for("api.github.com").is_none());
         assert_eq!(
             router.route_for("github.com").unwrap().ip,
             "140.82.113.4".parse::<IpAddr>().unwrap()
@@ -990,6 +1072,96 @@ mod tests {
         });
         assert!(router.auto_refresh_wait(now).is_none());
         assert!(router.route_for("github.com").is_some());
+    }
+
+    #[test]
+    fn applied_routes_expire_with_the_probe_ttl() {
+        let router = enabled_router();
+        let now = Instant::now();
+        router
+            .record_report(report(
+                "github.com",
+                vec![candidate("140.82.112.4", 5, Some(60))],
+                now,
+            ))
+            .unwrap();
+        router.apply_fastest(now).unwrap();
+        assert!(router.route_for_at("github.com", now).is_some());
+        assert!(
+            router
+                .route_for_at("github.com", now + PROBE_CACHE_TTL)
+                .is_some()
+        );
+        assert!(
+            router
+                .route_for_at("github.com", now + PROBE_CACHE_TTL + Duration::from_secs(1))
+                .is_none()
+        );
+        assert!(router.route_for("github.com").is_some());
+    }
+
+    #[test]
+    fn auto_refresh_without_verified_candidate_withdraws_old_route_visibly() {
+        let router = enabled_router();
+        let now = Instant::now();
+        router
+            .record_report(report(
+                "github.com",
+                vec![candidate("140.82.112.4", 5, Some(60))],
+                now,
+            ))
+            .unwrap();
+        router.apply_fastest(now).unwrap();
+        router.configure(&DnsRoutingConfig {
+            enabled: true,
+            auto_refresh: true,
+            ..DnsRoutingConfig::default()
+        });
+        let updated = router.apply_auto_reports(vec![report(
+            "github.com",
+            vec![candidate("140.82.113.4", 5, None)],
+            now,
+        )]);
+        assert_eq!(updated, 0);
+        assert!(router.route_for("github.com").is_none());
+        let fallback = router.snapshot().last_fallback.unwrap();
+        assert_eq!(fallback.target, "github.com");
+        assert_eq!(fallback.ip, "140.82.112.4".parse::<IpAddr>().unwrap());
+        assert!(fallback.reason.contains("自动刷新"));
+        assert!(
+            router
+                .drain_fallback_events()
+                .iter()
+                .any(|event| event.target == "github.com")
+        );
+    }
+
+    #[test]
+    fn failed_auto_refresh_invalidates_routes_instead_of_keeping_stale_ip() {
+        let router = enabled_router();
+        let now = Instant::now();
+        for target in ["github.com", "api.github.com"] {
+            router
+                .record_report(report(
+                    target,
+                    vec![candidate("140.82.112.4", 5, Some(60))],
+                    now,
+                ))
+                .unwrap();
+        }
+        router.apply_fastest(now).unwrap();
+        router.configure(&DnsRoutingConfig {
+            enabled: true,
+            auto_refresh: true,
+            ..DnsRoutingConfig::default()
+        });
+        assert_eq!(router.invalidate_auto_refresh("探测超时"), 2);
+        assert!(router.route_for("github.com").is_none());
+        assert!(router.route_for("api.github.com").is_none());
+        let events = router.drain_fallback_events();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|event| event.reason.contains("探测超时")));
+        assert!(router.snapshot().routes.is_empty());
     }
 
     #[test]

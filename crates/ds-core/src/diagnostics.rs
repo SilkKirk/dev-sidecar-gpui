@@ -127,6 +127,17 @@ pub struct DiagnosticReport {
     pub total_ms: u64,
     pub stages: Vec<DiagnosticStage>,
     pub candidates: Vec<TcpCandidate>,
+    /// Per-reachable-candidate TLS/HTTP results (bounded by the TCP candidate
+    /// limit). A fast TCP endpoint that fails TLS or HTTP no longer hides a
+    /// slower candidate that passes both.
+    pub candidate_checks: Vec<CandidateCheck>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CandidateCheck {
+    pub address: IpAddr,
+    pub tls: DiagnosticStage,
+    pub http: DiagnosticStage,
 }
 
 impl DiagnosticReport {
@@ -229,6 +240,7 @@ pub async fn run_github_diagnostics(options: &DiagnosticsOptions) -> DiagnosticR
             total_ms: elapsed_ms(overall_started),
             stages,
             candidates,
+            candidate_checks: Vec::new(),
         };
     }
 
@@ -236,14 +248,14 @@ pub async fn run_github_diagnostics(options: &DiagnosticsOptions) -> DiagnosticR
         candidates.push(probe_tcp(*address, DIAGNOSTIC_PORT, options.timeout).await);
     }
     let tcp_stage = summarize_tcp(&candidates);
-    let fastest = candidates
-        .iter()
-        .filter(|candidate| candidate.reachable)
-        .min_by_key(|candidate| candidate.latency_ms)
-        .map(|candidate| candidate.address);
     stages.push(tcp_stage);
 
-    let Some(fastest) = fastest else {
+    let mut reachable = candidates
+        .iter()
+        .filter(|candidate| candidate.reachable)
+        .collect::<Vec<_>>();
+    reachable.sort_by_key(|candidate| candidate.latency_ms);
+    if reachable.is_empty() {
         stages.push(DiagnosticStage::skipped(
             DiagnosticStageKind::Tls,
             "所有候选地址均未建立 TCP 连接，跳过 TLS 握手",
@@ -258,10 +270,19 @@ pub async fn run_github_diagnostics(options: &DiagnosticsOptions) -> DiagnosticR
             total_ms: elapsed_ms(overall_started),
             stages,
             candidates,
+            candidate_checks: Vec::new(),
         };
-    };
-
-    let (tls_stage, http_stage) = probe_tls_http(fastest, options.timeout).await;
+    }
+    let mut candidate_checks = Vec::with_capacity(reachable.len());
+    for candidate in reachable {
+        let (tls, http) = probe_tls_http(candidate.address, options.timeout).await;
+        candidate_checks.push(CandidateCheck {
+            address: candidate.address,
+            tls,
+            http,
+        });
+    }
+    let (tls_stage, http_stage) = summarize_candidate_checks(&candidate_checks);
     stages.push(tls_stage);
     stages.push(http_stage);
     DiagnosticReport {
@@ -270,6 +291,7 @@ pub async fn run_github_diagnostics(options: &DiagnosticsOptions) -> DiagnosticR
         total_ms: elapsed_ms(overall_started),
         stages,
         candidates,
+        candidate_checks,
     }
 }
 
@@ -609,6 +631,88 @@ async fn probe_tls_http(
     (tls_stage, http_stage)
 }
 
+fn summarize_candidate_checks(checks: &[CandidateCheck]) -> (DiagnosticStage, DiagnosticStage) {
+    let total = checks.len();
+    let detail = Some(
+        checks
+            .iter()
+            .map(|check| {
+                format!(
+                    "{}：TLS {}；HTTP {}",
+                    check.address, check.tls.summary, check.http.summary
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("；"),
+    );
+    let tls_passed = checks
+        .iter()
+        .filter(|check| check.tls.status == CheckStatus::Passed)
+        .collect::<Vec<_>>();
+    let tls_stage = if tls_passed.is_empty() {
+        DiagnosticStage::failed(
+            DiagnosticStageKind::Tls,
+            format!("{total} 个可达候选均未通过 TLS 握手/证书校验"),
+            detail.clone(),
+            checks.iter().filter_map(|check| check.tls.latency_ms).min(),
+        )
+    } else {
+        DiagnosticStage::passed(
+            DiagnosticStageKind::Tls,
+            format!(
+                "TLS 握手成功且证书校验通过（{}/{} 个可达候选）",
+                tls_passed.len(),
+                total
+            ),
+            detail.clone(),
+            tls_passed
+                .iter()
+                .filter_map(|check| check.tls.latency_ms)
+                .min()
+                .unwrap_or(0),
+        )
+    };
+    let http_passed = checks
+        .iter()
+        .filter(|check| check.http.status == CheckStatus::Passed)
+        .collect::<Vec<_>>();
+    let http_stage = if !http_passed.is_empty() {
+        DiagnosticStage::passed(
+            DiagnosticStageKind::Http,
+            format!(
+                "{}/{} 个可达候选通过 TLS 且 HTTP 响应有效",
+                http_passed.len(),
+                total
+            ),
+            detail,
+            http_passed
+                .iter()
+                .filter_map(|check| check.http.latency_ms)
+                .min()
+                .unwrap_or(0),
+        )
+    } else if checks
+        .iter()
+        .all(|check| check.http.status == CheckStatus::Skipped)
+    {
+        DiagnosticStage::skipped(
+            DiagnosticStageKind::Http,
+            "所有候选 TLS 未建立，未发送 HTTP 请求",
+        )
+    } else {
+        DiagnosticStage::failed(
+            DiagnosticStageKind::Http,
+            format!("{total} 个可达候选均未通过 HTTP 响应校验"),
+            detail,
+            checks
+                .iter()
+                .filter_map(|check| check.http.latency_ms)
+                .min(),
+        )
+    };
+    (tls_stage, http_stage)
+}
+
 fn tls_failure(
     summary: impl Into<String>,
     detail: Option<String>,
@@ -667,6 +771,7 @@ fn runtime_failure_report(error: String) -> DiagnosticReport {
             DiagnosticStage::skipped(DiagnosticStageKind::Http, "诊断运行时不可用"),
         ],
         candidates: Vec::new(),
+        candidate_checks: Vec::new(),
     }
 }
 
@@ -1086,6 +1191,7 @@ mod tests {
                 DiagnosticStage::failed(DiagnosticStageKind::Http, "bad", None, Some(1)),
             ],
             candidates: Vec::new(),
+            candidate_checks: Vec::new(),
         };
         assert!(!report.is_reachable());
         assert_eq!(
@@ -1093,6 +1199,79 @@ mod tests {
             CheckStatus::Passed
         );
         assert!(report.stage(DiagnosticStageKind::Tcp).is_none());
+    }
+
+    fn check(address: &str, tls: CheckStatus, http: CheckStatus) -> CandidateCheck {
+        let address = address.parse::<IpAddr>().unwrap();
+        let tls_stage = match tls {
+            CheckStatus::Passed => DiagnosticStage::passed(
+                DiagnosticStageKind::Tls,
+                format!("TLS 握手成功，证书校验通过（{address}）"),
+                None,
+                10,
+            ),
+            CheckStatus::Failed => DiagnosticStage::failed(
+                DiagnosticStageKind::Tls,
+                format!("TLS 握手失败（{address}）"),
+                None,
+                Some(5),
+            ),
+            CheckStatus::Skipped => DiagnosticStage::skipped(DiagnosticStageKind::Tls, "跳过"),
+        };
+        let http_stage = match http {
+            CheckStatus::Passed => {
+                DiagnosticStage::passed(DiagnosticStageKind::Http, "GitHub 返回 HTTP 200", None, 20)
+            }
+            CheckStatus::Failed => DiagnosticStage::failed(
+                DiagnosticStageKind::Http,
+                "读取 GitHub HTTP 响应失败",
+                None,
+                Some(6),
+            ),
+            CheckStatus::Skipped => {
+                DiagnosticStage::skipped(DiagnosticStageKind::Http, "TLS 未建立，未发送 HTTP 请求")
+            }
+        };
+        CandidateCheck {
+            address,
+            tls: tls_stage,
+            http: http_stage,
+        }
+    }
+
+    #[test]
+    fn aggregate_diagnostics_falls_back_to_a_slower_working_candidate() {
+        let checks = vec![
+            check("140.82.112.4", CheckStatus::Failed, CheckStatus::Skipped),
+            check("140.82.113.4", CheckStatus::Passed, CheckStatus::Passed),
+        ];
+        let (tls, http) = summarize_candidate_checks(&checks);
+        assert_eq!(tls.status, CheckStatus::Passed);
+        assert!(tls.summary.contains("1/2"));
+        assert_eq!(http.status, CheckStatus::Passed);
+        assert!(http.summary.contains("1/2"));
+        let report = DiagnosticReport {
+            target: DIAGNOSTIC_TARGET.into(),
+            port: DIAGNOSTIC_PORT,
+            total_ms: 1,
+            stages: vec![tls, http],
+            candidates: Vec::new(),
+            candidate_checks: checks,
+        };
+        assert!(report.is_reachable());
+    }
+
+    #[test]
+    fn aggregate_diagnostics_reports_all_failed_candidates() {
+        let checks = vec![
+            check("140.82.112.4", CheckStatus::Failed, CheckStatus::Skipped),
+            check("140.82.113.4", CheckStatus::Passed, CheckStatus::Failed),
+        ];
+        let (tls, http) = summarize_candidate_checks(&checks);
+        assert_eq!(tls.status, CheckStatus::Passed);
+        assert_eq!(http.status, CheckStatus::Failed);
+        assert!(http.summary.contains("2 个可达候选"));
+        assert!(http.detail.unwrap().contains("140.82.113.4"));
     }
 
     #[test]

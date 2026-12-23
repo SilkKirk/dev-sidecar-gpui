@@ -71,10 +71,10 @@
 行为边界：
 
 - “测速”由用户显式点击，在后台线程对每个目标使用系统 DNS 与内置 5 个 DoH 解析器（顺序与网络诊断相同），合并去重、IPv4 优先、最多 4 个候选；每个候选分别做 TCP 连接、带原目标 SNI 的可信 TLS 校验，成功后在同一连接发送带原目标 Host 的最小 HTTP/1.1 `HEAD /` 并要求在超时内收到 2xx–5xx 最终响应头（只读、有字节上限，不发送 Cookie/认证/规则/查询串）。只有同时通过 TLS 与 HTTP 响应校验的候选才可能被应用；单独 TLS 握手成功不算可用。结果按目标保存在进程内存，30 分钟后过期；不写入配置或 `traffic.jsonl`。
-- “应用最快 IP”要求 `enabled = true` 且存在未过期、同时通过 TLS 与 HTTP 响应校验的结果，把每个白名单目标已校验候选里 TLS 延迟最小的 IP 写入内存路由表。没有有效结果的目标不会应用；之前的路由会在重新应用时被替换，不会把仅 TCP 可达、TLS 失败或 TLS 成功但 HTTP 无响应的候选显示为已应用。
+- “应用最快 IP”要求 `enabled = true` 且存在未过期、同时通过 TLS 与 HTTP 响应校验的结果，把每个白名单目标已校验候选里 TLS 延迟最小的 IP 写入内存路由表。没有有效结果的目标不会应用；之前的路由会在重新应用时被替换，不会把仅 TCP 可达、TLS 失败或 TLS 成功但 HTTP 无响应的候选显示为已应用。每条已应用路由携带验证时间，超过 30 分钟即视为过期：`route_for`/快照不再返回它，代理自动回退系统 DNS，即使自动刷新尚未运行。
 - 代理只有在原始请求主机属于白名单、`enabled = true`，且规则没有用 `rewrite_host` 改写主机/端口/SNI 时才使用路由 IP。出站 TLS 仍以原目标主机作为 SNI 并继续按 `verify_upstream_tls` 与内置可信根校验证书，不因使用 IP 而放宽校验；`rewrite_host` 改写后的其他目标不会继承原目标的路由。路由命中时该请求不使用上游 keep-alive 空闲池。
 - 路由 TCP 连接失败/超时，或 MITM 上游 TLS 握手/证书校验失败时，立即淘汰该 IP、记录界面可见回退事件，并用系统 DNS 透明重试一次；系统重试仍失败则返回 502/504。不透明 CONNECT 无法检查隧道内 TLS：建立后若中断，只淘汰路由供后续连接回退，不重放已传输的隧道。
-- 自动刷新只在 `enabled = true`、`auto_refresh = true` 且本地代理运行时由代理运行时任务执行；只更新测速缓存和已经应用的路由，不自动应用尚未点击过的目标。关闭任一开关、停止代理或退出应用会取消等待中的刷新并丢弃在途探测结果。
+- 自动刷新只在 `enabled = true`、`auto_refresh = true` 且本地代理运行时由代理运行时任务执行；只更新测速缓存和已经应用的路由，不自动应用尚未点击过的目标。关闭任一开关、停止代理或退出应用会取消等待中的刷新并丢弃在途探测结果。刷新返回的新报告若某目标没有同时通过 TLS 与 HTTP 校验的候选，或整轮探测失败/未返回该目标结果，则撤下该目标旧路由并记录界面可见回退事件，绝不继续把旧 IP 显示为“已验证”；探测失败时撤下全部已应用路由。
 - 配置错误在加载/保存时由 `Config::validate` 拒绝。测试只使用内存或回环 fake resolver/连接器，不访问公网；用户态路由不保证绕过整条直连路径的封锁，也不是 VPN。
 
 ### 请求体与 `Expect: 100-continue`
@@ -214,8 +214,8 @@
 1. **系统 DNS**：通过操作系统解析器获取 `github.com:443` 的 A/AAAA 地址并去重，IPv4 排在 IPv6 前。
 2. **DoH**：使用 HTTPS 请求 JSON API（`Accept: application/dns-json`），按顺序尝试并采用首个成功结果：阿里云 `https://dns.alidns.com/resolve?name=github.com&type=A` → DNSPod `https://doh.pub/dns-query?name=github.com&type=A` → 360 `https://doh.360.cn/resolve?name=github.com&type=A` → Google `https://dns.google/resolve?name=github.com&type=A` → Cloudflare `https://cloudflare-dns.com/dns-query?name=github.com&type=A`。地区解析器优先是为了适配部分网络对国际 DoH 的阻断（v0.3.0 实机曾出现 Google 超时、Cloudflare 被重置），同时保留国际回退。只接受状态码为 0 的 JSON 中的 A/AAAA 记录；若内置解析器都失败，仍保留系统 DNS 结果继续后续步骤。
 3. **TCP 连接与候选 IP 延迟**：合并 DoH 地址与系统 DNS 地址，去重、IPv4 优先、最多 4 个，依次对 `:443` 建立 TCP 连接并记录建连耗时；汇总显示最快可达地址，失败地址显示错误。这里的毫秒数是测得的 TCP 建连耗时，不是下载带宽。
-4. **TLS 握手**：对 TCP 最快可达地址用 SNI `github.com` 进行 TLS 握手，使用内置 `webpki-roots` 可信根校验服务器证书；没有跳过校验的选项。
-5. **GitHub HTTP 响应**：在同一 TLS 连接发送 `HEAD /`（HTTP/1.1），读取响应头；2xx/3xx 视为 HTTP 层可达。不会下载页面正文。TLS 未建立时 HTTP 阶段标记为跳过。
+4. **逐候选 TLS 握手**：对所有 TCP 可达候选按建连耗时依次用 SNI `github.com` 进行 TLS 握手，使用内置 `webpki-roots` 可信根校验服务器证书；没有跳过校验的选项。每个候选的 TLS 结果分别记录，TLS 失败不会中断其他候选的检查。
+5. **逐候选 GitHub HTTP 响应**：在每个 TLS 连接发送 `HEAD /`（HTTP/1.1），读取响应头；2xx/3xx 视为该候选 HTTP 通过。不会下载页面正文。TLS 未建立时该候选 HTTP 阶段标记为跳过。面板分别展示每个候选的 TLS/HTTP 结果与错误摘要；顶层 TLS/HTTP 汇总在任一候选通过时记为通过，整体可达要求至少一个候选的 HTTP 通过。
 
 报告仅保存在本次应用运行的内存中，不写入 `logs/traffic.jsonl` 或其他日志；重新启动应用后不会保留。诊断结果不会自动修改系统 DNS、系统代理、监听端口、规则表或上游路由。DoH 请求会直接发送给上述第三方解析器；实际成功或尝试过的服务能看到本机对固定域名 `github.com` 的解析请求，详见[安全说明](SECURITY.md)。
 

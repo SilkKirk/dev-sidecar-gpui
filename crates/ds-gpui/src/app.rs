@@ -4013,6 +4013,58 @@ impl DevSidecarApp {
             for stage in &report.stages {
                 results = results.child(self.render_diagnostic_stage(stage));
             }
+            if !report.candidate_checks.is_empty() {
+                let mut candidate_panel = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(rgb(PANEL_ALT))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("逐候选 TLS / HTTP 校验（按 TCP 延迟排序）"),
+                    );
+                for check in &report.candidate_checks {
+                    let mut row = div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(rgb(TEXT_SOFT))
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .text_color(rgb(TEXT))
+                                .child(check.address.to_string()),
+                        );
+                    for stage in [&check.tls, &check.http] {
+                        let (label, fg, bg) = match stage.status {
+                            CheckStatus::Passed => ("通过", ACCENT, ACCENT_SOFT),
+                            CheckStatus::Failed => ("失败", DANGER, DANGER_SOFT),
+                            CheckStatus::Skipped => ("跳过", WARN, WARN_SOFT),
+                        };
+                        row = row.child(pill(
+                            format!("{} {label}", diagnostic_stage_title(stage.kind)),
+                            fg,
+                            bg,
+                        ));
+                    }
+                    candidate_panel = candidate_panel.child(row).child(
+                        div().text_xs().text_color(rgb(MUTED)).child(format!(
+                            "TLS：{}；HTTP：{}",
+                            check.tls.summary, check.http.summary
+                        )),
+                    );
+                }
+                results = results.child(candidate_panel);
+            }
             root = root.child(results);
         } else {
             root = root.child(
