@@ -117,7 +117,7 @@ mod platform {
     use anyhow::{Context, Result};
     use winreg::{RegKey, enums::HKEY_CURRENT_USER};
 
-    use super::{AutostartRegistry, AutostartState, VALUE_NAME, classify};
+    use super::{AutostartRegistry, AutostartState, VALUE_NAME, check_delete_result, classify};
 
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
