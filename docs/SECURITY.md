@@ -105,11 +105,12 @@ Windows 上应用通过 HKCU `Internet Settings` 写入 `ProxyEnable`、`ProxySe
 
 `server.stream_request_body` 默认 false，需用户显式开启并在下次启动代理时生效；开启后仍不放宽证书校验、头限制或 `max_request_body_bytes`。
 
-- 首版仅对将被转发（不是本地 Redirect/Block/Mock，也不是 WebSocket）且具有已知正数 `Content-Length` 的请求启用流式。`Content-Length > max_request_body_bytes`、重复/冲突/非法长度、非法 `Transfer-Encoding`、TE 与 CL 共存等 framing 错误仍在上游建连前按 400/Failed 拒绝。`Transfer-Encoding: chunked`（含 trailer）、`Content-Length: 0` 与无体请求继续既有有界整块缓冲路径，本增量没有流式化 chunked。
-- 流式路径不再把正文整块驻留内存：先按统一构造器发送上游头（移除原逐跳头与原 framing 头，重建单个等于声明长度的 `Content-Length`，强制上游 `Connection: close`，再应用静态 `request_headers` 编辑），随后把已随请求头读到的 `rest`（最多声明长度）以及后续正文按每次最多 16 KiB 从客户端读取并写入上游。始终只发送声明的字节数，多余字节不转发。每次客户端读取、上游写入/flush 与等待响应都受 `default_timeout_ms` 限制；未增加独立总上传计时器。
+- 开启后对将被转发（不是本地 Redirect/Block/Mock，也不是 WebSocket）且具有已知正数 `Content-Length` 的请求，或具有唯一精确 `Transfer-Encoding: chunked` 且无 CL 的请求启用流式。`Content-Length > max_request_body_bytes`、重复/冲突/非法长度、非法/多层 `Transfer-Encoding`、TE 与 CL 共存等 framing 错误仍在上游建连前按 400/Failed 拒绝。`Content-Length: 0` 与无体请求继续原有缓冲/无体路径。
+- 定长流式路径不再把正文整块驻留内存：先按统一构造器发送上游头（移除原逐跳头与原 framing 头，重建单个等于声明长度的 `Content-Length`，强制上游 `Connection: close`，再应用静态 `request_headers` 编辑），随后把已随请求头读到的 `rest`（最多声明长度）以及后续正文按每次最多 16 KiB 从客户端读取并写入上游。始终只发送声明的字节数，多余字节不转发。每次客户端读取、上游写入/flush 与等待响应都受 `default_timeout_ms` 限制；未增加独立总上传计时器。
 - `Expect: 100-continue` 仍由代理向客户端回本地 100 后读取正文，不向上游发送 `Expect`；其他 Expect 不承诺支持。流式请求始终 `Connection: close`，不取用/放回上游池、不自动重试、不启用客户端 keep-alive；响应头编辑与响应体按非复用/关闭路径流式处理。
-- 风险：客户端可以慢速发送正文，从而按每次至少一个字节/超时时间拉长单次上传，但声明长度仍受 `max_request_body_bytes` 上限；应用仍无并发/速率配额。检测到流式正文错误时可能已有部分字节发给上游且无法撤回，因此代理立即丢弃上游连接、尽量向客户端写 400/502/504 并关闭，不重试也不放池；一次请求只记录一条 `TrafficRecord`。上游可能已观察到不完整请求的部分正文；应用协议必须自行保证不能依据不完整上传产生副作用。该功能仅在可信网络中使用，不构成公网加固上传网关。
-- 测试只使用回环 socket/内存通道，不访问公网；必须证明客户端尚未发完后半正文时上游已收到前半、`Expect: 100-continue`、请求头编辑、Content-Length framing、上限前拒绝和 chunked 继续缓冲。
+- chunked 流式路径重建唯一 `Transfer-Encoding: chunked`（无 CL/Trailer），逐块校验十六进制长度行（含扩展，单行上限 8 KiB）与数据块 CRLF，把非零块长度行与数据原样增量转发；零长度块后的 trailer 逐行有界读取校验（单行 8 KiB、总量 64 KiB）但不向上游转发，终止块后由代理写空 trailer 段。每声明一个新块前累计检查解码字节数不超过 `max_request_body_bytes`；超限时在该块长度行发给上游前返回 400/Failed，但先前已发送块无法撤回，因此必须丢弃上游连接。客户端提前 EOF、畸形长度、缺少 CRLF 或 trailer 超限同样失败。内存仅保留当前未消费输入窗口、受限长度/trailer 行与每次最多 16 KiB 新读数据，不累计完整解码正文。
+- 风险：客户端可以慢速发送正文，从而按每次至少一个字节/超时时间拉长单次上传；定长按声明长度、chunked 按累计解码字节受 `max_request_body_bytes` 上限，但应用仍无并发/速率配额。检测到流式正文错误时可能已有部分字节发给上游且无法撤回，因此代理立即丢弃上游连接、尽量向客户端写 400/502/504 并关闭，不重试也不放池；一次请求只记录一条 `TrafficRecord`。上游可能已观察到不完整请求的部分正文；应用协议必须自行保证不能依据不完整上传产生副作用。该功能仅在可信网络中使用，不构成公网加固上传网关。
+- 测试只使用回环 socket/内存通道，不访问公网；必须证明客户端尚未发完后半正文时上游已收到前半/首块、`Expect: 100-continue`、请求头编辑、Content-Length 与 chunked framing、chunked 超限在新块声明前拒绝且上游只收到先前块，以及 trailer 字段不转发。当前自动化覆盖固定长度流式、chunked 首块提前到达/剥离 trailer、chunked 第二块超限；未另设 trailer 超限/畸形 chunk 的流式专项回环测试。
 
 ## `rewrite_host` 头编辑的信任边界
 

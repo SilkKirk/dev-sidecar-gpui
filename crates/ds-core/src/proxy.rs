@@ -916,6 +916,340 @@ where
     }
 }
 
+async fn write_streaming_upstream_bytes(
+    upstream: &mut Box<dyn IoStream>,
+    bytes: &[u8],
+    timeout_duration: Duration,
+    upstream_host: &str,
+    upstream_port: u16,
+) -> std::result::Result<(), (String, u16, &'static str)> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    match timeout(timeout_duration, upstream.write_all(bytes)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err((format!("向上游发送请求体失败: {error}"), 502, "Bad Gateway")),
+        Err(_) => Err((
+            format!("向上游发送请求体超时: {upstream_host}:{upstream_port}"),
+            504,
+            "Gateway Timeout",
+        )),
+    }
+}
+
+/// Incremental reader for a chunked client upload. Only the currently
+/// unconsumed input window, a bounded size/trailer line and at most 16 KiB of
+/// fresh client data are held in memory; chunk payloads are forwarded as they
+/// arrive and never accumulated into a decoded body buffer.
+struct ClientChunkedUploadReader<'a, S> {
+    client: &'a mut S,
+    buffer: Vec<u8>,
+    position: usize,
+    timeout_duration: Duration,
+}
+
+impl<'a, S> ClientChunkedUploadReader<'a, S>
+where
+    S: AsyncRead + Unpin,
+{
+    fn new(
+        client: &'a mut S,
+        initial: &[u8],
+        timeout_duration: Duration,
+    ) -> ClientChunkedUploadReader<'a, S> {
+        ClientChunkedUploadReader {
+            client,
+            buffer: initial.to_vec(),
+            position: 0,
+            timeout_duration,
+        }
+    }
+
+    async fn refill(&mut self) -> std::result::Result<bool, (String, u16, &'static str)> {
+        if self.position > 0 {
+            self.buffer.drain(..self.position);
+            self.position = 0;
+        }
+        let mut chunk = [0u8; 16 * 1024];
+        match timeout(self.timeout_duration, self.client.read(&mut chunk)).await {
+            Ok(Ok(0)) => Ok(false),
+            Ok(Ok(read)) => {
+                self.buffer.extend_from_slice(&chunk[..read]);
+                Ok(true)
+            }
+            Ok(Err(error)) => Err((format!("读取客户端请求体失败: {error}"), 400, "Bad Request")),
+            Err(_) => Err((
+                format!(
+                    "等待客户端请求体超时（{} ms）",
+                    self.timeout_duration.as_millis()
+                ),
+                400,
+                "Bad Request",
+            )),
+        }
+    }
+
+    async fn read_line(
+        &mut self,
+        max_line: usize,
+        label: &str,
+    ) -> std::result::Result<Vec<u8>, (String, u16, &'static str)> {
+        loop {
+            if let Some(end) = self.buffer[self.position..]
+                .windows(2)
+                .position(|window| window == b"\r\n")
+            {
+                if end > max_line {
+                    return Err((
+                        format!("{label}超过上限 {max_line} 字节"),
+                        400,
+                        "Bad Request",
+                    ));
+                }
+                let line = self.buffer[self.position..self.position + end].to_vec();
+                self.position += end + 2;
+                return Ok(line);
+            }
+            if self.buffer.len() - self.position > max_line {
+                return Err((
+                    format!("{label}超过上限 {max_line} 字节"),
+                    400,
+                    "Bad Request",
+                ));
+            }
+            if !self.refill().await? {
+                return Err((
+                    format!("chunked 请求体提前结束（等待{label}）"),
+                    400,
+                    "Bad Request",
+                ));
+            }
+        }
+    }
+
+    async fn forward_data(
+        &mut self,
+        upstream: &mut Box<dyn IoStream>,
+        mut remaining: usize,
+        upstream_host: &str,
+        upstream_port: u16,
+    ) -> std::result::Result<(), (String, u16, &'static str)> {
+        while remaining > 0 {
+            if self.position == self.buffer.len() && !self.refill().await? {
+                return Err(("chunked 请求体提前结束".to_string(), 400, "Bad Request"));
+            }
+            let available = self.buffer.len() - self.position;
+            let take = available.min(remaining);
+            write_streaming_upstream_bytes(
+                upstream,
+                &self.buffer[self.position..self.position + take],
+                self.timeout_duration,
+                upstream_host,
+                upstream_port,
+            )
+            .await?;
+            self.position += take;
+            remaining -= take;
+        }
+        Ok(())
+    }
+
+    async fn consume_data_crlf(&mut self) -> std::result::Result<(), (String, u16, &'static str)> {
+        while self.buffer.len() - self.position < 2 {
+            if !self.refill().await? {
+                return Err((
+                    "chunked 数据块末尾缺少 CRLF".to_string(),
+                    400,
+                    "Bad Request",
+                ));
+            }
+        }
+        if self.buffer.get(self.position..self.position + 2) != Some(b"\r\n".as_slice()) {
+            return Err((
+                "chunked 数据块末尾缺少 CRLF".to_string(),
+                400,
+                "Bad Request",
+            ));
+        }
+        self.position += 2;
+        Ok(())
+    }
+}
+
+/// Stream a validated chunked client upload to an upstream connection.
+///
+/// Chunk-size lines (including extensions) and payload bytes are forwarded
+/// incrementally. Trailer fields are bounded/validated but not forwarded, so
+/// the upstream terminal chunk is followed by an empty trailer section. The
+/// cumulative decoded payload is checked against `max_body` before each new
+/// chunk is announced upstream; once a violation is detected the caller drops
+/// the upstream connection and never retries the request.
+#[allow(clippy::too_many_arguments)]
+async fn send_chunked_streaming_upstream_request<S>(
+    upstream: &mut Box<dyn IoStream>,
+    outbound_head: &[u8],
+    client: &mut S,
+    initial_body: &[u8],
+    max_body: usize,
+    timeout_duration: Duration,
+    upstream_host: &str,
+    upstream_port: u16,
+    first: &mut [u8],
+) -> std::result::Result<usize, (String, u16, &'static str)>
+where
+    S: AsyncRead + Unpin,
+{
+    match timeout(timeout_duration, upstream.write_all(outbound_head)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            return Err((format!("向上游发送请求失败: {error}"), 502, "Bad Gateway"));
+        }
+        Err(_) => {
+            return Err((
+                format!("向上游发送请求超时: {upstream_host}:{upstream_port}"),
+                504,
+                "Gateway Timeout",
+            ));
+        }
+    }
+    match timeout(timeout_duration, upstream.flush()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            return Err((format!("刷新上游连接失败: {error}"), 502, "Bad Gateway"));
+        }
+        Err(_) => {
+            return Err((
+                format!("刷新上游连接超时: {upstream_host}:{upstream_port}"),
+                504,
+                "Gateway Timeout",
+            ));
+        }
+    }
+
+    let mut reader = ClientChunkedUploadReader::new(client, initial_body, timeout_duration);
+    let mut decoded_total = 0usize;
+    loop {
+        let line = reader.read_line(MAX_CHUNK_LINE_BYTES, "分块长度行").await?;
+        let size_part = line.split(|byte| *byte == b';').next().unwrap_or(&line);
+        let size_text = std::str::from_utf8(size_part)
+            .map_err(|_| ("chunked 分块长度不是 ASCII".to_string(), 400, "Bad Request"))?
+            .trim();
+        if size_text.is_empty() || !size_text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(("无效的 chunked 分块长度".to_string(), 400, "Bad Request"));
+        }
+        let size = usize::from_str_radix(size_text, 16).map_err(|_| {
+            (
+                "无效的 chunked 分块长度（数值溢出）".to_string(),
+                400,
+                "Bad Request",
+            )
+        })?;
+        if size == 0 {
+            write_streaming_upstream_bytes(
+                upstream,
+                &line,
+                timeout_duration,
+                upstream_host,
+                upstream_port,
+            )
+            .await?;
+            write_streaming_upstream_bytes(
+                upstream,
+                b"\r\n",
+                timeout_duration,
+                upstream_host,
+                upstream_port,
+            )
+            .await?;
+            let mut trailer_bytes = 0usize;
+            loop {
+                let trailer = reader.read_line(MAX_CHUNK_LINE_BYTES, "trailer 行").await?;
+                if trailer.is_empty() {
+                    break;
+                }
+                trailer_bytes = trailer_bytes.saturating_add(trailer.len());
+                if trailer_bytes > MAX_TRAILER_BYTES {
+                    return Err((
+                        format!("chunked trailer 超过上限 {MAX_TRAILER_BYTES} 字节"),
+                        400,
+                        "Bad Request",
+                    ));
+                }
+            }
+            // Trailer fields are intentionally not forwarded; terminate the
+            // chunked body with an empty trailer section.
+            write_streaming_upstream_bytes(
+                upstream,
+                b"\r\n",
+                timeout_duration,
+                upstream_host,
+                upstream_port,
+            )
+            .await?;
+            break;
+        }
+        if size > max_body.saturating_sub(decoded_total) {
+            return Err((
+                format!("chunked 请求体超过上限 {max_body} 字节"),
+                400,
+                "Bad Request",
+            ));
+        }
+        write_streaming_upstream_bytes(
+            upstream,
+            &line,
+            timeout_duration,
+            upstream_host,
+            upstream_port,
+        )
+        .await?;
+        write_streaming_upstream_bytes(
+            upstream,
+            b"\r\n",
+            timeout_duration,
+            upstream_host,
+            upstream_port,
+        )
+        .await?;
+        reader
+            .forward_data(upstream, size, upstream_host, upstream_port)
+            .await?;
+        reader.consume_data_crlf().await?;
+        write_streaming_upstream_bytes(
+            upstream,
+            b"\r\n",
+            timeout_duration,
+            upstream_host,
+            upstream_port,
+        )
+        .await?;
+        decoded_total += size;
+    }
+    match timeout(timeout_duration, upstream.flush()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            return Err((format!("刷新上游请求体失败: {error}"), 502, "Bad Gateway"));
+        }
+        Err(_) => {
+            return Err((
+                format!("刷新上游请求体超时: {upstream_host}:{upstream_port}"),
+                504,
+                "Gateway Timeout",
+            ));
+        }
+    }
+    match timeout(timeout_duration, upstream.read(first)).await {
+        Ok(Ok(0)) => Err(("上游返回了空响应".to_string(), 502, "Bad Gateway")),
+        Ok(Ok(read)) => Ok(read),
+        Ok(Err(error)) => Err((format!("读取上游响应失败: {error}"), 502, "Bad Gateway")),
+        Err(_) => Err((
+            format!("等待上游响应超时: {upstream_host}:{upstream_port}"),
+            504,
+            "Gateway Timeout",
+        )),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_http_exchange<S>(
     stream: &mut S,
@@ -1129,7 +1463,7 @@ where
     }
 
     let websocket_upgrade = is_websocket_upgrade(head);
-    let streaming_length = if !websocket_upgrade && state.options.stream_request_body {
+    let streaming_plan = if !websocket_upgrade && state.options.stream_request_body {
         // Invalid framing falls back to read_request_body so the existing
         // 400 path validates and reports it before any upstream connection.
         plan_streaming_request_body(head, state.options.max_request_body_bytes)
@@ -1138,7 +1472,7 @@ where
     } else {
         None
     };
-    let mut streaming_upload: Option<(usize, Vec<u8>)> = None;
+    let mut streaming_upload: Option<(StreamingRequestBody, Vec<u8>)> = None;
     let (body, pending_upgrade_bytes) = if websocket_upgrade {
         (
             BufferedRequestBody {
@@ -1147,7 +1481,7 @@ where
             },
             rest,
         )
-    } else if let Some(length) = streaming_length {
+    } else if let Some(kind) = streaming_plan {
         if request_expects_continue(head) {
             let sent = async {
                 stream
@@ -1183,7 +1517,7 @@ where
                 return Ok(());
             }
         }
-        streaming_upload = Some((length, rest));
+        streaming_upload = Some((kind, rest));
         (
             BufferedRequestBody {
                 bytes: Vec::new(),
@@ -1263,7 +1597,7 @@ where
     } else {
         UpstreamConnectionMode::Close
     };
-    let outbound = if let Some((body_length, _)) = &streaming_upload {
+    let outbound = if let Some((body_kind, _)) = &streaming_upload {
         build_streaming_upstream_request_head(
             head,
             &target,
@@ -1271,7 +1605,7 @@ where
             upstream_port,
             &request_header_edits,
             connection_mode,
-            *body_length,
+            *body_kind,
         )
     } else {
         build_upstream_request(
@@ -1327,19 +1661,37 @@ where
                 }
             },
         };
-        let send_result = if let Some((body_length, initial_body)) = streaming_upload.as_mut() {
-            send_streaming_upstream_request(
-                &mut candidate,
-                &outbound,
-                stream,
-                initial_body,
-                *body_length,
-                timeout_duration,
-                &upstream_host,
-                upstream_port,
-                &mut first,
-            )
-            .await
+        let send_result = if let Some((body_kind, initial_body)) = streaming_upload.as_mut() {
+            match *body_kind {
+                StreamingRequestBody::FixedLength(body_length) => {
+                    send_streaming_upstream_request(
+                        &mut candidate,
+                        &outbound,
+                        stream,
+                        initial_body,
+                        body_length,
+                        timeout_duration,
+                        &upstream_host,
+                        upstream_port,
+                        &mut first,
+                    )
+                    .await
+                }
+                StreamingRequestBody::Chunked => {
+                    send_chunked_streaming_upstream_request(
+                        &mut candidate,
+                        &outbound,
+                        stream,
+                        initial_body,
+                        state.options.max_request_body_bytes,
+                        timeout_duration,
+                        &upstream_host,
+                        upstream_port,
+                        &mut first,
+                    )
+                    .await
+                }
+            }
         } else {
             send_upstream_request(
                 &mut candidate,
@@ -2457,6 +2809,7 @@ fn build_upstream_request(
         header_edits,
         connection_mode,
         body.had_body_framing.then_some(body.bytes.len()),
+        false,
     );
     outbound.extend_from_slice(&body.bytes);
     outbound
@@ -2469,19 +2822,33 @@ fn build_streaming_upstream_request_head(
     upstream_port: u16,
     header_edits: &BTreeMap<String, Option<String>>,
     connection_mode: UpstreamConnectionMode,
-    body_length: usize,
+    body_kind: StreamingRequestBody,
 ) -> Vec<u8> {
-    build_upstream_request_head(
-        head,
-        target,
-        upstream_host,
-        upstream_port,
-        header_edits,
-        connection_mode,
-        Some(body_length),
-    )
+    match body_kind {
+        StreamingRequestBody::FixedLength(body_length) => build_upstream_request_head(
+            head,
+            target,
+            upstream_host,
+            upstream_port,
+            header_edits,
+            connection_mode,
+            Some(body_length),
+            false,
+        ),
+        StreamingRequestBody::Chunked => build_upstream_request_head(
+            head,
+            target,
+            upstream_host,
+            upstream_port,
+            header_edits,
+            connection_mode,
+            None,
+            true,
+        ),
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_upstream_request_head(
     head: &ParsedHead,
     target: &RequestTarget,
@@ -2490,6 +2857,7 @@ fn build_upstream_request_head(
     header_edits: &BTreeMap<String, Option<String>>,
     connection_mode: UpstreamConnectionMode,
     body_length: Option<usize>,
+    chunked: bool,
 ) -> Vec<u8> {
     let host_header = host_header_value(upstream_host, upstream_port, &target.scheme);
     let mut outbound = Vec::with_capacity(512 + body_length.unwrap_or(0));
@@ -2530,6 +2898,8 @@ fn build_upstream_request_head(
     );
     if let Some(body_length) = body_length {
         outbound.extend_from_slice(format!("Content-Length: {body_length}\r\n").as_bytes());
+    } else if chunked {
+        outbound.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
     }
     for (name, value) in header_edits {
         if let Some(value) = value {
@@ -2709,14 +3079,22 @@ fn host_header_value(host: &str, port: u16, scheme: &str) -> String {
     }
 }
 
-/// Decide whether an opt-in streaming upload can handle this request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamingRequestBody {
+    FixedLength(usize),
+    Chunked,
+}
+
+/// Decide whether the opt-in streaming upload can handle this request.
 ///
-/// The first streaming increment intentionally supports only a known positive
-/// Content-Length. Chunked bodies (including trailers), absent bodies and
-/// zero-length bodies keep the existing bounded buffering path. Invalid
-/// framing returns an error so the caller preserves the existing 400 response
-/// without opening an upstream connection.
-fn plan_streaming_request_body(head: &ParsedHead, max_body: usize) -> Result<Option<usize>> {
+/// Positive fixed-length and a single exact chunked transfer encoding are
+/// eligible. Absent, zero-length and `identity` bodies keep the existing
+/// bounded buffering path. Invalid framing returns an error so the caller
+/// preserves the existing 400 response without opening an upstream connection.
+fn plan_streaming_request_body(
+    head: &ParsedHead,
+    max_body: usize,
+) -> Result<Option<StreamingRequestBody>> {
     let encodings = head
         .headers
         .iter()
@@ -2744,14 +3122,14 @@ fn plan_streaming_request_body(head: &ParsedHead, max_body: usize) -> Result<Opt
         {
             bail!("请求不能同时使用 Transfer-Encoding: chunked 与 Content-Length");
         }
-        return Ok(None);
+        return Ok(Some(StreamingRequestBody::Chunked));
     }
     match request_content_length(head)? {
         Some(length) if length > 0 => {
             if length > max_body {
                 bail!("请求体 {length} 字节超过上限 {max_body}");
             }
-            Ok(Some(length))
+            Ok(Some(StreamingRequestBody::FixedLength(length)))
         }
         _ => Ok(None),
     }
@@ -6718,7 +7096,7 @@ mod tests {
     }
 
     #[test]
-    fn streaming_request_body_plan_only_accepts_positive_fixed_content_length_within_limit() {
+    fn streaming_request_body_plan_accepts_fixed_and_chunked_within_rules() {
         fn request(headers: &[(&str, &str)]) -> ParsedHead {
             ParsedHead {
                 method: "POST".into(),
@@ -6732,11 +7110,11 @@ mod tests {
         }
         assert_eq!(
             plan_streaming_request_body(&request(&[("Content-Length", "5")]), 10).unwrap(),
-            Some(5)
+            Some(StreamingRequestBody::FixedLength(5))
         );
         assert_eq!(
             plan_streaming_request_body(&request(&[("Content-Length", "10")]), 10).unwrap(),
-            Some(10)
+            Some(StreamingRequestBody::FixedLength(10))
         );
         assert!(plan_streaming_request_body(&request(&[("Content-Length", "11")]), 10).is_err());
         assert_eq!(
@@ -6749,7 +7127,7 @@ mod tests {
         );
         assert_eq!(
             plan_streaming_request_body(&request(&[("Transfer-Encoding", "chunked")]), 10).unwrap(),
-            None
+            Some(StreamingRequestBody::Chunked)
         );
         assert!(
             plan_streaming_request_body(
@@ -6765,7 +7143,7 @@ mod tests {
                 10
             )
             .unwrap(),
-            Some(5)
+            Some(StreamingRequestBody::FixedLength(5))
         );
     }
 
@@ -6955,6 +7333,181 @@ mod tests {
         assert_eq!(snapshot.total, 1);
         assert_eq!(snapshot.forwarded, 1);
         assert_eq!(snapshot.failed, 0);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn chunked_request_body_streams_frames_before_client_finishes_and_drops_trailers() {
+        let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let (first_chunk_tx, first_chunk_rx) = std::sync::mpsc::channel();
+        let origin_thread = thread::spawn(move || {
+            let (mut socket, _) = origin.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let (head, mut body) = read_test_origin_head_and_extra(&mut socket);
+            let mut buffer = [0u8; 1024];
+            while !body.windows(5).any(|window| window == b"hello") {
+                let read = socket.read(&mut buffer).unwrap();
+                assert!(read > 0, "origin closed before first chunk data");
+                body.extend_from_slice(&buffer[..read]);
+            }
+            first_chunk_tx.send(()).unwrap();
+            while !body.ends_with(b"0\r\n\r\n") {
+                let read = socket.read(&mut buffer).unwrap();
+                assert!(read > 0, "origin closed before terminal chunk");
+                body.extend_from_slice(&buffer[..read]);
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+            socket.flush().unwrap();
+            (head, String::from_utf8(body).unwrap())
+        });
+
+        let mut config = test_config(vec![rule(
+            "stream-chunked-upload",
+            "origin.test",
+            ".*",
+            Action::RewriteHost {
+                host: "127.0.0.1".into(),
+                port: Some(origin_port),
+                sni: None,
+                insecure: false,
+                request_headers: BTreeMap::from([("X-Added".to_string(), Some("yes".to_string()))]),
+                response_headers: BTreeMap::new(),
+            },
+        )]);
+        config.server.stream_request_body = true;
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        let mut client = std::net::TcpStream::connect(proxy.local_addr()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        client
+            .write_all(
+                b"POST http://origin.test/upload HTTP/1.1\r\nHost: origin.test\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n",
+            )
+            .unwrap();
+        client.flush().unwrap();
+        first_chunk_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("origin did not receive streamed first chunk");
+        client
+            .write_all(b"6\r\n world\r\n0\r\nX-Trailer: secret\r\n\r\n")
+            .unwrap();
+        client.flush().unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        let response = String::from_utf8(response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(response.ends_with("\r\n\r\nok"), "{response}");
+        let (head, body) = origin_thread.join().unwrap();
+        assert!(head.starts_with("POST /upload HTTP/1.1\r\n"), "{head}");
+        assert!(
+            head.contains("\r\nTransfer-Encoding: chunked\r\n"),
+            "{head}"
+        );
+        assert!(head.contains("\r\nConnection: close\r\n"), "{head}");
+        assert!(head.contains("\r\nX-Added: yes\r\n"), "{head}");
+        assert!(!head.contains("\r\nContent-Length:"), "{head}");
+        assert!(
+            !head.to_ascii_lowercase().contains("\r\ntrailer:"),
+            "{head}"
+        );
+        assert_eq!(body, "5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.forwarded, 1);
+        assert_eq!(snapshot.failed, 0);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn chunked_request_body_over_limit_aborts_upstream_at_second_chunk() {
+        let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_thread = thread::spawn(move || {
+            let (mut socket, _) = origin.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let (head, mut body) = read_test_origin_head_and_extra(&mut socket);
+            let mut buffer = [0u8; 1024];
+            loop {
+                match socket.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => body.extend_from_slice(&buffer[..read]),
+                    Err(error) => panic!("origin read failed before proxy aborted upload: {error}"),
+                }
+            }
+            (head, body)
+        });
+
+        let mut config = test_config(vec![rule(
+            "stream-chunked-over-limit",
+            "origin.test",
+            ".*",
+            Action::RewriteHost {
+                host: "127.0.0.1".into(),
+                port: Some(origin_port),
+                sni: None,
+                insecure: false,
+                request_headers: BTreeMap::new(),
+                response_headers: BTreeMap::new(),
+            },
+        )]);
+        config.server.stream_request_body = true;
+        config.server.max_request_body_bytes = 10;
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        let mut client = std::net::TcpStream::connect(proxy.local_addr()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        client
+            .write_all(
+                b"POST http://origin.test/too-big HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+            )
+            .unwrap();
+        client.flush().unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        let response = String::from_utf8(response).unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "{response}"
+        );
+        assert!(response.contains("超过上限"), "{response}");
+        let (head, body) = origin_thread.join().unwrap();
+        assert!(head.starts_with("POST /too-big HTTP/1.1\r\n"), "{head}");
+        assert_eq!(
+            body, b"5\r\nhello\r\n",
+            "second oversized chunk must not be announced or forwarded"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.forwarded, 0);
+        assert_eq!(snapshot.failed, 1);
+        assert_eq!(snapshot.recent[0].status, Some(400));
         let _ = fs::remove_dir_all(home);
     }
 
