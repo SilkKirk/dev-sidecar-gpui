@@ -977,11 +977,7 @@ where
                 self.buffer.extend_from_slice(&chunk[..read]);
                 Ok(true)
             }
-            Ok(Err(error)) => Err((
-                format!("读取客户端请求体失败: {error}"),
-                400,
-                "Bad Request",
-            )),
+            Ok(Err(error)) => Err((format!("读取客户端请求体失败: {error}"), 400, "Bad Request")),
             Err(_) => Err((
                 format!(
                     "等待客户端请求体超时（{} ms）",
@@ -1040,11 +1036,7 @@ where
     ) -> std::result::Result<(), (String, u16, &'static str)> {
         while remaining > 0 {
             if self.position == self.buffer.len() && !self.refill().await? {
-                return Err((
-                    "chunked 请求体提前结束".to_string(),
-                    400,
-                    "Bad Request",
-                ));
+                return Err(("chunked 请求体提前结束".to_string(), 400, "Bad Request"));
             }
             let available = self.buffer.len() - self.position;
             let take = available.min(remaining);
@@ -1140,20 +1132,10 @@ where
         let line = reader.read_line(MAX_CHUNK_LINE_BYTES, "分块长度行").await?;
         let size_part = line.split(|byte| *byte == b';').next().unwrap_or(&line);
         let size_text = std::str::from_utf8(size_part)
-            .map_err(|_| {
-                (
-                    "chunked 分块长度不是 ASCII".to_string(),
-                    400,
-                    "Bad Request",
-                )
-            })?
+            .map_err(|_| ("chunked 分块长度不是 ASCII".to_string(), 400, "Bad Request"))?
             .trim();
         if size_text.is_empty() || !size_text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err((
-                "无效的 chunked 分块长度".to_string(),
-                400,
-                "Bad Request",
-            ));
+            return Err(("无效的 chunked 分块长度".to_string(), 400, "Bad Request"));
         }
         let size = usize::from_str_radix(size_text, 16).map_err(|_| {
             (
@@ -1229,7 +1211,9 @@ where
             upstream_port,
         )
         .await?;
-        reader.forward_data(upstream, size, upstream_host, upstream_port).await?;
+        reader
+            .forward_data(upstream, size, upstream_host, upstream_port)
+            .await?;
         reader.consume_data_crlf().await?;
         write_streaming_upstream_bytes(
             upstream,
@@ -7433,7 +7417,10 @@ mod tests {
         assert!(head.contains("\r\nConnection: close\r\n"), "{head}");
         assert!(head.contains("\r\nX-Added: yes\r\n"), "{head}");
         assert!(!head.contains("\r\nContent-Length:"), "{head}");
-        assert!(!head.to_ascii_lowercase().contains("\r\ntrailer:"), "{head}");
+        assert!(
+            !head.to_ascii_lowercase().contains("\r\ntrailer:"),
+            "{head}"
+        );
         assert_eq!(body, "5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
         let deadline = Instant::now() + Duration::from_secs(3);
         while stats.snapshot().total < 1 && Instant::now() < deadline {
