@@ -13,11 +13,11 @@ use ds_core::{
     DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage, DiagnosticStageKind, DiagnosticsOptions,
     DnsRouter, ExitDecision, ExitGuardState, ImportFindingKind, ImportOutcome, Outcome,
     ROUTING_TARGETS, RepairPlan, Rule, RuleAuditKind, RuleSet, RunningProxy, Stats, StatsSnapshot,
-    TargetProbeReport, Tool, ToolchainManager, ToolchainState, ToolchainStatus, apply_autostart,
-    apply_decision, apply_plan, autostart_registry, autostart_supported, block_after_failure,
-    blocked_message, command_line, convert_rule_text, default_home, plan_autostart,
-    plan_from_finding, rule_templates, run_github_diagnostics_blocking,
-    run_routing_probes_blocking, system_proxy, undo_plan,
+    ShellFlavor, TargetProbeReport, Tool, ToolchainManager, ToolchainState, ToolchainStatus,
+    apply_autostart, apply_decision, apply_plan, autostart_registry, autostart_supported,
+    block_after_failure, blocked_message, command_line, convert_rule_text, default_home,
+    package_source_environment_snippet, plan_autostart, plan_from_finding, rule_templates,
+    run_github_diagnostics_blocking, run_routing_probes_blocking, system_proxy, undo_plan,
 };
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement, PathPromptOptions, Render,
@@ -491,6 +491,29 @@ impl DevSidecarApp {
                 tool_display_name(tool)
             )),
         });
+        cx.notify();
+    }
+
+    fn copy_package_source_environment_snippet(
+        &mut self,
+        tool: Tool,
+        shell: ShellFlavor,
+        source_url: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.notice = Some(
+            match package_source_environment_snippet(tool, &source_url, shell) {
+                Ok(snippet) => {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(snippet));
+                    Notice::ok(format!(
+                        "已复制 {} 的 {} 临时包源环境片段；仅设置当前 shell，不会写入配置或系统环境",
+                        tool_display_name(tool),
+                        shell.label()
+                    ))
+                }
+                Err(error) => Notice::error(format!("生成临时环境片段失败：{error:#}")),
+            },
+        );
         cx.notify();
     }
 
@@ -3319,6 +3342,65 @@ impl DevSidecarApp {
                     .text_xs()
                     .text_color(rgb(MUTED))
                     .child(format!("当前配置中的包源（只读）：{observed_source}")),
+                );
+        }
+
+        if let Some((source_url, source_note)) = toolchain_export_source(status) {
+            let mut snippets = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded_lg()
+                .bg(rgb(PANEL_ALT))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child("临时包源环境片段（只复制，不落盘、不执行、不修改系统环境；仅在执行它的当前 shell 中生效）："),
+                )
+                .child(div().text_xs().text_color(rgb(MUTED)).child(source_note));
+            for shell in [ShellFlavor::PowerShell, ShellFlavor::Cmd] {
+                if let Ok(snippet) =
+                    package_source_environment_snippet(tool, &source_url, shell)
+                {
+                    let source_for_copy = source_url.clone();
+                    snippets = snippets.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(code_chip(snippet))
+                            .child(
+                                button(format!("复制 {}", shell.label()), ButtonKind::Secondary)
+                                    .id(SharedString::from(format!(
+                                        "toolchain-env-{}-{}",
+                                        shell.label().to_ascii_lowercase(),
+                                        tool.key()
+                                    )))
+                                    .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.copy_package_source_environment_snippet(
+                                            tool,
+                                            shell,
+                                            source_for_copy.clone(),
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    );
+                }
+            }
+            card = card.child(snippets);
+        } else if matches!(status.tool, Tool::Npm | Tool::Pip)
+            && matches!(status.state, ToolchainState::NotApplied)
+            && status.observed_source.is_some()
+        {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("当前配置中的包源不是内置预设或含隐藏部分，暂不生成临时环境片段，避免导出错误地址。"),
             );
         }
 
@@ -4315,6 +4397,33 @@ fn package_source_presets(tool: Tool) -> &'static [(&'static str, &'static str, 
         Tool::Npm => &NPM_SOURCE_PRESETS,
         Tool::Pip => &PIP_SOURCE_PRESETS,
         Tool::Git => &[],
+    }
+}
+
+fn toolchain_export_source(status: &ToolchainStatus) -> Option<(String, &'static str)> {
+    if !matches!(status.tool, Tool::Npm | Tool::Pip) {
+        return None;
+    }
+    let presets = package_source_presets(status.tool);
+    let official = || {
+        presets
+            .first()
+            .map(|(_, url, _)| ((*url).to_string(), "当前未应用自定义包源，使用官方默认源片段"))
+    };
+    match &status.state {
+        ToolchainState::Applied => status
+            .applied_source
+            .as_ref()
+            .map(|source| (source.clone(), "使用本应用当前写入的包源"))
+            .or_else(official),
+        ToolchainState::NotApplied => match status.observed_source.as_deref() {
+            None => official(),
+            Some(observed) => presets
+                .iter()
+                .find(|(_, url, _)| *url == observed)
+                .map(|(_, url, _)| ((*url).to_string(), "使用当前配置文件中识别到的内置包源")),
+        },
+        ToolchainState::Modified | ToolchainState::Invalid(_) => None,
     }
 }
 

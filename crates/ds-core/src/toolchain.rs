@@ -40,6 +40,21 @@ impl Tool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellFlavor {
+    PowerShell,
+    Cmd,
+}
+
+impl ShellFlavor {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PowerShell => "PowerShell",
+            Self::Cmd => "cmd",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolchainState {
     /// No backing configuration snapshot exists.
@@ -589,6 +604,39 @@ fn normalize_package_source_url(source_url: &str) -> Result<String> {
         bail!("包源地址不能包含查询串或片段");
     }
     Ok(trimmed.to_string())
+}
+
+/// Build a copy-only, process-scoped environment snippet for npm/pip's package source.
+///
+/// This function only formats text: it never writes files, environment variables, or the
+/// registry, and it never executes a shell. The URL goes through the same HTTPS/no-credentials/
+/// no-query validation as a persisted package source, then through a stricter shell-safe ASCII
+/// allowlist so neither PowerShell nor cmd quoting can be escaped. Only the package-source
+/// variable is emitted; proxy variables and persistent automation are intentionally out of scope.
+pub fn package_source_environment_snippet(
+    tool: Tool,
+    source_url: &str,
+    shell: ShellFlavor,
+) -> Result<String> {
+    let normalized = normalize_package_source_url(source_url)?;
+    if normalized.len() > 2048 {
+        bail!("包源地址过长，无法生成临时环境片段");
+    }
+    if !normalized.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(byte, b':' | b'/' | b'.' | b'_' | b'~' | b'-' | b'+')
+    }) {
+        bail!("包源地址包含无法安全写入 shell 临时片段的字符");
+    }
+    let variable = match tool {
+        Tool::Npm => "NPM_CONFIG_REGISTRY",
+        Tool::Pip => "PIP_INDEX_URL",
+        Tool::Git => bail!("Git 不使用包源环境变量片段"),
+    };
+    Ok(match shell {
+        ShellFlavor::PowerShell => format!("$env:{variable} = '{normalized}'"),
+        ShellFlavor::Cmd => format!("set \"{variable}={normalized}\""),
+    })
 }
 
 fn observe_package_source(tool: Tool, current: Option<&str>) -> Option<String> {
@@ -1530,5 +1578,86 @@ mod tests {
             Some("https://old.example/npm/")
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn package_source_environment_snippets_are_shell_specific_and_process_scoped() {
+        assert_eq!(
+            package_source_environment_snippet(
+                Tool::Npm,
+                "https://registry.npmjs.org/",
+                ShellFlavor::PowerShell
+            )
+            .unwrap(),
+            "$env:NPM_CONFIG_REGISTRY = 'https://registry.npmjs.org/'"
+        );
+        assert_eq!(
+            package_source_environment_snippet(
+                Tool::Npm,
+                "  https://registry.npmmirror.com/  ",
+                ShellFlavor::Cmd
+            )
+            .unwrap(),
+            "set \"NPM_CONFIG_REGISTRY=https://registry.npmmirror.com/\""
+        );
+        assert_eq!(
+            package_source_environment_snippet(
+                Tool::Pip,
+                "https://pypi.org/simple/",
+                ShellFlavor::PowerShell
+            )
+            .unwrap(),
+            "$env:PIP_INDEX_URL = 'https://pypi.org/simple/'"
+        );
+        assert_eq!(
+            package_source_environment_snippet(
+                Tool::Pip,
+                "https://pypi.tuna.tsinghua.edu.cn/simple/",
+                ShellFlavor::Cmd
+            )
+            .unwrap(),
+            "set \"PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple/\""
+        );
+        assert!(package_source_environment_snippet(
+            Tool::Git,
+            "https://registry.npmjs.org/",
+            ShellFlavor::PowerShell
+        )
+        .is_err());
+        assert_eq!(ShellFlavor::PowerShell.label(), "PowerShell");
+        assert_eq!(ShellFlavor::Cmd.label(), "cmd");
+    }
+
+    #[test]
+    fn package_source_environment_snippets_reject_unsafe_urls_and_shell_metacharacters() {
+        for unsafe_url in [
+            "http://registry.npmjs.org/",
+            "https://user:secret@registry.example/",
+            "https://registry.example/?token=abc",
+            "https://registry.example/#fragment",
+            "https://registry.example/package%22",
+            "https://registry.example/$(echo)",
+            "https://registry.example/'quoted'",
+            "https://registry.example/`tick`",
+            "https://registry.example/a&b",
+            "https://registry.example/a|b",
+            "https://registry.example/a;b",
+            "https://registry.example/a\nb",
+        ] {
+            assert!(
+                package_source_environment_snippet(
+                    Tool::Npm,
+                    unsafe_url,
+                    ShellFlavor::PowerShell
+                )
+                .is_err(),
+                "unsafe URL unexpectedly produced a snippet: {unsafe_url:?}"
+            );
+            assert!(
+                package_source_environment_snippet(Tool::Npm, unsafe_url, ShellFlavor::Cmd)
+                    .is_err(),
+                "unsafe URL unexpectedly produced a cmd snippet: {unsafe_url:?}"
+            );
+        }
     }
 }

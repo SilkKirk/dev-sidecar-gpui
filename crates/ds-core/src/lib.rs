@@ -52,6 +52,9 @@ pub use rules::{
     Action, Rule, RuleAuditFinding, RuleAuditKind, RuleSet, RuleTemplate, rule_templates,
 };
 pub use stats::{Outcome, Stats, StatsSnapshot, TrafficRecord};
-pub use toolchain::{Tool, ToolchainManager, ToolchainState, ToolchainStatus};
+pub use toolchain::{
+    ShellFlavor, Tool, ToolchainManager, ToolchainState, ToolchainStatus,
+    package_source_environment_snippet,
+};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
