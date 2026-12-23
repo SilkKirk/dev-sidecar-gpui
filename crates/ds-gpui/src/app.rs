@@ -1363,13 +1363,32 @@ impl DevSidecarApp {
         }
         match apply_autostart(&registry, &plan, &desired) {
             Ok(()) => {
+                let previous_enabled = self.config.autostart;
                 self.config.autostart = want_enabled;
                 self.notice = Some(match self.store.save(&self.config) {
                     Ok(()) => Notice::ok(format!(
                         "开机自启已{}",
                         if want_enabled { "开启" } else { "关闭" }
                     )),
-                    Err(error) => Notice::error(format!("自启已修改，但保存配置失败：{error:#}")),
+                    Err(error) => {
+                        let rollback = match current.as_deref() {
+                            Some(previous) => {
+                                ds_core::AutostartRegistry::write(&registry, previous)
+                            }
+                            None => ds_core::AutostartRegistry::delete(&registry),
+                        };
+                        match rollback {
+                            Ok(()) => {
+                                self.config.autostart = previous_enabled;
+                                Notice::error(format!(
+                                    "保存配置失败，已回滚开机自启设置：{error:#}"
+                                ))
+                            }
+                            Err(rollback_error) => Notice::error(format!(
+                                "保存配置失败：{error:#}；恢复原开机自启项也失败：{rollback_error:#}。请到系统设置中检查 Run 项"
+                            )),
+                        }
+                    }
                 });
             }
             Err(error) => {
@@ -4760,11 +4779,20 @@ fn toolchain_export_source(status: &ToolchainStatus) -> Option<(String, &'static
         })
     };
     match &status.state {
-        ToolchainState::Applied => status
-            .applied_source
-            .as_ref()
-            .map(|source| (source.clone(), "使用本应用当前写入的包源"))
-            .or_else(official),
+        ToolchainState::Applied => match status.applied_source.as_ref() {
+            Some(source) => Some((source.clone(), "使用本应用当前写入的包源")),
+            // Applying only the proxy leaves applied_source empty. In that case
+            // only emit the official snippet when the file really has no source
+            // or currently points at the official preset, never for a custom or
+            // redacted observed value.
+            None => match status.observed_source.as_deref() {
+                None => official(),
+                Some(observed) => presets
+                    .iter()
+                    .find(|(_, url, _)| *url == observed)
+                    .map(|(_, url, _)| ((*url).to_string(), "使用当前配置文件中识别到的内置包源")),
+            },
+        },
         ToolchainState::NotApplied => match status.observed_source.as_deref() {
             None => official(),
             Some(observed) => presets
