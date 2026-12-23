@@ -520,10 +520,7 @@ impl DevSidecarApp {
 
     fn copy_pac_preview(&mut self, cx: &mut Context<Self>) {
         self.notice = Some(
-            match generate_pac_preview(
-                &self.config.rules,
-                &self.config.server.client_address(),
-            ) {
+            match generate_pac_preview(&self.config.rules, &self.config.server.client_address()) {
                 Ok(preview) => {
                     let summary = if preview.fallback_all_proxy {
                         format!(
@@ -2228,16 +2225,11 @@ impl DevSidecarApp {
                             .child("当前没有启用规则，因此 PAC 对所有 URL 返回 DIRECT。"),
                     );
                 } else {
-                    panel = panel.child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(format!(
-                                "已启用规则归并为 {} 个去重 host 模式：{}",
-                                preview.host_patterns.len(),
-                                preview.host_patterns.join("、")
-                            )),
-                    );
+                    panel = panel.child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                        "已启用规则归并为 {} 个去重 host 模式：{}",
+                        preview.host_patterns.len(),
+                        preview.host_patterns.join("、")
+                    )));
                 }
                 panel = panel
                     .child(
