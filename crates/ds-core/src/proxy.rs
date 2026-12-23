@@ -2864,6 +2864,7 @@ fn build_streaming_upstream_request_head(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_upstream_request_head(
     head: &ParsedHead,
     target: &RequestTarget,
