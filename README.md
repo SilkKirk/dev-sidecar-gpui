@@ -183,13 +183,13 @@
 
 ### GitHub 连通性诊断
 
-打开**网络诊断**页并点击“开始 GitHub 诊断”，应用会在后台线程依次检查固定目标 `github.com:443`：系统 DNS 解析、DoH A 记录（地区优先：阿里云 `dns.alidns.com` → DNSPod `doh.pub` → 360 `doh.360.cn`，随后国际回退 `dns.google` → `cloudflare-dns.com`，任一成功即停止）、候选 IP 的 TCP 连接延迟（去重并优先 IPv4，最多 4 个）、最快可达地址的 TLS 握手（校验证书）以及 `HEAD /` 的 HTTP 响应。结果只保存在本次运行内存中，不写入 `traffic.jsonl`、不携带本地规则/Cookie/查询串，也不会自动修改 DNS、系统代理、规则或上游路由。完整边界见[配置参考](docs/CONFIGURATION.md#网络诊断只读)。
+打开**网络诊断**页并点击“开始 GitHub 诊断”，应用会在后台线程依次检查固定目标 `github.com:443`：系统 DNS 解析、DoH A 记录（地区优先：阿里云 `dns.alidns.com` → DNSPod `doh.pub` → 360 `doh.360.cn`，随后国际回退 `dns.google` → `cloudflare-dns.com`，任一成功即停止）、候选 IP 的 TCP 连接延迟（去重并优先 IPv4，最多 4 个），并对全部 TCP 可达候选逐个做可信 TLS 握手（校验证书）与最小 `HEAD /` 的 HTTP 响应校验，分别展示每个候选的结果；TCP 最快但 TLS/HTTP 失败的候选不会遮蔽较慢但可用的候选。结果只保存在本次运行内存中，不写入 `traffic.jsonl`、不携带本地规则/Cookie/查询串，也不会自动修改 DNS、系统代理、规则或上游路由。完整边界见[配置参考](docs/CONFIGURATION.md#网络诊断只读)。
 
 ### 自动 DNS 优选与用户态上游路由
 
 “网络诊断”页下方的“DNS 优选与用户态路由”默认关闭。点击“测速”会按固定白名单（`github.com`、`api.github.com`、`github.githubassets.com`、`avatars.githubusercontent.com`、`raw.githubusercontent.com`、`objects.githubusercontent.com`、`codeload.github.com`）分别解析系统 DNS 与 DoH 候选，并对最多 4 个去重、IPv4 优先的候选逐个做 TCP、可信 TLS 与带原目标 Host 的最小 HTTP/1.1 `HEAD /` 响应校验；只有 TLS 校验通过且在超时内收到 2xx–5xx 最终响应的候选才可用。测速缓存只在本次进程内存保留 30 分钟，不写入 `traffic.jsonl`。
 
-打开“启用 DNS 路由”后点击“应用最快 IP”，只有同时通过 TLS 与 HTTP 响应校验且未过期的目标才会进入内存路由表。代理连接原始白名单目标时改用该 IP，但仍发送原 Host/SNI 并按原主机名校验证书；被 `rewrite_host` 改写后的目标不受影响。连接失败、超时或上游 TLS/证书失败会淘汰该 IP 并透明回退一次系统 DNS；“恢复系统 DNS”只清空内存路由，不修改 Windows DNS。默认不会在启动或后台自动探测；只有显式打开“自动刷新”且代理运行时才按配置间隔刷新缓存和已应用路由。完整边界见[安全说明](docs/SECURITY.md#dns-优选与用户态上游路由dns_routing)。
+打开“启用 DNS 路由”后点击“应用最快 IP”，只有同时通过 TLS 与 HTTP 响应校验且未过期的目标才会进入内存路由表。代理连接原始白名单目标时改用该 IP，但仍发送原 Host/SNI 并按原主机名校验证书；被 `rewrite_host` 改写后的目标不受影响。连接失败、超时或上游 TLS/证书失败会淘汰该 IP 并透明回退一次系统 DNS；已应用路由超过 30 分钟验证时限后自动失效。默认不会在启动或后台自动探测；只有显式打开“自动刷新”且代理运行时才按配置间隔刷新缓存和已应用路由；刷新无可用候选、报告缺失目标或整轮失败时会撤下旧路由并显示回退事件，不把陈旧 IP 当作已验证。“恢复系统 DNS”只清空内存路由，不修改 Windows DNS。完整边界见[安全说明](docs/SECURITY.md#dns-优选与用户态上游路由dns_routing)。
 
 ## 本地源码与 GitHub 构建
 
