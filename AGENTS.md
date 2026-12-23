@@ -317,6 +317,12 @@ cargo build --release -p ds-gpui
 - 超过配置秒数内双向均无数据移动时，立即取消/丢弃中继与两侧连接；不合成 WebSocket Close 帧，不发送额外载荷，不自动重连，不把超时当成功。隧道仍只记一条 `TrafficRecord`：正常/半关闭完成记 `Forwarded`，空闲超时或其他错误记 `Failed`、status 保持 `101`，错误信息包含 `WebSocket 空闲超时`（毫秒数）；不新增握手审计字段或日志内容，原 `TrafficRecord` 格式不变。
 - 测试只能使用回环 socket 与临时目录：覆盖默认/旧配置兼容、边界校验、默认关闭时既有原始双向测试继续通过，以及开启后以非 WebSocket 帧的任意原始字节跨方向活动总时长短于/长于超时仍保持连接、停止活动后约在超时关闭、上游收到全部活动字节、统计 Failed/101/空闲超时。不得声称已做真实公网/TLS MITM 长连接或浏览器实机验证。
 
+### 6.13 HTTP/2 / HTTP/3 预研门（当前不引入）
+
+- 当前协议实现仍是 HTTP/1.1；[RFC 4.5](docs/RFC-4.5-HTTP2-HTTP3.md) 的预研结论是暂缓实现（No-Go for now）。未经新的明确需求、独立 RFC/原型与 G1 验收，不得在 `Cargo.toml` 引入 `h2`、`hyper`、`quinn`、`h3`、`h3-quinn` 或等价依赖，不得给 CA 服务端或上游客户端添加 ALPN `h2`/`h3`，不得把 HTTP/2/3 标为已实现。
+- 不透明 CONNECT 是 TCP 隧道：其中客户端到目标的 h2 仅作为原始字节透传，不是本代理解析/实现 h2；HTTP/3 使用 QUIC/UDP，不能由当前 TCP CONNECT 承载，应用也没有 UDP/MASQUE 监听。文档不得再宣称 CONNECT 天然承载 h3。
+- 若未来进入下游 h2 MITM 原型：必须默认关闭、旧配置兼容、关闭时不广告 h2、保持 h1 路径不变；先仅上游 h1，单独限制 HPACK/解压头、stream/流控/背压/并发/内存与超时，明确拒绝或实现 Extended CONNECT/WebSocket，且通过 RFC 4.5 的 G1 回环测试、依赖审计与性能/体积测量。上游 h2 连接管理器与 HTTP/3 均需另立设计门。
+
 ## 7. GPUI 界面规范
 
 - `gpui` 与 `gpui_platform` 必须保持相同版本（当前 `0.3.0`），由 `Cargo.lock` 锁定。
