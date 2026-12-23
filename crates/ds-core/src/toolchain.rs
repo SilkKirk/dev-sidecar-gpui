@@ -1618,12 +1618,14 @@ mod tests {
             .unwrap(),
             "set \"PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple/\""
         );
-        assert!(package_source_environment_snippet(
-            Tool::Git,
-            "https://registry.npmjs.org/",
-            ShellFlavor::PowerShell
-        )
-        .is_err());
+        assert!(
+            package_source_environment_snippet(
+                Tool::Git,
+                "https://registry.npmjs.org/",
+                ShellFlavor::PowerShell
+            )
+            .is_err()
+        );
         assert_eq!(ShellFlavor::PowerShell.label(), "PowerShell");
         assert_eq!(ShellFlavor::Cmd.label(), "cmd");
     }
@@ -1645,12 +1647,8 @@ mod tests {
             "https://registry.example/a\nb",
         ] {
             assert!(
-                package_source_environment_snippet(
-                    Tool::Npm,
-                    unsafe_url,
-                    ShellFlavor::PowerShell
-                )
-                .is_err(),
+                package_source_environment_snippet(Tool::Npm, unsafe_url, ShellFlavor::PowerShell)
+                    .is_err(),
                 "unsafe URL unexpectedly produced a snippet: {unsafe_url:?}"
             );
             assert!(

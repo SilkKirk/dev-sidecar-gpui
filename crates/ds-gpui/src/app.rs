@@ -12,8 +12,8 @@ use ds_core::{
     Action, AutostartPlan, CertificateAuthority, CheckStatus, Config, ConfigStore, DIAGNOSTIC_PORT,
     DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage, DiagnosticStageKind, DiagnosticsOptions,
     DnsRouter, ExitDecision, ExitGuardState, ImportFindingKind, ImportOutcome, Outcome,
-    ROUTING_TARGETS, RepairPlan, Rule, RuleAuditKind, RuleSet, RunningProxy, Stats, StatsSnapshot,
-    ShellFlavor, TargetProbeReport, Tool, ToolchainManager, ToolchainState, ToolchainStatus,
+    ROUTING_TARGETS, RepairPlan, Rule, RuleAuditKind, RuleSet, RunningProxy, ShellFlavor, Stats,
+    StatsSnapshot, TargetProbeReport, Tool, ToolchainManager, ToolchainState, ToolchainStatus,
     apply_autostart, apply_decision, apply_plan, autostart_registry, autostart_supported,
     block_after_failure, blocked_message, command_line, convert_rule_text, default_home,
     package_source_environment_snippet, plan_autostart, plan_from_finding, rule_templates,
@@ -3342,7 +3342,7 @@ impl DevSidecarApp {
                     .text_xs()
                     .text_color(rgb(MUTED))
                     .child(format!("当前配置中的包源（只读）：{observed_source}")),
-                );
+            );
         }
 
         if let Some((source_url, source_note)) = toolchain_export_source(status) {
@@ -3361,9 +3361,7 @@ impl DevSidecarApp {
                 )
                 .child(div().text_xs().text_color(rgb(MUTED)).child(source_note));
             for shell in [ShellFlavor::PowerShell, ShellFlavor::Cmd] {
-                if let Ok(snippet) =
-                    package_source_environment_snippet(tool, &source_url, shell)
-                {
+                if let Ok(snippet) = package_source_environment_snippet(tool, &source_url, shell) {
                     let source_for_copy = source_url.clone();
                     snippets = snippets.child(
                         div()
@@ -4406,9 +4404,12 @@ fn toolchain_export_source(status: &ToolchainStatus) -> Option<(String, &'static
     }
     let presets = package_source_presets(status.tool);
     let official = || {
-        presets
-            .first()
-            .map(|(_, url, _)| ((*url).to_string(), "当前未应用自定义包源，使用官方默认源片段"))
+        presets.first().map(|(_, url, _)| {
+            (
+                (*url).to_string(),
+                "当前未应用自定义包源，使用官方默认源片段",
+            )
+        })
     };
     match &status.state {
         ToolchainState::Applied => status
