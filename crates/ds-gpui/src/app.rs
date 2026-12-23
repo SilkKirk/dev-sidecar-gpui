@@ -1141,7 +1141,7 @@ impl DevSidecarApp {
         let enabled = self.config.server.stream_request_body;
         self.notice = Some(match self.store.save(&self.config) {
             Ok(()) => Notice::ok(format!(
-                "固定长度请求体流式转发已{}，下次启动生效；chunked 请求体仍走有界缓冲",
+                "请求体有界流式转发已{}，下次启动生效；固定长度与 chunked 均按有界流式处理",
                 if enabled { "开启" } else { "关闭" }
             )),
             Err(error) => Notice::error(format!("保存设置失败：{error:#}")),
@@ -2981,8 +2981,8 @@ impl DevSidecarApp {
                 cx.listener(|this, _, _, cx| this.toggle_verify_upstream(cx)),
             ))
             .child(setting_toggle_row(
-                "流式转发固定长度请求体（实验）",
-                "默认关闭。开启后，仅对已知正数 Content-Length 的转发请求按块流式上传，不再整块缓冲；仍受 max_request_body_bytes 与超时限制，不进入上游池、不自动重试。chunked 请求体继续走原有有界缓冲。运行中锁定，下次启动生效。",
+                "有界流式转发请求体（实验）",
+                "默认关闭。开启后，对将被转发的已知正数 Content-Length 或唯一精确 chunked 请求体按块流式上传，不再整块缓冲；仍受 max_request_body_bytes 与每次读写超时限制，不进入上游池、不自动重试。chunked 保留分块 framing，trailer 校验但不转发。运行中锁定，下次启动生效。",
                 self.config.server.stream_request_body,
                 running,
                 "toggle-stream-request-body",

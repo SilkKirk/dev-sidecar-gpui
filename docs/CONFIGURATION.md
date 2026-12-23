@@ -47,7 +47,7 @@
 | `default_timeout_ms` | `20000` | 上游 TCP 连接、TLS 握手、首次读取上游响应头、响应头跨首读聚合阶段后续读取的完成截止时间，以及 `stream_request_body` 开启时请求体每次读取/写入/flush 的时限（毫秒）。 |
 | `max_request_body_bytes` | `33554432` | 单请求体上限（32 MiB）。 |
 | `max_header_bytes` | `65536` | 请求头上限，以及需完整收集的转发响应头上限（64 KiB）。 |
-| `stream_request_body` | `false` | 是否对已知正数固定 `Content-Length` 的转发请求体启用有界流式上传。默认关闭；开启后仍受 `max_request_body_bytes` 与 `default_timeout_ms` 限制，不进入上游池、不重试；chunked、零长度与无体请求继续整块缓冲。需要重启代理生效。 |
+| `stream_request_body` | `false` | 是否对将被转发的正数固定 `Content-Length` 或唯一精确 `Transfer-Encoding: chunked` 请求体启用有界流式上传。默认关闭；开启后仍受 `max_request_body_bytes` 与 `default_timeout_ms` 限制，不进入上游池、不重试。chunked 流式路径保留分块 framing（trailer 不转发），零长度与无体请求仍走原有缓冲/无体路径。需要重启代理生效。 |
 
 ### `dns_routing`
 
@@ -74,14 +74,14 @@
 
 ### 请求体与 `Expect: 100-continue`
 
-`max_request_body_bytes` 限制的是解码后的请求正文字节数：带 `Content-Length` 的请求按声明长度检查；`Transfer-Encoding: chunked` 请求在解码过程中累计实际正文，超过上限立即以 400 拒绝且不会连接上游。默认 `stream_request_body = false` 时，请求体（包括 chunked 解码结果）会整块缓冲在内存中后再转发，不支持客户端 keep-alive 复用。开启可选的固定长度流式上传时见下文。
+`max_request_body_bytes` 限制的是解码后的请求正文字节数：带 `Content-Length` 的请求按声明长度检查；`Transfer-Encoding: chunked` 请求在解码过程中累计实际正文，超过上限立即以 400 拒绝且不会连接上游。默认 `stream_request_body = false` 时，请求体（包括 chunked 解码结果）会整块缓冲在内存中后再转发，不支持客户端 keep-alive 复用。开启可选的有界流式上传时见下文。
 
-- **可选固定长度流式上传（`server.stream_request_body = true`，默认关闭）**：仅对将被转发且非 WebSocket、已知正数 `Content-Length` 的请求体生效；`Content-Length > max_request_body_bytes` 或 framing 非法仍在连接上游前返回 400/Failed。代理先发送由统一头构造器生成的上游头：移除原逐跳头和原 `Content-Length`/`Transfer-Encoding`，重建单个等于声明长度的 `Content-Length`，强制上游 `Connection: close`，再应用静态 `request_headers` 编辑。随后将随请求头读到的正文前缀及后续正文按每次最多 16 KiB 从客户端流式写入上游，不整体缓冲，也不发送超过声明长度的字节。每次客户端读取、上游写入/flush 与等待响应均受 `default_timeout_ms` 限制；客户端提前 EOF/读超时/读错返回 400/Failed，上游写失败返回 502/Failed，写/flush 超时返回 504/Failed，发生正文流式错误后立即丢弃上游连接且绝不重试。流式请求始终强制上游 `Connection: close`，不取用/放回上游池，也不启用客户端 keep-alive；响应沿用既有非复用/关闭路径。`Transfer-Encoding: chunked`（含 trailer）仍走原有有界整块缓冲、解码与 `Content-Length` 重写，本首增量不流式化；`Content-Length: 0` 与无体请求同样走原路径。
+- **可选有界请求体流式上传（`server.stream_request_body = true`，默认关闭）**：对将被转发且非 WebSocket 的已知正数 `Content-Length` 请求体或唯一精确 `Transfer-Encoding: chunked` 请求体生效；`Content-Length > max_request_body_bytes`、非法/冲突 framing 仍在连接上游前返回 400/Failed。代理先发送由统一头构造器生成的上游头：移除原逐跳头和原 `Content-Length`/`Transfer-Encoding`/`Trailer`/`Expect`，定长重建单个等于声明长度的 `Content-Length`，chunked 重建唯一 `Transfer-Encoding: chunked` 且不带 CL，强制上游 `Connection: close`，再应用静态 `request_headers` 编辑。**定长流式**：随请求头读到的正文前缀及后续正文按每次最多 16 KiB 从客户端写入上游，不整体缓冲、不多发超过声明长度的字节。**chunked 流式**：长度行（含扩展）与数据块字节原样增量转发；长度行单行上限 8 KiB，数据块后必须 CRLF；向上游声明每个新块前累计解码字节数不得超过 `max_request_body_bytes`，超限返回 400/Failed 并立即丢弃上游（先前已发送块无法撤回）；零长度块后的 trailer 逐行有界读取校验（单行 8 KiB、总量 64 KiB）但不转发，由代理写空 trailer 终止段。两种路径每次客户端读取、上游写入/flush 与等待响应均受 `default_timeout_ms` 限制；客户端提前 EOF/读超时/读错/畸形分块返回 400/Failed，上游写失败返回 502/Failed，写/flush 超时返回 504/Failed，发生正文流式错误后立即丢弃上游连接且绝不重试。流式请求不取用/放回上游池，也不启用客户端 keep-alive；响应沿用既有非复用/关闭路径。`Content-Length: 0` 与无体请求仍走原路径。
 - 带 `Content-Length` 的转发请求保留原正文，并以同一长度重新生成上游 `Content-Length`；重复且冲突的 `Content-Length` 会被拒绝。
 - `Transfer-Encoding: chunked` 必须是唯一传输编码（`identity` 可忽略）。支持分块扩展（`;ext=...`，忽略内容）和 trailer 段；trailer 会被读取但不转发。分块长度行或 trailer 单行上限 8 KiB，trailer 总计上限 64 KiB，畸形长度、缺少分块末尾 CRLF、提前 EOF 都返回 400。
 - 请求同时带 `Transfer-Encoding: chunked` 与 `Content-Length`、携带多个未知/嵌套传输编码（如 `gzip, chunked`）时明确拒绝。上游发送解码后的正文，移除 `Transfer-Encoding`、`Trailer` 与 `Expect`，并改发准确的 `Content-Length`。
-- 对将被转发的非空请求（含 chunked 与固定长度流式上传），若客户端发送 `Expect: 100-continue`，代理先回复 `HTTP/1.1 100 Continue`，再读取并转发。重定向、阻断、Mock 等本地动作直接返回最终响应，不读取请求体。上游已改为立即发送缓冲正文，因此不会把 `Expect` 头转发给上游。
-- 请求方向的 `Transfer-Encoding: chunked` 会被解码并按实际字节数重写为 `Content-Length`；响应方向的 `chunked` 不重写分块，只在满足 keep-alive 条件时原样流式复制并跟踪分块边界（见下节）；无 `Content-Length`/`Transfer-Encoding` 的 close-delimited 响应在满足条件时会被重新分帧为 `chunked`，其余情况仍按关闭定界流式复制。请求与响应均未实现 gzip/deflate 自动解压；HTTPS 内的同样请求体规则仅进入按需 MITM 的流量，未命中规则的 CONNECT 隧道保持原样透传。
+- 对将被转发的非空请求（含 chunked 与固定长度流式上传），若客户端发送 `Expect: 100-continue`，代理先回复 `HTTP/1.1 100 Continue`，再读取并转发。重定向、阻断、Mock 等本地动作直接返回最终响应，不读取请求体。缓冲路径发送已解码的缓冲正文，流式路径发送增量正文；两者都不会把 `Expect` 头转发给上游。
+- 默认/缓冲路径的请求方向 `Transfer-Encoding: chunked` 会被解码并按实际字节数重写为 `Content-Length`；`stream_request_body = true` 时 chunked 流式路径改为保留分块 framing 向上游发送 `Transfer-Encoding: chunked`（trailer 字段不转发）；响应方向的 `chunked` 不重写分块，只在满足 keep-alive 条件时原样流式复制并跟踪分块边界（见下节）；无 `Content-Length`/`Transfer-Encoding` 的 close-delimited 响应在满足条件时会被重新分帧为 `chunked`，其余情况仍按关闭定界流式复制。请求与响应均未实现 gzip/deflate 自动解压；HTTPS 内的同样请求体规则仅进入按需 MITM 的流量，未命中规则的 CONNECT 隧道保持原样透传。
 
 ### WebSocket 升级（HTTP/1.1 Upgrade）
 
@@ -336,7 +336,7 @@ TCP 连接到改写后的 `host:port`，Host 头随之改写，出站 TLS 使用
 - 请求：`Host`、`Content-Length`、`Transfer-Encoding`、`Connection`、`Proxy-Connection`、`Proxy-Authorization`、`Proxy-Authenticate`、`Keep-Alive`、`TE`、`Trailer`、`Upgrade`、`Expect`、`HTTP2-Settings`、`Content-Encoding`、`Sec-WebSocket-Key`、`Sec-WebSocket-Version`、`Sec-WebSocket-Protocol`、`Sec-WebSocket-Extensions`、`Sec-WebSocket-Accept`。
 - 响应：`Content-Length`、`Transfer-Encoding`、`Connection`、`Proxy-Connection`、`Proxy-Authorization`、`Proxy-Authenticate`、`Keep-Alive`、`TE`、`Trailer`、`Upgrade`、`HTTP2-Settings`、`Content-Encoding`、`Sec-WebSocket-Accept`、`Sec-WebSocket-Protocol`、`Sec-WebSocket-Extensions`、`Sec-WebSocket-Key`、`Sec-WebSocket-Version`。
 
-请求头编辑发生在剥离客户端逐跳头/`Expect`、完成 chunked 解码并重写 `Content-Length` 之后；即使设置 `Connection` 为自定义值也已被校验阻止，上游 `Connection` 由客户端复用/上游 keep-alive 规则决定（符合条件时 `keep-alive`，其余 `close`）。响应编辑只有在收到完整上游响应头后才进行，保留原始状态行、其余未修改头与 `Content-Length`/`Transfer-Encoding` 帧边界；正文仍按原流程流式复制，不会为头改写而整体缓冲。启用响应头编辑时，若上游响应头超过 `max_header_bytes` 或在完成前关闭，则记录失败并返回 502。对符合客户端复用条件的非 WebSocket 转发，即使没有响应头编辑，也会在相同 max_header_bytes 上限内跨首读聚合完整响应头（见前文）；正文前缀继续流式转发，聚合失败按 502/504 Failed 处理。
+请求头编辑发生在剥离客户端逐跳头/`Expect`、完成 chunked 解码并重写 `Content-Length`（流式路径则按前文重建 framing）之后；即使设置 `Connection` 为自定义值也已被校验阻止，上游 `Connection` 由客户端复用/上游 keep-alive 规则决定（符合条件时 `keep-alive`，其余 `close`）。响应编辑只有在收到完整上游响应头后才进行，保留原始状态行、其余未修改头与 `Content-Length`/`Transfer-Encoding` 帧边界；正文仍按原流程流式复制，不会为头改写而整体缓冲。启用响应头编辑时，若上游响应头超过 `max_header_bytes` 或在完成前关闭，则记录失败并返回 502。对符合客户端复用条件的非 WebSocket 转发，即使没有响应头编辑，也会在相同 max_header_bytes 上限内跨首读聚合完整响应头（见前文）；正文前缀继续流式转发，聚合失败按 502/504 Failed 处理。
 
 ### `block`
 
