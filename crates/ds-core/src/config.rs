@@ -311,9 +311,8 @@ impl ConfigStore {
         if path.exists() {
             // Keep the last complete file for manual rollback; the actual
             // replacement is still a same-directory temp file + rename.
-            fs::copy(&path, self.backup_path()).with_context(|| {
-                format!("无法备份当前配置到 {}", self.backup_path().display())
-            })?;
+            fs::copy(&path, self.backup_path())
+                .with_context(|| format!("无法备份当前配置到 {}", self.backup_path().display()))?;
         }
         let temp = self
             .home
@@ -484,7 +483,8 @@ mod tests {
         store.save(&config).unwrap();
 
         let current = parse_config_text(&fs::read_to_string(store.config_path()).unwrap()).unwrap();
-        let previous = parse_config_text(&fs::read_to_string(store.backup_path()).unwrap()).unwrap();
+        let previous =
+            parse_config_text(&fs::read_to_string(store.backup_path()).unwrap()).unwrap();
         assert_eq!(current.server.port, 31183);
         assert_eq!(previous.server.port, 31182);
         assert!(fs::read_dir(&home).unwrap().all(|entry| {
@@ -510,10 +510,7 @@ mod tests {
             ..Config::default()
         };
         assert!(store.save(&config).is_err());
-        assert_eq!(
-            fs::read(store.config_path()).unwrap(),
-            original.as_slice()
-        );
+        assert_eq!(fs::read(store.config_path()).unwrap(), original.as_slice());
         assert!(!store.backup_path().exists());
         let _ = fs::remove_dir_all(home);
     }
