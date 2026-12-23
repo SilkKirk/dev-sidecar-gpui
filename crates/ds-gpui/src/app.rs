@@ -178,6 +178,27 @@ impl DevSidecarApp {
             Err(error) => (None, Some(format!("{error:#}"))),
         };
         let system_status = system_proxy::status();
+        let system_proxy_recovery = match system_proxy::recoverable_ownership(&home) {
+            Ok(Some(record)) => {
+                system_proxy_owned.store(true, Ordering::SeqCst);
+                Some(format!(
+                    "检测到上次运行遗留的系统代理设置 {}，当前仍指向本应用。请到“系统与设置”页点击“恢复直连”，或正常退出以尝试恢复。",
+                    record.endpoint
+                ))
+            }
+            Ok(None) => None,
+            Err(error) => Some(format!(
+                "系统代理归属记录异常，无法确认上次设置是否仍生效：{error:#}。请检查“系统与设置”页和系统代理状态。"
+            )),
+        };
+        if let Some(recovery_message) = system_proxy_recovery {
+            notice = Some(match notice {
+                Some(existing) if existing.error => {
+                    Notice::error(format!("{}；{recovery_message}", existing.text))
+                }
+                _ => Notice::error(recovery_message),
+            });
+        }
         let toolchain = ToolchainManager::new(home.clone());
         let toolchain_statuses = toolchain.inspect_all();
         let diagnostics_slot: Arc<Mutex<Option<DiagnosticReport>>> = Arc::new(Mutex::new(None));
@@ -289,7 +310,7 @@ impl DevSidecarApp {
         let (_, tool_errors) = self.clear_applied_toolchain_proxies();
         reasons.extend(tool_errors);
         if self.system_proxy_owned.load(Ordering::SeqCst)
-            && let Err(error) = system_proxy::disable()
+            && let Err(error) = system_proxy::disable_owned(&self.home)
         {
             reasons.push(format!("恢复系统代理失败：{error:#}"));
         } else {
@@ -402,7 +423,11 @@ impl DevSidecarApp {
                 self.notice = Some(Notice::ok(format!("代理已启动，监听 {addr}")));
                 if self.config.system_proxy.auto_enable {
                     let client_addr = self.config.server.client_address();
-                    match system_proxy::enable(&client_addr, &self.config.system_proxy.bypass) {
+                    match system_proxy::enable_owned(
+                        &self.home,
+                        &client_addr,
+                        &self.config.system_proxy.bypass,
+                    ) {
                         Ok(()) => {
                             self.system_proxy_owned.store(true, Ordering::SeqCst);
                             self.notice = Some(Notice::ok(format!(
@@ -410,6 +435,13 @@ impl DevSidecarApp {
                             )));
                         }
                         Err(error) => {
+                            if system_proxy::recoverable_ownership(&self.home)
+                                .ok()
+                                .flatten()
+                                .is_some()
+                            {
+                                self.system_proxy_owned.store(true, Ordering::SeqCst);
+                            }
                             self.notice = Some(Notice::error(format!(
                                 "代理已启动，但设置系统代理失败：{error:#}"
                             )));
@@ -768,12 +800,19 @@ impl DevSidecarApp {
             return;
         }
         let address = self.config.server.client_address();
-        match system_proxy::enable(&address, &self.config.system_proxy.bypass) {
+        match system_proxy::enable_owned(&self.home, &address, &self.config.system_proxy.bypass) {
             Ok(()) => {
                 self.system_proxy_owned.store(true, Ordering::SeqCst);
                 self.notice = Some(Notice::ok(format!("系统代理已设为 {address}")));
             }
             Err(error) => {
+                if system_proxy::recoverable_ownership(&self.home)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    self.system_proxy_owned.store(true, Ordering::SeqCst);
+                }
                 self.notice = Some(Notice::error(format!("设置系统代理失败：{error:#}")));
             }
         }
@@ -782,7 +821,7 @@ impl DevSidecarApp {
     }
 
     fn disable_system_proxy(&mut self, cx: &mut Context<Self>) {
-        match system_proxy::disable() {
+        match system_proxy::disable_owned(&self.home) {
             Ok(()) => {
                 self.system_proxy_owned.store(false, Ordering::SeqCst);
                 self.notice = Some(Notice::ok("已关闭当前用户的系统代理"));
@@ -4668,7 +4707,7 @@ impl Drop for DevSidecarApp {
             let _ = self.running.take().map(RunningProxy::stop);
         }
         if self.system_proxy_owned.swap(false, Ordering::SeqCst) {
-            let _ = system_proxy::disable();
+            let _ = system_proxy::disable_owned(&self.home);
         }
     }
 }
