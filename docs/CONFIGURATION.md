@@ -12,6 +12,8 @@
 │  └─ root-ca.key        # 根证书私钥（PEM，仅本机）
 ├─ logs\
 │  └─ traffic.jsonl      # 每次请求一行 JSON
+├─ system_proxy\
+│  └─ ownership.json     # 应用写入的系统代理归属记录（仅应用后存在）
 └─ toolchain\
    ├─ git.json           # Git 配置的应用前快照（仅应用后存在）
    ├─ npm.json           # npm 配置的应用前快照
@@ -148,6 +150,9 @@
 |---|---|---|
 | `auto_enable` | `true` | 启动代理成功后自动设置当前用户系统代理。关闭时可在“系统与设置”页手动设置。 |
 | `bypass` | `["localhost", "127.*", "10.*", "172.16.*", "192.168.*", "<local>"]` | 系统代理绕过项；Windows 用 `;` 写入 `ProxyOverride`，macOS 传给 `-setproxybypassdomains`，GNOME 仅在非空时写入 `ignore-hosts`。各平台原生绕过语法不同，Windows 风格条目不保证在其他平台生效。 |
+
+应用设置系统代理前会在 `<数据目录>/system_proxy/ownership.json` 写入版本 1 的归属记录（只保存 endpoint，不含凭据），关闭成功后才删除。启动时只有当前系统状态仍启用并指向该 endpoint 才认作可恢复遗留并提示；没有记录、记录损坏或当前值为其他代理时不会静默覆盖。该记录用于识别本应用遗留，不是应用前的原始代理配置快照，也不会自动恢复原代理地址或绕过列表。
+
 跨平台后端（阶段 5.1 首增量）：
 
 - **Windows** 保持当前实现：通过 HKCU `Internet Settings` 写入 `ProxyEnable`、`ProxyServer`、可选 `ProxyOverride`（`bypass` 用 `;` 连接）并调用 WinINet 通知刷新。
