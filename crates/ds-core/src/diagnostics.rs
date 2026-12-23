@@ -668,7 +668,11 @@ fn summarize_candidate_checks(checks: &[CandidateCheck]) -> (DiagnosticStage, Di
                 total
             ),
             detail.clone(),
-            tls_passed.iter().filter_map(|check| check.tls.latency_ms).min(),
+            tls_passed
+                .iter()
+                .filter_map(|check| check.tls.latency_ms)
+                .min()
+                .unwrap_or(0),
         )
     };
     let http_passed = checks
@@ -687,7 +691,8 @@ fn summarize_candidate_checks(checks: &[CandidateCheck]) -> (DiagnosticStage, Di
             http_passed
                 .iter()
                 .filter_map(|check| check.http.latency_ms)
-                .min(),
+                .min()
+                .unwrap_or(0),
         )
     } else if checks
         .iter()
