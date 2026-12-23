@@ -9,6 +9,7 @@ pub mod config;
 pub mod diagnostics;
 pub mod dns_routing;
 pub mod exit_guard;
+pub mod pac;
 pub mod proxy;
 pub mod rule_audit;
 pub mod rule_import;
@@ -42,6 +43,7 @@ pub use exit_guard::{
     ExitDecision, ExitGuardState, OwnedResource, RecoveryOutcome, apply_decision,
     block_after_failure, blocked_message, evaluate_recovery,
 };
+pub use pac::{PacPreview, generate_pac_preview};
 pub use proxy::RunningProxy;
 pub use rule_import::{
     ImportFinding, ImportFindingKind, ImportOutcome, MAX_IMPORT_BYTES, MAX_IMPORT_RULES,
