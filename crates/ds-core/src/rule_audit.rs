@@ -122,14 +122,11 @@ impl HostSet {
             (HostSet::Glob(g), HostSet::Literal(l)) | (HostSet::Literal(l), HostSet::Glob(g)) => {
                 glob_matches_literal(g, l)
             }
-            (HostSet::Glob(a), HostSet::Glob(b)) => {
-                // Two globs with the same literal suffix can match the same host
-                // (e.g. `*.example.com` and `api.example.com`); a shared exact
-                // suffix is concrete evidence of a non-empty intersection.
-                let suffix = |s: &str| s.rsplit('*').next().unwrap_or("").to_string();
-                let (sa, sb) = (suffix(a), suffix(b));
-                !sa.is_empty() && sa == sb
-            }
+            // Two anchored wildcard patterns are languages, not literal
+            // examples. A shared suffix alone (for example `a*.example.com`
+            // and `b*.example.com`) does not prove a common member. Stay
+            // conservative until a real language-intersection test exists.
+            (HostSet::Glob(_), HostSet::Glob(_)) => false,
             (HostSet::Unknown(_), _) | (_, HostSet::Unknown(_)) => false,
         }
     }
@@ -411,5 +408,19 @@ mod tests {
     fn path_over_the_limit_is_unknown() {
         let long = "a".repeat(super::MAX_PATH_PATTERN_LEN + 1);
         assert_eq!(parse_path(&long), PathSet::Unknown(long));
+    }
+
+    #[test]
+    fn anchored_globs_with_different_prefixes_are_not_proven_to_intersect() {
+        let a = parse_host("a*.example.com");
+        let b = parse_host("b*.example.com");
+        assert!(!a.provably_intersects(&b));
+        assert_eq!(
+            compare_rules(
+                &rule("a", "a*.example.com", "/api"),
+                &rule("b", "b*.example.com", "/api")
+            ),
+            OverlapVerdict::NoFinding
+        );
     }
 }

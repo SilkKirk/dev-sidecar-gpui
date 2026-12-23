@@ -2504,8 +2504,9 @@ impl DevSidecarApp {
         }
 
         if let Ok(set) = RuleSet::compile(&rules) {
-            let findings = set.audit();
-            if !findings.is_empty() {
+            let report = set.audit_report();
+            let findings = &report.findings;
+            if !findings.is_empty() || !report.is_complete() {
                 let security_count = findings
                     .iter()
                     .filter(|finding| finding.kind.is_security())
@@ -2541,7 +2542,9 @@ impl DevSidecarApp {
                                 format!(
                                     "{} 条提示{}",
                                     findings.len(),
-                                    if security_count > 0 {
+                                    if !report.is_complete() {
+                                        " · 结果不完整".to_string()
+                                    } else if security_count > 0 {
                                         format!(" · {security_count} 条安全风险")
                                     } else {
                                         String::new()
@@ -2557,7 +2560,22 @@ impl DevSidecarApp {
                             .text_color(rgb(MUTED))
                             .child("只读检查，不会修改规则、启用状态或代理行为。提示仅帮助发现常见配置风险，不代表穷尽审计。"),
                     );
-                for finding in &findings {
+                if !report.is_complete() {
+                    panel = panel.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(WARN))
+                            .child(format!(
+                                "审计预算已耗尽：启用 {} 条，已进入成对分析 {} 条，已比较 {} 对（上限 {} 条规则 / {} 对）。剩余组合未检查，不能把“无提示”视为无风险。",
+                                report.enabled_rules,
+                                report.rules_considered,
+                                report.pairs_examined,
+                                ds_core::rule_audit::MAX_AUDIT_RULES,
+                                ds_core::rule_audit::MAX_AUDIT_PAIRS,
+                            )),
+                    );
+                }
+                for finding in findings {
                     let (finding_fg, finding_bg) = match finding.kind {
                         RuleAuditKind::Shadowed
                         | RuleAuditKind::PartialOverlap

@@ -158,6 +158,27 @@ pub struct RuleAuditFinding {
     pub message: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleAuditReport {
+    pub findings: Vec<RuleAuditFinding>,
+    /// Number of enabled rules in the supplied set.
+    pub enabled_rules: usize,
+    /// Enabled rules included in pairwise overlap analysis (capped by MAX_AUDIT_RULES).
+    pub rules_considered: usize,
+    /// Ordered rule pairs actually compared (capped by MAX_AUDIT_PAIRS).
+    pub pairs_examined: usize,
+    pub truncated_by_rules: bool,
+    pub truncated_by_pairs: bool,
+}
+
+impl RuleAuditReport {
+    /// False when the budget stopped before every pairwise comparison. A report
+    /// without findings is not proof of safety unless this returns true.
+    pub fn is_complete(&self) -> bool {
+        !self.truncated_by_rules && !self.truncated_by_pairs
+    }
+}
+
 impl Action {
     pub fn label(&self) -> &'static str {
         match self {
@@ -644,12 +665,26 @@ impl RuleSet {
     /// earlier enabled rule with the same host pattern and path scope. It does not
     /// execute traffic, rewrite rules, or attempt general regex inclusion proofs.
     pub fn audit(&self) -> Vec<RuleAuditFinding> {
+        self.audit_report().findings
+    }
+
+    /// Audit with explicit work-budget metadata. Callers must surface
+    /// `is_complete() == false`; a truncated report is not a clean audit.
+    pub fn audit_report(&self) -> RuleAuditReport {
+        let enabled_rules = self.rules.iter().filter(|item| item.rule.enabled).count();
         let mut findings = Vec::new();
         let mut pairs = 0usize;
+        let mut rules_considered = 0usize;
+        let mut truncated_by_pairs = false;
         for (index, compiled) in self.rules.iter().enumerate() {
             let rule = &compiled.rule;
             if !rule.enabled {
                 continue;
+            }
+            let include_pairs = !truncated_by_pairs
+                && rules_considered < crate::rule_audit::MAX_AUDIT_RULES;
+            if include_pairs {
+                rules_considered += 1;
             }
 
             if rule.action.needs_interception() && is_catch_all_host_pattern(&rule.host) {
@@ -710,10 +745,15 @@ impl RuleSet {
                 });
             }
 
+            if !include_pairs {
+                continue;
+            }
             // Conservative overlap/reachability analysis over earlier enabled
-            // rules. Bounded by MAX_AUDIT_PAIRS to keep the UI responsive.
+            // rules. Bounded by MAX_AUDIT_RULES and MAX_AUDIT_PAIRS to keep the
+            // UI responsive; any truncation is reported to the caller.
             for earlier in self.rules[..index].iter().filter(|item| item.rule.enabled) {
                 if pairs >= crate::rule_audit::MAX_AUDIT_PAIRS {
+                    truncated_by_pairs = true;
                     break;
                 }
                 pairs += 1;
@@ -750,7 +790,14 @@ impl RuleSet {
                 }
             }
         }
-        findings
+        RuleAuditReport {
+            findings,
+            enabled_rules,
+            rules_considered,
+            pairs_examined: pairs,
+            truncated_by_rules: enabled_rules > crate::rule_audit::MAX_AUDIT_RULES,
+            truncated_by_pairs,
+        }
     }
 }
 
@@ -1648,5 +1695,62 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn audit_report_shows_work_budgets_and_completeness() {
+        let small = RuleSet::compile(&[
+            sample_rule("one", "one.test", ".*", Action::Pass),
+            sample_rule("two", "two.test", ".*", Action::Pass),
+        ])
+        .unwrap();
+        let report = small.audit_report();
+        assert_eq!(report.enabled_rules, 2);
+        assert_eq!(report.rules_considered, 2);
+        assert_eq!(report.pairs_examined, 1);
+        assert!(report.is_complete());
+        assert!(report.findings.is_empty());
+
+        let rules = (0..=crate::rule_audit::MAX_AUDIT_RULES)
+            .map(|index| {
+                sample_rule(
+                    &format!("rule-{index}"),
+                    &format!("host-{index}.test"),
+                    ".*",
+                    Action::Pass,
+                )
+            })
+            .collect::<Vec<_>>();
+        let large = RuleSet::compile(&rules).unwrap();
+        let report = large.audit_report();
+        assert_eq!(report.enabled_rules, crate::rule_audit::MAX_AUDIT_RULES + 1);
+        assert!(report.rules_considered < report.enabled_rules);
+        assert!(report.rules_considered > 0);
+        assert_eq!(report.pairs_examined, crate::rule_audit::MAX_AUDIT_PAIRS);
+        assert!(report.truncated_by_rules);
+        assert!(report.truncated_by_pairs);
+        assert!(!report.is_complete());
+        assert!(report.findings.is_empty());
+        assert!(large.audit().is_empty());
+
+        let medium = RuleSet::compile(
+            &(0..160)
+                .map(|index| {
+                    sample_rule(
+                        &format!("medium-{index}"),
+                        &format!("medium-{index}.test"),
+                        ".*",
+                        Action::Pass,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let report = medium.audit_report();
+        assert_eq!(report.pairs_examined, crate::rule_audit::MAX_AUDIT_PAIRS);
+        assert!(!report.truncated_by_rules);
+        assert!(report.truncated_by_pairs);
+        assert!(!report.is_complete());
+        assert!(report.rules_considered < report.enabled_rules);
     }
 }
