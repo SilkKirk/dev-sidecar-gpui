@@ -178,7 +178,7 @@ cargo build --release -p ds-gpui
   调试测试线程误报 `stack limit reached`。移除 pin 前必须以 CI Windows 实测证明可放宽。
 - 新增配置字段必须有默认值、校验、文档（`docs/CONFIGURATION.md`）和至少一个测试。
 - 只接受当前 `CONFIG_VERSION`（1）；未知版本明确拒绝，不得静默按旧 schema 加载。
-- `ConfigStore::save` 必须先校验、备份当前完整文件到 `config.json5.bak`、写同目录临时文件并同步后重命名替换；失败不得截断原文件。写入失败必须返回错误，不能只更新内存状态假装保存成功。
+- `ConfigStore::save` 必须先校验、备份当前完整文件到 `config.json5.bak`、写同目录临时文件并同步后重命名替换；失败不得截断原文件。UI 修改保存失败必须回滚对应内存开关/端口/规则并重载旧规则；写入失败必须返回错误，不能只更新内存状态假装保存成功。
 
 ### 6.2 规则（`rules.rs`）
 
