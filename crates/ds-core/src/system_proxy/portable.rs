@@ -173,6 +173,7 @@ mod gnome {
             Ok(supported_status(true, server))
         }
 
+        #[cfg(target_os = "linux")]
         pub(super) fn status(&self) -> SystemProxyStatus {
             self.read_status()
                 .unwrap_or_else(|_| supported_status(false, None))
@@ -324,6 +325,7 @@ mod macos {
             Ok(supported_status(false, None))
         }
 
+        #[cfg(target_os = "macos")]
         pub(super) fn status(&self) -> SystemProxyStatus {
             self.read_status()
                 .unwrap_or_else(|_| supported_status(false, None))
@@ -353,10 +355,10 @@ mod macos {
             let mut first_error = None;
             for service in &services {
                 for state_command in ["-setwebproxystate", "-setsecurewebproxystate"] {
-                    if let Err(error) = self.run(&[state_command, service, "off"]) {
-                        if first_error.is_none() {
-                            first_error = Some(error);
-                        }
+                    if let Err(error) = self.run(&[state_command, service, "off"])
+                        && first_error.is_none()
+                    {
+                        first_error = Some(error);
                     }
                 }
             }
