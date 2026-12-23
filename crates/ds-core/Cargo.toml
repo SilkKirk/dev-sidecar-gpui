@@ -8,7 +8,9 @@ description = "Proxy, rules and certificate core for the Rust + GPUI rewrite of 
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# Preserve JSON object order for user-facing rule-import results independently
+# of which other workspace members happen to enable the feature.
+serde_json = { workspace = true, features = ["preserve_order"] }
 json5.workspace = true
 # json5 0.4 uses pest. pest 2.9.1+ added a native stack guard that falsely
 # reports "stack limit reached" on Windows debug test threads, so keep the
