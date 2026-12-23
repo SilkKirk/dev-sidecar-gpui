@@ -56,7 +56,8 @@ pub use rule_import::{
 };
 pub use rule_repair::{RepairKind, RepairPlan, apply_plan, plan_from_finding, undo_plan};
 pub use rules::{
-    Action, Rule, RuleAuditFinding, RuleAuditKind, RuleSet, RuleTemplate, rule_templates,
+    Action, Rule, RuleAuditFinding, RuleAuditKind, RuleAuditReport, RuleSet, RuleTemplate,
+    rule_templates,
 };
 pub use stats::{Outcome, Stats, StatsSnapshot, TrafficRecord};
 pub use toolchain::{
