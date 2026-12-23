@@ -34,9 +34,14 @@ pub struct PacPreview {
 /// address. It is restricted to ASCII host/port characters so it cannot break
 /// the generated JavaScript string or PAC result grammar.
 pub fn generate_pac_preview(rules: &[Rule], proxy_endpoint: &str) -> Result<PacPreview> {
-    let endpoint = proxy_endpoint.trim();
-    if endpoint.is_empty() || endpoint.len() > 255 {
-        bail!("PAC 代理地址不能为空且长度不能超过 255 字节");
+    let endpoint = proxy_endpoint;
+    if endpoint.is_empty()
+        || endpoint.len() > 255
+        || endpoint
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        bail!("PAC 代理地址不能为空、不能含空白/控制字符且长度不能超过 255 字节");
     }
     if !endpoint.bytes().all(|byte| {
         byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'.' | b'[' | b']' | b'-')
