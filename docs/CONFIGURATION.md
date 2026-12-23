@@ -48,6 +48,7 @@
 | `max_request_body_bytes` | `33554432` | 单请求体上限（32 MiB）。 |
 | `max_header_bytes` | `65536` | 请求头上限，以及需完整收集的转发响应头上限（64 KiB）。 |
 | `stream_request_body` | `false` | 是否对将被转发的正数固定 `Content-Length` 或唯一精确 `Transfer-Encoding: chunked` 请求体启用有界流式上传。默认关闭；开启后仍受 `max_request_body_bytes` 与 `default_timeout_ms` 限制，不进入上游池、不重试。chunked 流式路径保留分块 framing（trailer 不转发），零长度与无体请求仍走原有缓冲/无体路径。需要重启代理生效。 |
+| `websocket_idle_timeout_secs` | `0` | 已确认 WebSocket `101` 隧道的可选空闲超时（秒）。`0` 关闭并保持既有无限长原始双向复制；`1..=3600` 开启，双向均无原始字节活动达到该秒数后关闭隧道并记 Failed/101。不解析帧、不按总寿命截断、不合成 Close 帧；仅配置文件设置，重启生效。 |
 
 ### `dns_routing`
 
@@ -85,7 +86,7 @@
 
 ### WebSocket 升级（HTTP/1.1 Upgrade）
 
-没有新增配置字段。该行为适用于会被转发的 `ws://` 请求，以及进入按需 MITM 的 HTTPS 连接内层 HTTP/1.1 请求（`server.intercept = true` 且主机命中启用的非 `pass` 规则）；未命中规则的外层 CONNECT 本来就是不透明双向隧道，自然可承载 `wss://`。Redirect/Block/Mock 等本地动作仍在读取升级前直接返回自身响应，不建立上游隧道。
+该行为适用于会被转发的 `ws://` 请求，以及进入按需 MITM 的 HTTPS 连接内层 HTTP/1.1 请求（`server.intercept = true` 且主机命中启用的非 `pass` 规则）；未命中规则的外层 CONNECT 本来就是不透明双向隧道，自然可承载 `wss://`。Redirect/Block/Mock 等本地动作仍在读取升级前直接返回自身响应，不建立上游隧道。可选 `server.websocket_idle_timeout_secs` 默认 `0` 关闭；仅对确认的 `101` WebSocket 隧道生效，详见下文。
 
 满足以下全部条件才识别为标准 WebSocket 升级，否则沿用普通请求处理并移除 `Connection`/`Upgrade` 等逐跳头：
 
@@ -96,10 +97,10 @@
 启用后，上游请求由代理重新生成 `Connection: Upgrade` 与 `Upgrade: websocket`；`Host` 指向改写后的目标，保留 `Sec-WebSocket-Key`、`Sec-WebSocket-Version`、`Sec-WebSocket-Protocol`、`Sec-WebSocket-Extensions` 等握手头，`rewrite_host.request_headers` 仍可设置/删除非受保护头。代理不解析或改写 WebSocket 帧、掩码、压缩扩展或关闭握手；`permessage-deflate` 等协商后的扩展按原始字节端到端传递。
 
 - 请求头结束后若客户端已经附带后续字节（例如提前发送的帧），在等待上游响应前原样转发给上游；`read_head` 的多余缓冲不会丢失。
-- 上游状态为 `101 Switching Protocols` 时，将响应头（若规则配置 `response_headers`，先按同一受保护头规则编辑）和已经读取到的响应缓冲字节写给客户端，随后客户端与上游之间执行 `copy_bidirectional` 原始字节转发，直到任一侧 EOF 或出错。`Connection`、`Upgrade` 与全部 `Sec-WebSocket-*` 握手头列为受保护头，头编辑不能破坏升级语义。
+- 上游状态为 `101 Switching Protocols` 时，将响应头（若规则配置 `response_headers`，先按同一受保护头规则编辑）和已经读取到的响应缓冲字节写给客户端，随后客户端与上游之间进行原始字节双向转发，直到任一侧 EOF、出错或（仅当开启 `websocket_idle_timeout_secs > 0`）双向空闲超时。默认 `0` 使用 `copy_bidirectional`；开启时使用不解析帧的原始双向中继。`Connection`、`Upgrade` 与全部 `Sec-WebSocket-*` 握手头列为受保护头，头编辑不能破坏升级语义。
 - 上游返回任何非 101 状态（如 403）时，不进入隧道，按普通的一次性 HTTP 响应把完整结果返回客户端；连接仍按 `Connection: close` 结束。
-- `default_timeout_ms` 仍约束 TCP 连接、TLS 握手与首次读取上游响应；升级为 101 后隧道是长连接，不再受该读超时或 `max_request_body_bytes` 限制。停止代理/退出应用会关闭运行时与连接（短 grace period），不保证发送 WebSocket Close 帧。隧道期间不解析业务流量，也不写请求/响应内容日志；隧道结束时只记录一条 `TrafficRecord`，状态为 101、结果 `Forwarded`，字节数包含已写的握手/缓冲与双向隧道字节。
-- 不支持 HTTP/2 Extended CONNECT、非 HTTP/1.1 的升级、`h2c` 等其他 Upgrade 协议，也不对 WebSocket 消息做内容过滤、空闲超时或重连。
+- `default_timeout_ms` 仍约束 TCP 连接、TLS 握手与首次读取上游响应；升级为 101 后默认隧道是不受该读超时或 `max_request_body_bytes` 限制的长连接。显式设置 `server.websocket_idle_timeout_secs` 为 `1..=3600` 时，只有双向均无任何原始字节移动达到该秒数才关闭；任一方向的数据（包括任意非帧字节或控制帧）都会重置共享空闲期限，活动中的长连接不按总寿命截断。超时不发送 WebSocket Close 帧、不自动重连；停止代理/退出应用仍会关闭运行时与连接（短 grace period）。隧道期间不解析业务流量，也不写请求/响应内容日志；正常/半关闭完成只记一条 `TrafficRecord`（状态 101、`Forwarded`，字节数包含握手/缓冲与双向隧道字节），空闲超时或中断记 `Failed`/101，错误信息含 `WebSocket 空闲超时`。
+- 不支持 HTTP/2 Extended CONNECT、非 HTTP/1.1 的升级、`h2c` 等其他 Upgrade 协议，也不对 WebSocket 消息做内容过滤、消息大小/速率限制或自动重连。空闲超时仅检查原始字节活动，不解析帧、不识别 ping/pong 或关闭握手；不新增握手审计字段。
 
 ### 客户端 keep-alive（本地响应、定长、chunked 与 close-delimited 重分帧转发响应）
 

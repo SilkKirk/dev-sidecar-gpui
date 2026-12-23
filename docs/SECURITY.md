@@ -124,8 +124,9 @@ Windows 上应用通过 HKCU `Internet Settings` 写入 `ProxyEnable`、`ProxySe
 
 - 仅对满足严格条件的转发请求开启：`GET`、无请求体帧头、`Connection` token 含 `Upgrade`、只有一个 `Upgrade: websocket`。全 `Sec-WebSocket-*` 握手头与 `Connection`/`Upgrade` 一样禁止由 `request_headers`/`response_headers` 静态编辑覆盖，避免握手被配置意外破坏或降级。非标准/未知 Upgrade 不被当作 WebSocket，按普通请求剥离逐跳头处理。
 - 代理重建去往上游的 `Host`、`Connection: Upgrade` 与 `Upgrade: websocket`；保留客户端的 `Sec-WebSocket-Key`/`Version`/`Protocol`/`Extensions` 与任何头过滤后的普通头。上游仍按当前规则做 TLS 证书校验；命中 `rewrite_host.insecure` 时仍沿用该规则的已知风险。
-- 只有上游返回 `101 Switching Protocols` 才进入原始双向复制；其他状态作为普通响应返回并关闭。101 后代理不再解析帧、不验证 WebSocket 掩码/消息、不做内容过滤、不提供空闲超时或消息大小限制；双方可传递任意原始字节，带宽/长连接由 TCP 与客户端/上游自行管理。这意味着接受升级的上游可在该连接上持续交换数据，策略控制和日志可观测性下降（仅记录单条 101 流量摘要）。
+- 只有上游返回 `101 Switching Protocols` 才进入原始双向字节转发；其他状态作为普通响应返回并关闭。101 后代理不再解析帧、不验证 WebSocket 掩码/消息、不做内容过滤、不提供消息大小/速率限制；默认 `server.websocket_idle_timeout_secs = 0` 关闭空闲超时并保持既有 `copy_bidirectional` 行为。双方可传递任意原始字节，带宽/长连接由 TCP 与客户端/上游自行管理；仅记录单条 101 流量摘要。
 - 初始 `read_head` 剩余字节和客户端在等待响应前发送的数据会先转发给上游，随后才等待响应；这些字节与隧道双向字节可能包含任意应用数据，不会写入日志。隧道较长且跨代理停止时，运行时的短 grace period 会终止任务，不保证发送 WebSocket Close 帧，客户端应实现重连。
+- 可选空闲超时（`server.websocket_idle_timeout_secs`，默认 `0` 关闭；合法 `0` 或 `1..=3600` 秒，旧配置兼容，重启生效）只作用于确认的 WebSocket `101` 隧道，不作用于不透明 CONNECT 或普通响应。开启后使用原始字节双向中继：任一方向成功读取/写入任意原始字节（不解析 ping/pong、opcode、掩码或消息）都重置共享空闲期限，活动中的长连接不按总寿命截断；每方向读取缓冲最多 16 KiB，正常 EOF 沿用半关闭语义。双向均无字节移动达到配置秒数时取消中继并关闭两侧，不合成 WebSocket Close 帧、不发送额外数据、不自动重连；统计仍为单条 `TrafficRecord`，记 `Failed`/status 101 且错误信息含 `WebSocket 空闲超时`。它只限制可观测的传输层空闲，不是内容检查、协议级限流或握手审计；未新增 TrafficRecord 字段/握手元数据。
 - 尚不支持 HTTP/2 Extended CONNECT、其他 Upgrade 协议、帧级访问控制、压缩/掩码策略检查或 WebSocket 专用错误响应；不要将未加密的 `ws://` 用于敏感数据，`wss://` 的端到端 TLS 在按需 MITM 场景下由本地 CA 终止并需要信任。
 
 ## 配置与规则的安全边界
