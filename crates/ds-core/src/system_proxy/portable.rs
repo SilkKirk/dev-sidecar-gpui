@@ -1,0 +1,755 @@
+//! Non-Windows system proxy command backends.
+//!
+//! These backends never use a shell: every command is an argument array through
+//! `CommandRunner`. Unit tests use an in-memory fake runner only. The real
+//! runner is compiled only for macOS/Linux and is not exercised by CI.
+
+use anyhow::{Context, Result, bail};
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+use super::SystemProxyStatus;
+
+#[derive(Debug, Clone)]
+pub(super) struct CommandOutput {
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub(super) trait CommandRunner {
+    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput>;
+}
+
+fn run_ok<R: CommandRunner>(runner: &R, program: &str, args: &[&str]) -> Result<CommandOutput> {
+    let output = runner
+        .run(program, args)
+        .with_context(|| format!("无法启动 {program}"))?;
+    if !output.success {
+        let detail = output.stderr.trim();
+        let detail: String = if detail.is_empty() {
+            "未知错误".to_string()
+        } else {
+            detail.chars().take(400).collect()
+        };
+        bail!("命令 {program} 执行失败：{detail}");
+    }
+    Ok(output)
+}
+
+/// Validate the configured listen endpoint and split it into a bare host and port.
+fn proxy_host_port(address: &str) -> Result<(String, u16)> {
+    if address.is_empty() || address.len() > 300 {
+        bail!("系统代理地址长度无效");
+    }
+    if address
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
+        bail!("系统代理地址不能包含空白或控制字符");
+    }
+    let (host, port_text) = if let Some(rest) = address.strip_prefix('[') {
+        let (host, port) = rest
+            .split_once("]:")
+            .context("IPv6 系统代理地址必须使用 [host]:port 形式")?;
+        if host.parse::<Ipv6Addr>().is_err() {
+            bail!("系统代理地址不是有效的 IPv6 地址");
+        }
+        (host, port)
+    } else {
+        let (host, port) = address
+            .rsplit_once(':')
+            .context("系统代理地址必须包含端口")?;
+        if host.contains(':') {
+            bail!("IPv6 系统代理地址必须使用方括号");
+        }
+        (host, port)
+    };
+    if host.is_empty() || host.len() > 253 {
+        bail!("系统代理主机无效");
+    }
+    if host.parse::<Ipv4Addr>().is_err()
+        && !host.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')
+        })
+    {
+        bail!("系统代理主机仅允许 ASCII 主机名或 IP 地址");
+    }
+    if port_text.is_empty() || !port_text.bytes().all(|byte| byte.is_ascii_digit()) {
+        bail!("系统代理端口必须是十进制数字");
+    }
+    let port = port_text
+        .parse::<u16>()
+        .context("系统代理端口无效")?;
+    if port == 0 {
+        bail!("系统代理端口必须在 1..=65535 之间");
+    }
+    Ok((host.to_string(), port))
+}
+
+fn validate_bypass(bypass: &[String]) -> Result<Vec<String>> {
+    if bypass.len() > 128 {
+        bail!("系统代理绕过列表最多 128 项");
+    }
+    let mut values = Vec::new();
+    for value in bypass {
+        if value.len() > 1024 {
+            bail!("系统代理绕过项过长");
+        }
+        if value.chars().any(char::is_control) {
+            bail!("系统代理绕过项包含控制字符");
+        }
+        let value = value.trim();
+        if !value.is_empty() {
+            values.push(value.to_string());
+        }
+    }
+    Ok(values)
+}
+
+fn display_server(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn supported_status(enabled: bool, server: Option<String>) -> SystemProxyStatus {
+    SystemProxyStatus {
+        supported: true,
+        enabled,
+        server,
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+mod gnome {
+    use anyhow::{Context, Result, bail};
+
+    use super::{
+        CommandOutput, CommandRunner, SystemProxyStatus, display_server, proxy_host_port, run_ok,
+        supported_status, validate_bypass,
+    };
+
+    const PROXY_SCHEMA: &str = "org.gnome.system.proxy";
+    const HTTP_SCHEMA: &str = "org.gnome.system.proxy.http";
+    const HTTPS_SCHEMA: &str = "org.gnome.system.proxy.https";
+
+    pub(super) struct GnomeProxy<R> {
+        pub(super) runner: R,
+    }
+
+    impl<R: CommandRunner> GnomeProxy<R> {
+        pub(super) fn new(runner: R) -> Self {
+            Self { runner }
+        }
+
+        fn gsettings(&self, args: &[&str]) -> Result<CommandOutput> {
+            run_ok(&self.runner, "gsettings", args)
+        }
+
+        fn get(&self, schema: &str, key: &str) -> Result<String> {
+            let output = self.gsettings(&["get", schema, key])?;
+            Ok(output.stdout.trim().to_string())
+        }
+
+        fn set(&self, schema: &str, key: &str, value: &str) -> Result<()> {
+            self.gsettings(&["set", schema, key, value])?;
+            Ok(())
+        }
+
+        pub(super) fn read_status(&self) -> Result<SystemProxyStatus> {
+            let mode = parse_gvariant_string(&self.get(PROXY_SCHEMA, "mode")?)?;
+            if mode != "manual" {
+                return Ok(supported_status(false, None));
+            }
+            let host = parse_gvariant_string(&self.get(HTTP_SCHEMA, "host")?).unwrap_or_default();
+            let port = parse_gvariant_u16(&self.get(HTTP_SCHEMA, "port")?).unwrap_or(0);
+            let server = if host.is_empty() {
+                None
+            } else {
+                Some(display_server(&host, port))
+            };
+            Ok(supported_status(true, server))
+        }
+
+        pub(super) fn status(&self) -> SystemProxyStatus {
+            self.read_status()
+                .unwrap_or_else(|_| supported_status(false, None))
+        }
+
+        pub(super) fn enable(&self, address: &str, bypass: &[String]) -> Result<()> {
+            let (host, port) = proxy_host_port(address)?;
+            let bypass = validate_bypass(bypass)?;
+            if !bypass.is_empty() {
+                let array = gvariant_string_array(&bypass)?;
+                self.set(PROXY_SCHEMA, "ignore-hosts", &array)?;
+            }
+            let host_value = gvariant_string(&host)?;
+            let port_value = port.to_string();
+            for schema in [HTTP_SCHEMA, HTTPS_SCHEMA] {
+                self.set(schema, "host", &host_value)?;
+                self.set(schema, "port", &port_value)?;
+            }
+            // Set manual mode last so an earlier command failure does not
+            // activate a partially written proxy endpoint.
+            self.set(PROXY_SCHEMA, "mode", "'manual'")?;
+            Ok(())
+        }
+
+        pub(super) fn disable(&self) -> Result<()> {
+            self.set(PROXY_SCHEMA, "mode", "'none'")
+        }
+    }
+
+    fn gvariant_string(value: &str) -> Result<String> {
+        if value.chars().any(char::is_control) {
+            bail!("系统代理值包含控制字符");
+        }
+        let mut output = String::with_capacity(value.len() + 2);
+        output.push('\'');
+        for character in value.chars() {
+            match character {
+                '\\' => output.push_str("\\\\"),
+                '\'' => output.push_str("\\'"),
+                other => output.push(other),
+            }
+        }
+        output.push('\'');
+        Ok(output)
+    }
+
+    fn gvariant_string_array(values: &[String]) -> Result<String> {
+        if values.is_empty() {
+            return Ok("@as []".to_string());
+        }
+        let mut items = Vec::with_capacity(values.len());
+        for value in values {
+            items.push(gvariant_string(value)?);
+        }
+        Ok(format!("[{}]", items.join(", ")))
+    }
+
+    fn parse_gvariant_string(raw: &str) -> Result<String> {
+        let raw = raw.trim();
+        let Some(inner) = raw.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')) else {
+            bail!("gsettings 字符串输出格式无效");
+        };
+        let mut output = String::with_capacity(inner.len());
+        let mut characters = inner.chars();
+        while let Some(character) = characters.next() {
+            if character == '\\' {
+                let escaped = characters
+                    .next()
+                    .context("gsettings 字符串转义不完整")?;
+                match escaped {
+                    '\\' | '\'' => output.push(escaped),
+                    _ => bail!("gsettings 字符串包含不支持的转义"),
+                }
+            } else {
+                output.push(character);
+            }
+        }
+        Ok(output)
+    }
+
+    fn parse_gvariant_u16(raw: &str) -> Result<u16> {
+        let raw = raw.trim();
+        let raw = raw.strip_prefix("uint32 ").unwrap_or(raw).trim();
+        raw.parse::<u16>().context("gsettings 端口输出无效")
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) use gnome::GnomeProxy;
+
+#[cfg(any(test, target_os = "macos"))]
+mod macos {
+    use anyhow::{Context, Result, bail};
+
+    use super::{
+        CommandOutput, CommandRunner, SystemProxyStatus, display_server, proxy_host_port, run_ok,
+        supported_status, validate_bypass,
+    };
+
+    const NETWORKSETUP: &str = "networksetup";
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct ProxyOutput {
+        enabled: bool,
+        server: Option<String>,
+    }
+
+    pub(super) struct MacOsProxy<R> {
+        pub(super) runner: R,
+    }
+
+    impl<R: CommandRunner> MacOsProxy<R> {
+        pub(super) fn new(runner: R) -> Self {
+            Self { runner }
+        }
+
+        fn run(&self, args: &[&str]) -> Result<CommandOutput> {
+            run_ok(&self.runner, NETWORKSETUP, args)
+        }
+
+        fn services(&self) -> Result<Vec<String>> {
+            let output = self.run(&["-listallnetworkservices"])?;
+            let mut lines = output.stdout.lines();
+            let first = lines.next().context("networksetup 未返回网络服务列表")?;
+            if !first.trim().is_empty() && !first.to_ascii_lowercase().contains("asterisk") {
+                // Some wrappers omit the documented header; treat this line as data.
+                let service = first.trim();
+                if !service.is_empty() && !service.starts_with('*') {
+                    let mut services = vec![service.to_string()];
+                    services.extend(parse_service_lines(lines));
+                    return non_empty_services(services);
+                }
+            }
+            non_empty_services(parse_service_lines(lines))
+        }
+
+        pub(super) fn read_status(&self) -> Result<SystemProxyStatus> {
+            for service in self.services()? {
+                let web = self.run(&["-getwebproxy", &service])?;
+                let secure = self.run(&["-getsecurewebproxy", &service])?;
+                let web = parse_proxy_output(&web.stdout);
+                let secure = parse_proxy_output(&secure.stdout);
+                if web.enabled || secure.enabled {
+                    let server = if web.enabled {
+                        web.server
+                    } else {
+                        secure.server
+                    };
+                    return Ok(supported_status(true, server));
+                }
+            }
+            Ok(supported_status(false, None))
+        }
+
+        pub(super) fn status(&self) -> SystemProxyStatus {
+            self.read_status()
+                .unwrap_or_else(|_| supported_status(false, None))
+        }
+
+        pub(super) fn enable(&self, address: &str, bypass: &[String]) -> Result<()> {
+            let (host, port) = proxy_host_port(address)?;
+            let bypass = validate_bypass(bypass)?;
+            let services = self.services()?;
+            let port = port.to_string();
+            for service in &services {
+                self.run(&["-setwebproxy", service, &host, &port])?;
+                self.run(&["-setsecurewebproxy", service, &host, &port])?;
+                if !bypass.is_empty() {
+                    let mut args = vec!["-setproxybypassdomains", service.as_str()];
+                    args.extend(bypass.iter().map(String::as_str));
+                    self.run(&args)?;
+                }
+                self.run(&["-setwebproxystate", service, "on"])?;
+                self.run(&["-setsecurewebproxystate", service, "on"])?;
+            }
+            Ok(())
+        }
+
+        pub(super) fn disable(&self) -> Result<()> {
+            let services = self.services()?;
+            let mut first_error = None;
+            for service in &services {
+                for state_command in ["-setwebproxystate", "-setsecurewebproxystate"] {
+                    if let Err(error) = self.run(&[state_command, service, "off"]) {
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                    }
+                }
+            }
+            if let Some(error) = first_error {
+                return Err(error).context("未能关闭全部 macOS 网络服务的系统代理");
+            }
+            Ok(())
+        }
+    }
+
+    fn parse_service_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
+        lines
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('*'))
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn non_empty_services(services: Vec<String>) -> Result<Vec<String>> {
+        if services.is_empty() {
+            bail!("networksetup 未返回启用的网络服务");
+        }
+        Ok(services)
+    }
+
+    fn parse_proxy_output(stdout: &str) -> ProxyOutput {
+        let mut enabled = false;
+        let mut server = None;
+        let mut port = None;
+        for line in stdout.lines() {
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            let key = key.trim().to_ascii_lowercase();
+            let value = value.trim();
+            match key.as_str() {
+                "enabled" => enabled = value.eq_ignore_ascii_case("yes"),
+                "server" if !value.is_empty() => server = Some(value.to_string()),
+                "port" => port = value.parse::<u16>().ok(),
+                _ => {}
+            }
+        }
+        let server = if enabled {
+            server.map(|server| display_server(&server, port.unwrap_or(0)))
+        } else {
+            None
+        };
+        ProxyOutput { enabled, server }
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+pub(super) use macos::MacOsProxy;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct SystemCommandRunner;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl CommandRunner for SystemCommandRunner {
+    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+        let output = std::process::Command::new(program)
+            .args(args)
+            .output()
+            .with_context(|| format!("无法启动 {program}"))?;
+        Ok(CommandOutput {
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn native_status() -> SystemProxyStatus {
+    MacOsProxy::new(SystemCommandRunner).status()
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn native_enable(address: &str, bypass: &[String]) -> Result<()> {
+    MacOsProxy::new(SystemCommandRunner).enable(address, bypass)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn native_disable() -> Result<()> {
+    MacOsProxy::new(SystemCommandRunner).disable()
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn native_status() -> SystemProxyStatus {
+    GnomeProxy::new(SystemCommandRunner).status()
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn native_enable(address: &str, bypass: &[String]) -> Result<()> {
+    GnomeProxy::new(SystemCommandRunner).enable(address, bypass)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn native_disable() -> Result<()> {
+    GnomeProxy::new(SystemCommandRunner).disable()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    #[derive(Default)]
+    struct FakeRunner {
+        outputs: RefCell<VecDeque<Result<CommandOutput, String>>>,
+        calls: RefCell<Vec<(String, Vec<String>)>>,
+    }
+
+    impl FakeRunner {
+        fn with(outputs: Vec<CommandOutput>) -> Self {
+            Self {
+                outputs: RefCell::new(outputs.into_iter().map(Ok).collect()),
+                calls: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<(String, Vec<String>)> {
+            self.calls.borrow().clone()
+        }
+    }
+
+    impl CommandRunner for FakeRunner {
+        fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+            self.calls
+                .borrow_mut()
+                .push((program.to_string(), args.iter().map(|arg| arg.to_string()).collect()));
+            match self.outputs.borrow_mut().pop_front() {
+                Some(Ok(output)) => Ok(output),
+                Some(Err(error)) => bail!(error),
+                None => bail!("fake runner output exhausted"),
+            }
+        }
+    }
+
+    fn ok(stdout: &str) -> CommandOutput {
+        CommandOutput {
+            success: true,
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+        }
+    }
+
+    fn fail(stderr: &str) -> CommandOutput {
+        CommandOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+        }
+    }
+
+    fn call(program: &str, args: &[&str]) -> (String, Vec<String>) {
+        (program.to_string(), args.iter().map(|arg| arg.to_string()).collect())
+    }
+
+    #[test]
+    fn gnome_enable_uses_argument_arrays_and_sets_mode_last() {
+        let runner = FakeRunner::with(vec![
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+        ]);
+        let proxy = gnome::GnomeProxy::new(runner);
+        proxy
+            .enable(
+                "127.0.0.1:31181",
+                &[
+                    "localhost".into(),
+                    "127.*".into(),
+                    "it's\\local".into(),
+                ],
+            )
+            .unwrap();
+        let calls = proxy.runner.calls();
+        assert_eq!(
+            calls[0],
+            call(
+                "gsettings",
+                &[
+                    "set",
+                    "org.gnome.system.proxy",
+                    "ignore-hosts",
+                    "['localhost', '127.*', 'it\\'s\\\\local']",
+                ]
+            )
+        );
+        assert_eq!(
+            calls[1],
+            call(
+                "gsettings",
+                &[
+                    "set",
+                    "org.gnome.system.proxy.http",
+                    "host",
+                    "'127.0.0.1'",
+                ]
+            )
+        );
+        assert_eq!(
+            calls[2],
+            call(
+                "gsettings",
+                &["set", "org.gnome.system.proxy.http", "port", "31181"]
+            )
+        );
+        assert_eq!(
+            calls[4],
+            call(
+                "gsettings",
+                &[
+                    "set",
+                    "org.gnome.system.proxy.https",
+                    "port",
+                    "31181",
+                ]
+            )
+        );
+        assert_eq!(
+            calls[5],
+            call(
+                "gsettings",
+                &["set", "org.gnome.system.proxy", "mode", "'manual'"]
+            )
+        );
+        assert!(calls.iter().all(|(program, _)| program == "gsettings"));
+    }
+
+    #[test]
+    fn gnome_status_parses_gvariant_and_disable_only_sets_mode_none() {
+        let runner = FakeRunner::with(vec![
+            ok("'manual'\n"),
+            ok("'127.0.0.1'\n"),
+            ok("uint32 31181\n"),
+        ]);
+        let proxy = gnome::GnomeProxy::new(runner);
+        let status = proxy.read_status().unwrap();
+        assert!(status.supported && status.enabled);
+        assert_eq!(status.server.as_deref(), Some("127.0.0.1:31181"));
+
+        let runner = FakeRunner::with(vec![ok("'none'\n")]);
+        let proxy = gnome::GnomeProxy::new(runner);
+        assert!(!proxy.read_status().unwrap().enabled);
+
+        let runner = FakeRunner::with(vec![ok("")]);
+        let proxy = gnome::GnomeProxy::new(runner);
+        proxy.disable().unwrap();
+        assert_eq!(
+            proxy.runner.calls(),
+            vec![call(
+                "gsettings",
+                &["set", "org.gnome.system.proxy", "mode", "'none'"]
+            )]
+        );
+    }
+
+    #[test]
+    fn gnome_failure_does_not_enable_partial_proxy_and_reports_stderr() {
+        let runner = FakeRunner::with(vec![
+            ok(""),
+            ok(""),
+            fail("dconf is read-only"),
+        ]);
+        let proxy = gnome::GnomeProxy::new(runner);
+        let error = proxy.enable("127.0.0.1:31181", &[]).unwrap_err();
+        assert!(format!("{error:#}").contains("dconf is read-only"));
+        assert!(
+            proxy
+                .runner
+                .calls()
+                .iter()
+                .all(|(_, args)| !args.contains(&"'manual'".to_string()))
+        );
+    }
+
+    #[test]
+    fn macos_enable_targets_enabled_services_with_domain_bypass() {
+        let runner = FakeRunner::with(vec![
+            ok("An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n*Thunderbolt Bridge\nUSB LAN\n"),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+        ]);
+        let proxy = macos::MacOsProxy::new(runner);
+        proxy
+            .enable("127.0.0.1:31181", &["localhost".into(), "*.local".into()])
+            .unwrap();
+        let calls = proxy.runner.calls();
+        assert_eq!(
+            calls[0],
+            call("networksetup", &["-listallnetworkservices"])
+        );
+        assert_eq!(
+            calls[1],
+            call(
+                "networksetup",
+                &["-setwebproxy", "Wi-Fi", "127.0.0.1", "31181"]
+            )
+        );
+        assert_eq!(
+            calls[3],
+            call(
+                "networksetup",
+                &["-setproxybypassdomains", "Wi-Fi", "localhost", "*.local"]
+            )
+        );
+        assert_eq!(
+            calls[4],
+            call("networksetup", &["-setwebproxystate", "Wi-Fi", "on"])
+        );
+        assert!(
+            calls.iter().all(|(program, args)| {
+                program == "networksetup"
+                    && !args.iter().any(|arg| arg.contains("Thunderbolt"))
+            })
+        );
+        assert!(calls.iter().any(|(_, args)| args.iter().any(|arg| arg == "USB LAN")));
+    }
+
+    #[test]
+    fn macos_status_parses_enabled_proxy_and_disable_continues_after_failure() {
+        let runner = FakeRunner::with(vec![
+            ok("An asterisk (*) denotes that a network service is disabled.\nWi-Fi\nUSB LAN\n"),
+            ok("Enabled: No\nServer: \nPort: 0\nAuthenticated Proxy Enabled: 0\n"),
+            ok("Enabled: Yes\nServer: 127.0.0.1\nPort: 31181\nAuthenticated Proxy Enabled: 0\n"),
+        ]);
+        let proxy = macos::MacOsProxy::new(runner);
+        let status = proxy.read_status().unwrap();
+        assert!(status.supported && status.enabled);
+        assert_eq!(status.server.as_deref(), Some("127.0.0.1:31181"));
+
+        let runner = FakeRunner::with(vec![
+            ok("An asterisk (*) denotes that a network service is disabled.\nWi-Fi\nUSB LAN\n"),
+            fail("Wi-Fi denied"),
+            ok(""),
+            ok(""),
+            ok(""),
+        ]);
+        let proxy = macos::MacOsProxy::new(runner);
+        let error = proxy.disable().unwrap_err();
+        assert!(format!("{error:#}").contains("Wi-Fi denied"));
+        assert_eq!(proxy.runner.calls().len(), 5);
+        assert!(
+            proxy
+                .runner
+                .calls()
+                .iter()
+                .any(|(_, args)| args.iter().any(|arg| arg == "USB LAN"))
+        );
+    }
+
+    #[test]
+    fn backend_address_and_bypass_validation_rejects_injection_shapes() {
+        for address in [
+            "",
+            "127.0.0.1",
+            "127.0.0.1:0",
+            "127.0.0.1:abc",
+            "127.0.0.1:31181; id",
+            "127.0.0.1:31181\n",
+            "[::1:31181",
+            "[not-ipv6]:31181",
+            "::1:31181",
+        ] {
+            assert!(proxy_host_port(address).is_err(), "accepted {address:?}");
+        }
+        assert_eq!(
+            proxy_host_port("[::1]:31181").unwrap(),
+            ("::1".to_string(), 31181)
+        );
+        assert_eq!(
+            proxy_host_port("proxy.local:8080").unwrap(),
+            ("proxy.local".to_string(), 8080)
+        );
+        assert!(validate_bypass(&["ok".into(), "bad\nvalue".into()]).is_err());
+        assert!(validate_bypass(&["ok".into(), "  ".into()]).unwrap().len() == 1);
+    }
+}
