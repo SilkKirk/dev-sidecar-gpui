@@ -34,7 +34,17 @@ struct CaInner {
     key_pem: String,
     issuer: Issuer<'static, KeyPair>,
     paths: CaPaths,
-    cache: Mutex<HashMap<String, Arc<ServerConfig>>>,
+    cache: Mutex<HashMap<String, CachedLeaf>>,
+}
+
+/// Upper bound on in-memory leaf server configs. Active TLS connections keep
+/// their own Arc clone, so eviction only affects future handshakes.
+pub const MAX_LEAF_CACHE_ENTRIES: usize = 256;
+
+struct CachedLeaf {
+    config: Arc<ServerConfig>,
+    renew_after: OffsetDateTime,
+    last_used: OffsetDateTime,
 }
 
 /// Locally generated root CA and an in-memory cache of per-host leaf certificates.
@@ -165,6 +175,12 @@ impl CertificateAuthority {
 
     /// Return a cached rustls server config whose leaf certificate is signed for `host`.
     pub fn server_config(&self, host: &str) -> Result<Arc<ServerConfig>> {
+        self.server_config_at(host, OffsetDateTime::now_utc())
+    }
+
+    /// Deterministic variant used by fake-clock tests. A leaf is re-signed once
+    /// it enters the final day before its 365-day validity ends.
+    fn server_config_at(&self, host: &str, now: OffsetDateTime) -> Result<Arc<ServerConfig>> {
         let host = host
             .trim()
             .trim_start_matches('[')
@@ -176,13 +192,16 @@ impl CertificateAuthority {
         }
 
         {
-            let cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(config) = cache.get(&host) {
-                return Ok(config.clone());
+            let mut cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.get_mut(&host)
+                && now < entry.renew_after
+            {
+                entry.last_used = now;
+                return Ok(entry.config.clone());
             }
+            cache.remove(&host);
         }
 
-        let now = OffsetDateTime::now_utc();
         let mut params = CertificateParams::new(vec![host.clone()])
             .with_context(|| format!("主机名 `{host}` 不能用于证书 SAN"))?;
         params.distinguished_name.push(DnType::CommonName, &host);
@@ -190,7 +209,9 @@ impl CertificateAuthority {
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.not_before = now - Duration::days(1);
-        params.not_after = now + Duration::days(365);
+        let not_after = now + Duration::days(365);
+        let renew_after = not_after - Duration::days(1);
+        params.not_after = not_after;
 
         let leaf_key = KeyPair::generate()?;
         let leaf_cert = params
@@ -206,8 +227,30 @@ impl CertificateAuthority {
         let config = Arc::new(config);
 
         let mut cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = cache.entry(host).or_insert_with(|| config.clone());
-        Ok(entry.clone())
+        if let Some(entry) = cache.get_mut(&host)
+            && now < entry.renew_after
+        {
+            entry.last_used = now;
+            return Ok(entry.config.clone());
+        }
+        cache.remove(&host);
+        if cache.len() >= MAX_LEAF_CACHE_ENTRIES
+            && let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+        {
+            cache.remove(&oldest);
+        }
+        cache.insert(
+            host,
+            CachedLeaf {
+                config: config.clone(),
+                renew_after,
+                last_used: now,
+            },
+        );
+        Ok(config)
     }
 }
 
@@ -256,6 +299,60 @@ mod tests {
         let first = CertificateAuthority::ensure(&home).unwrap();
         let second = CertificateAuthority::reset(&home).unwrap();
         assert_ne!(first.fingerprint(), second.fingerprint());
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn leaf_cache_reuses_until_renewal_window_and_resigns() {
+        let home = temp_home();
+        let ca = CertificateAuthority::ensure(&home).unwrap();
+        let now = OffsetDateTime::now_utc();
+        let first = ca.server_config_at("renew.test", now).unwrap();
+        let same = ca
+            .server_config_at("renew.test", now + Duration::days(1))
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &same));
+        let renewed = ca
+            .server_config_at("renew.test", now + Duration::days(365))
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &renewed));
+        let same_again = ca
+            .server_config_at("renew.test", now + Duration::days(365))
+            .unwrap();
+        assert!(Arc::ptr_eq(&renewed, &same_again));
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn leaf_cache_is_bounded_and_evicts_least_recently_used() {
+        let home = temp_home();
+        let ca = CertificateAuthority::ensure(&home).unwrap();
+        let now = OffsetDateTime::now_utc();
+        for index in 0..MAX_LEAF_CACHE_ENTRIES {
+            let _ = ca
+                .server_config_at(
+                    &format!("host-{index}.test"),
+                    now + Duration::seconds(index as i64),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            ca.inner.cache.lock().unwrap().len(),
+            MAX_LEAF_CACHE_ENTRIES
+        );
+        // Refresh the oldest entry so it is no longer the LRU victim.
+        let _ = ca
+            .server_config_at("host-0.test", now + Duration::seconds(1_000))
+            .unwrap();
+        let _ = ca
+            .server_config_at("new.test", now + Duration::seconds(1_001))
+            .unwrap();
+        let cache = ca.inner.cache.lock().unwrap();
+        assert_eq!(cache.len(), MAX_LEAF_CACHE_ENTRIES);
+        assert!(cache.contains_key("host-0.test"));
+        assert!(cache.contains_key("new.test"));
+        assert!(!cache.contains_key("host-1.test"));
+        drop(cache);
         let _ = fs::remove_dir_all(home);
     }
 }
