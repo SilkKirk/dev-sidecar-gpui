@@ -1372,7 +1372,9 @@ impl DevSidecarApp {
                     )),
                     Err(error) => {
                         let rollback = match current.as_deref() {
-                            Some(previous) => ds_core::AutostartRegistry::write(&registry, previous),
+                            Some(previous) => {
+                                ds_core::AutostartRegistry::write(&registry, previous)
+                            }
                             None => ds_core::AutostartRegistry::delete(&registry),
                         };
                         match rollback {
@@ -4785,14 +4787,10 @@ fn toolchain_export_source(status: &ToolchainStatus) -> Option<(String, &'static
             // redacted observed value.
             None => match status.observed_source.as_deref() {
                 None => official(),
-                Some(observed) => presets.iter().find(|(_, url, _)| *url == observed).map(
-                    |(_, url, _)| {
-                        (
-                            (*url).to_string(),
-                            "使用当前配置文件中识别到的内置包源",
-                        )
-                    },
-                ),
+                Some(observed) => presets
+                    .iter()
+                    .find(|(_, url, _)| *url == observed)
+                    .map(|(_, url, _)| ((*url).to_string(), "使用当前配置文件中识别到的内置包源")),
             },
         },
         ToolchainState::NotApplied => match status.observed_source.as_deref() {

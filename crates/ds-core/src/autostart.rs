@@ -5,9 +5,9 @@
 //! platform without touching the real Windows registry. Only a per-user Run
 //! value is ever written: no service, no admin/UAC, no machine-wide change.
 
-use anyhow::{Result, bail};
 #[cfg(any(windows, test))]
 use anyhow::Context;
+use anyhow::{Result, bail};
 
 #[cfg(any(windows, test))]
 fn check_delete_result(result: std::io::Result<()>) -> Result<()> {
