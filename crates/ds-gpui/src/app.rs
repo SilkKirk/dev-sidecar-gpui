@@ -14,12 +14,11 @@ use ds_core::{
     DnsRouter, ExitDecision, ExitGuardState, ImportFindingKind, ImportOutcome, Outcome,
     ROUTING_TARGETS, RepairPlan, Rule, RuleAuditKind, RuleBundlePreview, RuleSet, RunningProxy,
     ShellFlavor, Stats, StatsSnapshot, TargetProbeReport, Tool, ToolchainManager, ToolchainState,
-    ToolchainStatus,
-    apply_autostart, apply_decision, apply_plan, autostart_registry, autostart_supported,
-    block_after_failure, blocked_message, command_line, convert_rule_text, default_home,
-    export_rule_bundle, generate_pac_preview, package_source_environment_snippet, plan_autostart,
-    plan_from_finding, preview_rule_bundle, rule_templates, run_github_diagnostics_blocking,
-    run_routing_probes_blocking, system_proxy, undo_plan,
+    ToolchainStatus, apply_autostart, apply_decision, apply_plan, autostart_registry,
+    autostart_supported, block_after_failure, blocked_message, command_line, convert_rule_text,
+    default_home, export_rule_bundle, generate_pac_preview, package_source_environment_snippet,
+    plan_autostart, plan_from_finding, preview_rule_bundle, rule_templates,
+    run_github_diagnostics_blocking, run_routing_probes_blocking, system_proxy, undo_plan,
 };
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement, PathPromptOptions, Render,
@@ -1171,7 +1170,10 @@ impl DevSidecarApp {
                     if preview.same_semantics_ids.is_empty() {
                         String::new()
                     } else {
-                        format!("（其中 {} 条与已有规则同语义）", preview.same_semantics_ids.len())
+                        format!(
+                            "（其中 {} 条与已有规则同语义）",
+                            preview.same_semantics_ids.len()
+                        )
                     }
                 )));
                 self.bundle_report = Some(preview);
@@ -2319,7 +2321,10 @@ impl DevSidecarApp {
                         report.rule_count,
                         ids(&report.identical_ids)
                     ))
-                    .child(format!("同 ID 但字段不同的规则 ID：{}", ids(&report.changed_ids)))
+                    .child(format!(
+                        "同 ID 但字段不同的规则 ID：{}",
+                        ids(&report.changed_ids)
+                    ))
                     .child(format!("当前不存在的规则 ID：{}", ids(&report.added_ids)))
                     .child(format!(
                         "新 ID 中与已有规则 host/path/动作相同：{}",

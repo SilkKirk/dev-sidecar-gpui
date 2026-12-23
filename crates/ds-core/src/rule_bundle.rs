@@ -93,11 +93,7 @@ fn reject_unknown_fields(input: &Value, normalized: &Value, path: &str) -> Resul
             for (index, (input_value, normalized_value)) in
                 input_items.iter().zip(normalized_items.iter()).enumerate()
             {
-                reject_unknown_fields(
-                    input_value,
-                    normalized_value,
-                    &format!("{path}[{index}]"),
-                )?;
+                reject_unknown_fields(input_value, normalized_value, &format!("{path}[{index}]"))?;
             }
         }
         _ => {}
@@ -195,7 +191,12 @@ mod tests {
     #[test]
     fn bundle_roundtrip_is_strict_json_and_reports_identical_rules() {
         let rules = vec![
-            rule("one", "example.com", r"^/a", redirect("https://mirror.example")),
+            rule(
+                "one",
+                "example.com",
+                r"^/a",
+                redirect("https://mirror.example"),
+            ),
             rule("two", "*.test.example", ".*", Action::Pass),
         ];
         let text = export_rule_bundle(&rules).unwrap();
@@ -224,11 +225,16 @@ mod tests {
             current[0].clone(),
             changed,
             rule("alias", "same.example", ".*", Action::Pass),
-            rule("new", "new.example", r"^/only", Action::Block {
-                status: 403,
-                body: None,
-                headers: BTreeMap::new(),
-            }),
+            rule(
+                "new",
+                "new.example",
+                r"^/only",
+                Action::Block {
+                    status: 403,
+                    body: None,
+                    headers: BTreeMap::new(),
+                },
+            ),
         ];
         let text = serde_json::to_string_pretty(&RuleBundleWire {
             format: RULE_BUNDLE_FORMAT.into(),
@@ -253,17 +259,21 @@ mod tests {
 
         let mut wrong_format = value.clone();
         wrong_format["format"] = Value::String("other".into());
-        assert!(preview_rule_bundle(single, &wrong_format.to_string())
-            .unwrap_err()
-            .to_string()
-            .contains("格式"));
+        assert!(
+            preview_rule_bundle(single, &wrong_format.to_string())
+                .unwrap_err()
+                .to_string()
+                .contains("格式")
+        );
 
         let mut wrong_version = value.clone();
         wrong_version["version"] = Value::from(99);
-        assert!(preview_rule_bundle(single, &wrong_version.to_string())
-            .unwrap_err()
-            .to_string()
-            .contains("版本"));
+        assert!(
+            preview_rule_bundle(single, &wrong_version.to_string())
+                .unwrap_err()
+                .to_string()
+                .contains("版本")
+        );
 
         let mut unknown_top = value.clone();
         unknown_top["extra"] = Value::Bool(true);
@@ -284,10 +294,12 @@ mod tests {
             rules: duplicate,
         })
         .unwrap();
-        assert!(preview_rule_bundle(single, &duplicate_value.to_string())
-            .unwrap_err()
-            .to_string()
-            .contains("重复规则 ID"));
+        assert!(
+            preview_rule_bundle(single, &duplicate_value.to_string())
+                .unwrap_err()
+                .to_string()
+                .contains("重复规则 ID")
+        );
 
         let mut bad_regex = base.clone();
         bad_regex.path = "[".into();
