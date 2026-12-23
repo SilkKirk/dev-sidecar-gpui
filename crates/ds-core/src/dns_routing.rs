@@ -681,7 +681,6 @@ impl DnsRouter {
                     existing.ip,
                     "自动刷新未找到同时通过 TLS 与 HTTP 校验的候选 IP",
                 );
-                updated += 1;
             }
         }
         let missing = state
@@ -698,7 +697,6 @@ impl DnsRouter {
                 ip,
                 "自动刷新未返回该目标的测速结果",
             );
-            updated += 1;
         }
         updated
     }
@@ -1067,6 +1065,7 @@ mod tests {
             now,
         )]);
         assert_eq!(updated, 1);
+        assert!(router.route_for("api.github.com").is_none());
         assert_eq!(
             router.route_for("github.com").unwrap().ip,
             "140.82.113.4".parse::<IpAddr>().unwrap()
@@ -1128,7 +1127,7 @@ mod tests {
             vec![candidate("140.82.113.4", 5, None)],
             now,
         )]);
-        assert_eq!(updated, 1);
+        assert_eq!(updated, 0);
         assert!(router.route_for("github.com").is_none());
         let fallback = router.snapshot().last_fallback.unwrap();
         assert_eq!(fallback.target, "github.com");
