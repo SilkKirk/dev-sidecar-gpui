@@ -20,8 +20,9 @@ DevSidecar GPUI 是用 **Rust + GPUI 0.3.0** 编写的本地开发者代理桌�
 1. **不得在本机安装 Rust 工具链**（`rustup`、`cargo`、`rustc` 等），也不要运行
    `cargo add`、`cargo build`、`cargo test`、`cargo fmt`、`cargo clippy`。
    本项目的开发机只保存和编辑源代码。
-2. 所有编译、格式化、静态检查、测试和可执行文件构建，必须在 GitHub Actions 的
-   `windows-latest` runner 上完成。
+2. 所有编译、格式化、静态检查、测试和可执行文件构建，必须在 GitHub Actions runner 上完成：
+   Windows 交付构建和格式化在 `windows-latest`；`ds-core` 的跨平台编译/测试另由
+   `ubuntu-latest`、`macos-latest` 矩阵执行（见 `.github/workflows/ci.yml`）。
 3. 不得在项目目录留下 `target/`、`*.exe`、`*.pdb`、`*.dll`、安装包或本地证书。
    下载用于核验的 CI 产物必须先解压到系统临时目录，并只从临时目录运行或检查。
 4. 不得把“本机可以编译”“应该能通过”当作验证结果。结论必须来自具体 CI 运行或命令输出。
@@ -125,6 +126,10 @@ cargo build --release -p ds-gpui
 上传 target/release/dev-sidecar-gpui.exe
 上传 Cargo.lock
 ```
+
+另有 `core-portability` 矩阵在 `ubuntu-latest` 与 `macos-latest` 运行
+`cargo clippy -p ds-core --all-targets -- -D warnings` 和 `cargo test -p ds-core`；
+仅使用 fake/回环，不执行真实 `gsettings`/`networksetup`，也不构建 Windows GUI 交付物。
 
 - 本机无 Rust 工具链时，**runner 上的 `cargo fmt --all` 是格式化权威**；不要改成只检查格式，
   否则未格式化的源码会在无人能本地格式化的流程中直接失败。应下载 `formatted-source` 回写。

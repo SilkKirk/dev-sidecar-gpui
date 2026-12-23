@@ -216,6 +216,8 @@ CI 在 `windows-latest` 上执行：
 4. `cargo build --release -p ds-gpui`；
 5. 上传 `dev-sidecar-gpui-windows-x64` 与 `cargo-lock` 产物。
 
+另有 `core-portability` 矩阵在 `ubuntu-latest` 与 `macos-latest` 上运行 `ds-core` 的 Clippy 与测试；测试仅使用 fake/回环，不执行真实 `gsettings`/`networksetup`，目标平台实机行为仍由用户验证。
+
 GPUI 依赖通过 crates.io 的 `gpui = "0.3.0"` 与 `gpui_platform = "0.3.0"` 引入，跟随 [zed-industries/gpui](https://github.com/zed-industries/gpui) 的最新稳定版本；GPUI 仍处于 1.0 之前，升级时可能遇到 API 变化。
 
 ## 安全

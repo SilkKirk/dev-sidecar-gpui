@@ -159,11 +159,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn support_flag_matches_the_build_target() {
-        assert_eq!(is_supported(), cfg!(windows));
+    fn support_flag_matches_the_implemented_backends() {
+        assert_eq!(
+            is_supported(),
+            cfg!(any(
+                windows,
+                target_os = "macos",
+                target_os = "linux"
+            ))
+        );
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     #[test]
     fn unsupported_platform_returns_an_actionable_error() {
         let error = enable("127.0.0.1:31181", &[]).unwrap_err().to_string();
