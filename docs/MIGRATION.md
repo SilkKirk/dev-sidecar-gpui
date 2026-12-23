@@ -1,11 +1,14 @@
 # 从 dev-sidecar 到 Rust + GPUI 的迁移说明
 
+> **2026-12-23 复核提示**：本页保留上游映射、设计差异与历史路线图；其中部分完成状态、测试计数和上游子模块指针已过时。后续执行请以[后续迁移开发文档](MIGRATION-FOLLOWUP.md)为入口；两者冲突时，以该文档的审查结论和当前源码/CI 为准。
+
 ## 对照的上游版本
 
 本项目的设计对照了以下公开源码（调研时间：2026-12-21）：
 
 - `docmirror/dev-sidecar`：GUI 包版本 2.3.5，提交 `052a695e580fd15beba179a390be421bafb85e25`；
-- `Blue-Frontier/ds-core`（上游 `vendor/ds-core` 子模块）：提交 `044117f9cf615398f9ce42db8b14dea5e23f5e4c`，core 包版本 2.3.2；
+- `Blue-Frontier/ds-core`（功能对照提交）：提交 `044117f9cf615398f9ce42db8b14dea5e23f5e4c`，core 包版本 2.3.2；
+- 说明：GUI 提交 `052a695…` 中 `vendor/ds-core` gitlink 实际为 `a3aacb786a42ef87af2b903e4f6e398f22ae13ab`，与上面用于枚举功能/插件的 core 提交不同；升级核对时应分别记录子模块指针和功能对照基线。
 - `zed-industries/gpui`：`main` 分支提交 `a923622dad256b17ee2b95f64d7d847f510754cd`，crates.io 最新稳定版 `gpui 0.3.0` / `gpui_platform 0.3.0`。
 
 上游默认端口为 `31181`，用户目录为 `~/.dev-sidecar/`，本重写保持这两个约定，便于迁移配置与使用习惯。
@@ -48,11 +51,12 @@
 | 远程配置拉取与合并 | ❌ 未迁移 | 不自动信任远程规则 |
 | Tampermonkey / 响应脚本注入 | ❌ 未迁移 | 不做 JS 执行 |
 | npm 镜像环境变量自动化与 xget / free-eye 等插件 | 🟡 部分已迁移 | npm/pip 的 PowerShell/cmd 临时包源环境片段安全导出已完成（仅复制，不落盘不执行），Xget GitHub Release/archive 静态规则模板已完成（默认停用）；持久环境变量自动化、free-eye、远程插件/脚本与 Node 运行时未实现 |
-| P2P / 共享节点 | ❌ 未迁移 | 上游也处于受控发布状态 |
+| P2P / 共享节点 | ❌ 未迁移（当前不立项） | 上游已有受解锁门控的完整子系统；本地缺少鉴权、密钥库、滥用治理与合规评估 |
 | ECH / Cloudflare 优选路由 | ❌ 未迁移 | 依赖较新的 TLS 扩展与网络探测 |
-| 增强/Overwall 模式、PAC | ❌ 未迁移 | 可基于规则引擎扩展 |
-| macOS / Linux 自动系统代理 | ❌ 未迁移 | 核心仍可跨平台编译，系统集成为 Windows |
-| 托盘、开机自启、自动更新、安装包签名 | ❌ 未迁移 | 当前产物为单个未签名 `.exe` |
+| 增强/Overwall 模式、PAC | 🚧 部分迁移 | 仅静态 PAC host 级只读预览/复制；不读 gfwlist/ABP、不写系统设置、不驱动 Overwall，增强模式未迁移 |
+| macOS / Linux 自动系统代理 | 🚧 部分迁移（未实机验证） | 已有 networksetup/GNOME gsettings 命令后端与 fake runner 测试；不还原应用前原生设置，其他桌面未支持，CI 仅 Windows |
+| 开机自启 | ✅ 已实现（Windows 用户级，未实机验证） | 只管理 HKCU Run 的 `DevSidecarGPUI` 显式开关；非 Windows、托盘与登录后自动启代理未实现 |
+| 托盘、自动更新、安装包签名 | ❌ 未迁移 | 当前产物为单个未签名 `.exe`；Windows 用户级开机自启见上一行 |
 | HTTP/2、HTTP/3 | ❌ 未实现（RFC 4.5 预研完成，暂缓实现） | CONNECT 不透明 TCP 隧道可承载客户端到目标的 h2（不解析）；h3 为 QUIC/UDP，不能由当前 TCP CONNECT 承载。MITM 内层只解析 HTTP/1.1；未引入 h2/hyper/quinn，未广告 ALPN h2/h3。详见 `docs/RFC-4.5-HTTP2-HTTP3.md` |
 | WebSocket 升级穿透（HTTP/1.1 Upgrade） | ✅ 已实现（按需 MITM 与转发路径） | 仅标准无请求体 `GET` + `Connection: Upgrade` + 唯一 `Upgrade: websocket`；上游受控升级头，`101` 后双向原始字节，非 101 按普通响应；不解析帧或限制长连接 |
 | 分块请求体（`Transfer-Encoding: chunked`） | ✅ 已实现（有界缓冲） | 支持分块扩展与 trailers；解码后的正文受 `max_request_body_bytes` 限制，向上游改发准确 `Content-Length`；其他传输编码与 TE+CL 冲突明确拒绝 |
@@ -107,7 +111,7 @@
 
 ### 阶段 1：规则生态与配置迁移（`v0.6.0`，P1，1.1–1.4 全部完成，已随 `v0.6.0` 发布）
 
-- **1.1 规则模板库（S/M，✅ 已完成）**：在“代理规则”页提供 9 个内置静态模板（GitHub Release/archive/raw、Google Fonts/AJAX、reCAPTCHA、遥测 Mock、阻断示例、HuggingFace 示例），展示 host/path/action 与说明预览；新模板一律添加为停用规则，绝不自动改变正在运行的规则。添加前按 host/path/action 语义去重，已占用 ID 追加唯一后缀；保存/热更新/编译失败回滚并显示错误，稳定控件 id `rule-template-add-<key>`。
+- **1.1 规则模板库（S/M，✅ 已完成）**：在“代理规则”页提供 11 个内置静态模板（GitHub Release/archive/raw、Google Fonts/AJAX、reCAPTCHA、遥测 Mock、阻断示例、HuggingFace 示例及 Xget Release/archive 示例），展示 host/path/action 与说明预览；新模板一律添加为停用规则，绝不自动改变正在运行的规则。添加前按 host/path/action 语义去重，已占用 ID 追加唯一后缀；保存/热更新/编译失败回滚并显示错误，稳定控件 id `rule-template-add-<key>`。
 - **1.2 上游 JSON5 规则安全转换器（M，✅ 已完成）**：只从本地文件或剪贴板读取（不访问网络、不执行其中内容）；在专用 64 MiB 栈线程解析 JSON5（512 KiB/256 条上限）；仅映射 `server.intercepts` 中静态可验证的 `redirect` → `Action::Redirect` 与 `proxy` → `Action::RewriteHost`（`sni = null`、`insecure = false`）；对脚本/油猴、SNI、关闭证书校验、动态 `${...}`、头/内容替换、未知字段逐项拒绝并说明原因（只写类别不回显值）；生成规则 ID 去重后的差异预览（接受/拒绝/跳过），用户确认后才写配置，编译/热更新/保存失败回滚。6 项单元测试用哨兵值覆盖合法转换、拒绝项、ID 冲突、畸形 JSON5、超限与确认前零写入；未在本机运行 GUI，文件/剪贴板交互需实机确认。
 - **1.3 规则重叠/可达性分析增强（M，✅ 已完成）**：在现有只读 `RuleSet::audit` 上扩展保守集合证明：精确/通配 host 与路径前缀/子串的包含（`Unreachable`）、可证交集但互不包含（`PartialOverlap`）、host 正则无法证明但路径可证重叠（`NeedsReview`）；复杂正则路径与不相交集合不提示以避免误报。分析有规模上限（500 条/10,000 对/256 字符）、无网络、无自动修复；结果只显示规则 ID、分类与建议，不修改开关/顺序。`rule_audit` 模块随提交 `0698bc6` 落地，5 项单元测试覆盖精确/通配子集、前缀/子串包含、部分重叠、需人工审查、停用与默认零误报；CI run `50963315239` 全绿（97 passed）。
 - **1.4 交互式修复动作（S，✅ 已完成）**：审计面板为每条提示提供“复制建议”（仅写剪贴板），仅为可证明不可达的 `Shadowed` 提示提供“修复”（停用该规则）。`rule_repair` 核心模块只做纯内存规划/应用/撤销（幂等，缺失/已停用规则不改），UI 点击后先显示待确认预览、确认后才写配置，编译/热更新/保存失败回滚，用户可随时重新启用。3 项单元测试覆盖规划来源、应用/撤销幂等、缺失规则处理；CI run `50967559433` 全绿（100 passed）。无静默自动修复、无自动调整字段、无联网。

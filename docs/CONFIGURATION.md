@@ -32,6 +32,7 @@
   server: { /* ... */ },
   system_proxy: { /* ... */ },
   dns_routing: { /* ... */ },
+  autostart: false,
   rules: [ /* ... */ ],
 }
 ```
@@ -136,7 +137,7 @@
 池的边界与生命周期：
 
 - key 为 `scheme + 上游 host + port + 有效 TLS SNI + insecure`；HTTP 忽略 SNI/insecure，HTTPS 的有效 SNI 默认与上游 host 相同。不同 key 绝不混用连接。
-- 空闲超时 30 秒；每个 key 最多 4 条空闲连接；整个池最多 16 条。超限的新连接直接丢弃；存取时清理过期条目，不设独立清理线程。不预建连接、不在启动时连接外部主机。
+- 空闲超时 30 秒；每个 key 最多 4 条空闲连接；整个池最多 16 条。某个 key 已有 4 条时移除该 key 最旧的一条再放入当前连接；整个池已有 16 条时丢弃当前新连接。存取时清理过期条目，不设独立清理线程。不预建连接、不在启动时连接外部主机。
 - 从池中取出的连接若在写请求、flush 或首次读取响应时失败（包括空响应/超时），代理丢弃该陈旧连接，并对同一安全无体请求（GET/HEAD/OPTIONS/TRACE）最多重试一次**新**连接；新连接仍失败则按原 502/504 失败路径返回并记录 Failed。重试不产生额外流量统计；POST/PUT/PATCH/DELETE、带请求体或非幂等请求从不使用上游 keep-alive 或重试。
 - 符合条件的定长、干净 chunked 与无正文 HEAD 响应均可放回池；chunked 仅当整个分帧校验成功、到达终止块且该次读取缓冲中没有终止块后的多余字节（clean=true）才放回，HEAD 仅当头后没有已预读的额外字节才放回。存在多余字节、畸形、截断、响应 Connection 不允许保持等则不放回；close-delimited 响应依赖 EOF 结束，不放回池。非复用客户端关闭连接不影响上游连接在 clean 写入后放回池。不实现 HTTP/2、连接预建、健康检查或客户端流水线。
 - 停止代理/退出应用时 runtime 关闭会丢弃整个池，不发送 HTTP 关闭握手；仍在空闲池中的连接随运行终止关闭。
@@ -146,7 +147,7 @@
 | 字段 | 默认值 | 说明 |
 |---|---|---|
 | `auto_enable` | `true` | 启动代理成功后自动设置当前用户系统代理。关闭时可在“系统与设置”页手动设置。 |
-| `bypass` | `["localhost", "127.*", "10.*", "172.16.*", "192.168.*", "<local>"]` | 写入 Windows `ProxyOverride` 的绕过项，用 `;` 连接。 |
+| `bypass` | `["localhost", "127.*", "10.*", "172.16.*", "192.168.*", "<local>"]` | 系统代理绕过项；Windows 用 `;` 写入 `ProxyOverride`，macOS 传给 `-setproxybypassdomains`，GNOME 仅在非空时写入 `ignore-hosts`。各平台原生绕过语法不同，Windows 风格条目不保证在其他平台生效。 |
 跨平台后端（阶段 5.1 首增量）：
 
 - **Windows** 保持当前实现：通过 HKCU `Internet Settings` 写入 `ProxyEnable`、`ProxyServer`、可选 `ProxyOverride`（`bypass` 用 `;` 连接）并调用 WinINet 通知刷新。
