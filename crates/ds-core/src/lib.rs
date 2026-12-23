@@ -27,7 +27,8 @@ pub use autostart::{
 };
 pub use ca::{CaPaths, CertificateAuthority};
 pub use config::{
-    Config, ConfigStore, DnsRoutingConfig, ServerConfig, SystemProxyConfig, default_home,
+    CONFIG_VERSION, Config, ConfigStore, DnsRoutingConfig, ServerConfig, SystemProxyConfig,
+    default_home,
 };
 pub use diagnostics::{
     CheckStatus, DIAGNOSTIC_PORT, DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage,

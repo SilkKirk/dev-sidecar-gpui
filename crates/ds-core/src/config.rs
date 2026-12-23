@@ -1,5 +1,7 @@
 use std::{
-    env, fs,
+    env,
+    fs::{self, OpenOptions},
+    io::Write,
     net::IpAddr,
     path::{Path, PathBuf},
 };
@@ -10,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::rules::{Rule, RuleSet};
 
 pub const APP_DIR_NAME: &str = ".dev-sidecar";
+pub const CONFIG_VERSION: u32 = 1;
 pub const DEFAULT_CONFIG_SOURCE: &str = include_str!("../resources/default-config.json");
 
 /// Root configuration persisted as JSON5 in the dev-sidecar home directory.
@@ -34,7 +37,7 @@ pub struct Config {
 }
 
 fn default_version() -> u32 {
-    1
+    CONFIG_VERSION
 }
 
 impl Default for Config {
@@ -66,8 +69,12 @@ fn parse_config_text(text: &str) -> std::result::Result<Config, String> {
 impl Config {
     /// Check values that would otherwise turn into obscure runtime errors.
     pub fn validate(&self) -> Result<()> {
-        if self.version == 0 {
-            bail!("配置 version 必须大于 0");
+        if self.version != CONFIG_VERSION {
+            bail!(
+                "配置 version {} 不受支持（当前仅支持 {}）",
+                self.version,
+                CONFIG_VERSION
+            );
         }
         if self.server.host.trim().is_empty() {
             bail!("server.host 不能为空");
@@ -257,6 +264,10 @@ impl ConfigStore {
         self.home.join("config.json5")
     }
 
+    pub fn backup_path(&self) -> PathBuf {
+        self.home.join("config.json5.bak")
+    }
+
     pub fn ca_dir(&self) -> PathBuf {
         self.home.join("ca")
     }
@@ -296,8 +307,35 @@ impl ConfigStore {
         fs::create_dir_all(&self.home)
             .with_context(|| format!("无法创建数据目录 {}", self.home.display()))?;
         let text = serde_json::to_string_pretty(config)? + "\n";
-        fs::write(self.config_path(), text)
-            .with_context(|| format!("无法写入 {}", self.config_path().display()))
+        let path = self.config_path();
+        if path.exists() {
+            // Keep the last complete file for manual rollback; the actual
+            // replacement is still a same-directory temp file + rename.
+            fs::copy(&path, self.backup_path())
+                .with_context(|| format!("无法备份当前配置到 {}", self.backup_path().display()))?;
+        }
+        let temp = self
+            .home
+            .join(format!(".config.json5.tmp-{}", std::process::id()));
+        let write_result = (|| -> Result<()> {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&temp)
+                .with_context(|| format!("无法创建临时配置文件 {}", temp.display()))?;
+            file.write_all(text.as_bytes())
+                .with_context(|| format!("无法写入临时配置文件 {}", temp.display()))?;
+            file.sync_all()
+                .with_context(|| format!("无法同步临时配置文件 {}", temp.display()))?;
+            fs::rename(&temp, &path)
+                .with_context(|| format!("无法替换配置文件 {}", path.display()))?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        write_result
     }
 }
 
@@ -423,5 +461,57 @@ mod tests {
             ..DnsRoutingConfig::default()
         };
         assert!(routing.validate().is_err());
+    }
+
+    fn temp_home() -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("ds-config-{}-{nonce}", std::process::id()))
+    }
+
+    #[test]
+    fn save_replaces_config_atomically_and_keeps_previous_complete_backup() {
+        let home = temp_home();
+        let store = ConfigStore::new(home.clone());
+        let mut config = Config::default();
+        config.server.port = 31182;
+        store.save(&config).unwrap();
+        assert!(!store.backup_path().exists());
+        config.server.port = 31183;
+        store.save(&config).unwrap();
+
+        let current = parse_config_text(&fs::read_to_string(store.config_path()).unwrap()).unwrap();
+        let previous =
+            parse_config_text(&fs::read_to_string(store.backup_path()).unwrap()).unwrap();
+        assert_eq!(current.server.port, 31183);
+        assert_eq!(previous.server.port, 31182);
+        assert!(fs::read_dir(&home).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".config.json5.tmp-")
+        }));
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn unsupported_config_version_is_rejected_without_overwriting_existing_file() {
+        let home = temp_home();
+        let store = ConfigStore::new(home.clone());
+        fs::create_dir_all(&home).unwrap();
+        let original = br#"{"version":99,"rules":[]}"#;
+        fs::write(store.config_path(), original).unwrap();
+        assert!(store.load_or_init().is_err());
+        let config = Config {
+            version: 99,
+            ..Config::default()
+        };
+        assert!(store.save(&config).is_err());
+        assert_eq!(fs::read(store.config_path()).unwrap(), original.as_slice());
+        assert!(!store.backup_path().exists());
+        let _ = fs::remove_dir_all(home);
     }
 }
