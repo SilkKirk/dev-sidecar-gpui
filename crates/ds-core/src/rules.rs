@@ -681,8 +681,8 @@ impl RuleSet {
             if !rule.enabled {
                 continue;
             }
-            let include_pairs = !truncated_by_pairs
-                && rules_considered < crate::rule_audit::MAX_AUDIT_RULES;
+            let include_pairs =
+                !truncated_by_pairs && rules_considered < crate::rule_audit::MAX_AUDIT_RULES;
             if include_pairs {
                 rules_considered += 1;
             }
