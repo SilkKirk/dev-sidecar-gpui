@@ -252,9 +252,9 @@ cargo build --release -p ds-gpui
 
 ### 6.6 系统代理（`system_proxy.rs`）
 
-- 只支持 Windows 当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`，
-  写入 `ProxyEnable`、`ProxyServer`、`ProxyOverride` 并调用 WinINet 刷新；不修改 HKLM。
-- 非 Windows 必须返回可操作错误，UI 说明手动配置；不得假装成功。
+- Windows 后端只操作当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`， 写入 `ProxyEnable`、`ProxyServer`、`ProxyOverride` 并调用 WinINet 刷新；不修改 HKLM。
+- macOS/Linux GNOME 后端位于 `system_proxy/portable.rs`：只通过可注入 `CommandRunner` 以参数数组调用 `networksetup`/`gsettings`，禁止 shell/sudo；macOS 只处理 `-listallnetworkservices` 中未禁用服务，Linux 首版只支持 GNOME schema 并最后写 `mode=manual`。地址必须校验 ASCII 主机/IPv4 或方括号 IPv6 + 有效端口；绕过项拒绝控制字符/超限。状态解析与失败必须可见；关闭只恢复直连/关闭代理状态，不保存还原应用前原生代理端点或绕过列表，得到 fake runner 测试但不执行真实命令；CI 仅覆盖 Windows fake，实机未验证必须标注。其他 Unix 仍返回可操作错误。
+- 其他非 Windows 目标必须返回可操作错误，UI 说明手动配置；不得假装成功。
 - UI 的 `system_proxy_owned` 标志表示“当前系统代理是否由本次应用运行设置”，只有它为真时
   自动恢复才应关闭系统代理；停止代理和退出应用都会尝试恢复，并报告失败。
 - 自动设置必须由 `system_proxy.auto_enable` 控制；系统代理地址取 `server.client_address()`，
@@ -378,7 +378,7 @@ cargo build --release -p ds-gpui
 - 网络集成测试必须设置读超时和整体超时，失败时能退出而不是拖满 job 时限。
 - 代理测试至少覆盖：重定向/Mock/上游改写、HTTPS MITM 端到端、CA 持久化与重置、规则非法正则、
   停用规则、配置默认值与错误校验、统计与日志格式。
-- 当前 `main` 基线（`v0.6.0`）为 111 项 `ds-core` 测试全部通过；DNS 优选与用户态上游路由新增 14 项达到 125 项；响应头跨首读分块复用新增 6 项达到 131 项；上游连接池资格解耦新增 5 项达到 136 项；可选固定长度请求体流式转发新增 4 项达到 140 项；chunked 请求体流式转发新增 2 项达到 142 项；WebSocket 可选空闲超时新增 2 项达到 144 项；包源临时环境片段安全导出新增 2 项达到 146 项；静态 PAC 预览与安全转义新增 3 项达到 149 项；Xget GitHub 静态模板新增 1 项，本分支基线为 150 项全部通过（应用图标与版本元数据后为 111 项；开机自启后为 111 项；退出/停止恢复保护后为 106 项；交互式修复动作后为 100 项；规则重叠/可达性分析后为 97 项；本地 JSON5 规则导入后为 92 项；静态规则模板库后为 86 项；`v0.4.0` 发布基线为 71 项；`v0.2.0` 发布基线为 24 项）。新增测试后更新相关文档中的基线数字，
+- 当前 `main` 基线（`v0.6.0`）为 111 项 `ds-core` 测试全部通过；DNS 优选与用户态上游路由新增 14 项达到 125 项；响应头跨首读分块复用新增 6 项达到 131 项；上游连接池资格解耦新增 5 项达到 136 项；可选固定长度请求体流式转发新增 4 项达到 140 项；chunked 请求体流式转发新增 2 项达到 142 项；WebSocket 可选空闲超时新增 2 项达到 144 项；包源临时环境片段安全导出新增 2 项达到 146 项；静态 PAC 预览与安全转义新增 3 项达到 149 项；Xget GitHub 静态模板新增 1 项达到 150 项；macOS/Linux GNOME 系统代理命令后端新增 6 项，本分支基线为 156 项全部通过（应用图标与版本元数据后为 111 项；开机自启后为 111 项；退出/停止恢复保护后为 106 项；交互式修复动作后为 100 项；规则重叠/可达性分析后为 97 项；本地 JSON5 规则导入后为 92 项；静态规则模板库后为 86 项；`v0.4.0` 发布基线为 71 项；`v0.2.0` 发布基线为 24 项）。新增测试后更新相关文档中的基线数字，
   但不得把历史记录中的旧 run ID/旧哈希伪造成当前结果。
 - **CI 是测试结果的唯一权威**；不得在本地伪造“已运行”输出。
 

@@ -1,9 +1,13 @@
 //! Current-user system proxy integration.
 //!
-//! Windows is implemented through HKCU Internet Settings. Other platforms report
-//! `supported = false`; the desktop UI then explains how to configure them manually.
+//! Windows uses HKCU Internet Settings. macOS uses `networksetup` for enabled
+//! network services; Linux uses GNOME `gsettings` manual HTTP/HTTPS proxy keys.
+//! Other Unix targets report unsupported and the UI explains manual setup.
 
 use anyhow::Result;
+
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+mod portable;
 
 #[derive(Debug, Clone, Default)]
 pub struct SystemProxyStatus {
@@ -13,7 +17,7 @@ pub struct SystemProxyStatus {
 }
 
 pub fn is_supported() -> bool {
-    cfg!(windows)
+    cfg!(windows) || cfg!(target_os = "macos") || cfg!(target_os = "linux")
 }
 
 #[cfg(windows)]
@@ -99,18 +103,38 @@ mod platform {
 
 #[cfg(not(windows))]
 mod platform {
-    use anyhow::{Result, bail};
+    use anyhow::Result;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    use anyhow::bail;
 
     use super::SystemProxyStatus;
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn status() -> SystemProxyStatus {
+        super::portable::native_status()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     pub fn status() -> SystemProxyStatus {
         SystemProxyStatus::default()
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn enable(address: &str, bypass: &[String]) -> Result<()> {
+        super::portable::native_enable(address, bypass)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     pub fn enable(_address: &str, _bypass: &[String]) -> Result<()> {
         bail!("当前平台暂不支持自动设置系统代理，请手动把 HTTP 与 HTTPS 代理指向本应用地址")
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn disable() -> Result<()> {
+        super::portable::native_disable()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     pub fn disable() -> Result<()> {
         bail!("当前平台暂不支持自动恢复系统代理")
     }

@@ -147,6 +147,14 @@
 |---|---|---|
 | `auto_enable` | `true` | 启动代理成功后自动设置当前用户系统代理。关闭时可在“系统与设置”页手动设置。 |
 | `bypass` | `["localhost", "127.*", "10.*", "172.16.*", "192.168.*", "<local>"]` | 写入 Windows `ProxyOverride` 的绕过项，用 `;` 连接。 |
+跨平台后端（阶段 5.1 首增量）：
+
+- **Windows** 保持当前实现：通过 HKCU `Internet Settings` 写入 `ProxyEnable`、`ProxyServer`、可选 `ProxyOverride`（`bypass` 用 `;` 连接）并调用 WinINet 通知刷新。
+- **macOS** 通过参数数组调用 `networksetup -listallnetworkservices`，对每个未标 `*` 的已启用网络服务设置 HTTP/HTTPS 手动代理，`bypass` 非空时传给 `-setproxybypassdomains`；关闭时对列出的服务尝试关闭 web/secure 代理状态，个别失败继续处理其余服务后报告错误。
+- **Linux（首版仅 GNOME）** 通过参数数组调用 `gsettings`：设置 `org.gnome.system.proxy.http/https` 的 `host`/`port`，`bypass` 转成 GVariant 字符串数组写入 `org.gnome.system.proxy ignore-hosts`（仅非空时），最后写入 `mode` 为 `manual`；关闭只把 `org.gnome.system.proxy mode` 设为 `none`。需系统提供 `gsettings` 与对应 schema；非 GNOME 桌面不支持，KDE/环境变量属于后续子项。
+- 所有后端都只由现有“设为系统代理/恢复直连”按钮和自动设置开关触发，不新增配置字段；Unix 后端不调用 shell/sudo/管理员权限，只启动固定程序并传参数数组。代理地址只接受 ASCII 主机名/IP 与 1..=65535 端口（IPv6 必须方括号），绕过项去除首尾空白、拒绝控制字符且上限 128 项。
+- `bypass` 是跨平台共享字段，条目会按各平台原样传入；Windows 的 `127.*`、`<local>` 等写法在其他平台的原生匹配语义未保证，实机使用时应按平台语法检查或调整。关闭操作仅恢复“直连/关闭代理状态”，不保存也不还原用户原先手工配置的代理地址、端口或绕过列表；这不是完整原配置快照事务。
+- macOS 与 GNOME 后端只在目标平台编译真实 runner；CI 仅在 Windows 上通过 fake runner 验证参数构造、状态解析、失败处理与输入校验，**尚未在 macOS/Linux 实机验证**。macOS 修改网络服务可能受系统授权限制；`gsettings` 只覆盖当前桌面用户的 GNOME 代理设置，不会修改环境变量或系统级配置。
 
 ### `autostart`
 

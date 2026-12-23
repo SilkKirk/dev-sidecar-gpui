@@ -3030,7 +3030,15 @@ impl DevSidecarApp {
                                 .text_xs()
                                 .text_color(rgb(MUTED))
                                 .child(if system_proxy::is_supported() {
-                                    "Windows 通过 HKCU Internet Settings 写入并通知 WinINet 刷新；停止代理或退出应用时会尝试恢复直连。"
+                                    if cfg!(windows) {
+                                        "Windows 通过 HKCU Internet Settings 写入并通知 WinINet 刷新；停止代理或退出应用时会尝试恢复直连。"
+                                    } else if cfg!(target_os = "macos") {
+                                        "macOS 通过 networksetup 对已启用的网络服务设置 HTTP/HTTPS 代理；停止或退出时尝试关闭代理开关。该后端尚未在 macOS 实机验证，失败时请按提示检查或手动配置。"
+                                    } else if cfg!(target_os = "linux") {
+                                        "Linux 通过 GNOME gsettings 设置当前用户 HTTP/HTTPS 手动代理；停止或退出时切回直连。需系统提供 gsettings 与代理 schema，尚未在 Linux 实机验证；非 GNOME 桌面请手动配置。"
+                                    } else {
+                                        "当前平台暂不支持自动设置系统代理，请手动将 HTTP 与 HTTPS 代理指向本应用地址。"
+                                    }
                                 } else {
                                     "当前平台暂不支持自动设置系统代理，请手动将 HTTP 与 HTTPS 代理指向本应用地址。"
                                 }),
