@@ -82,6 +82,9 @@ impl Config {
         if self.server.default_timeout_ms < 100 {
             bail!("server.default_timeout_ms 不能小于 100");
         }
+        if self.server.websocket_idle_timeout_secs > 3600 {
+            bail!("server.websocket_idle_timeout_secs 必须为 0（关闭）或 1..=3600");
+        }
         if self.rules.len() > 1024 {
             bail!("规则数量不能超过 1024");
         }
@@ -123,6 +126,8 @@ pub struct ServerConfig {
     pub max_header_bytes: usize,
     /// Opt-in streaming for fixed-length forwarded request bodies. Defaults off.
     pub stream_request_body: bool,
+    /// Opt-in idle timeout for confirmed WebSocket 101 tunnels. Zero disables it.
+    pub websocket_idle_timeout_secs: u64,
 }
 
 impl Default for ServerConfig {
@@ -136,6 +141,7 @@ impl Default for ServerConfig {
             max_request_body_bytes: 32 * 1024 * 1024,
             max_header_bytes: 64 * 1024,
             stream_request_body: false,
+            websocket_idle_timeout_secs: 0,
         }
     }
 }
@@ -323,6 +329,22 @@ mod tests {
             parse_config_text(r#"{"version":1,"server":{"port":31200},"rules":[]}"#).unwrap();
         assert!(!legacy.server.stream_request_body);
         assert_eq!(legacy.server.port, 31200);
+    }
+
+    #[test]
+    fn websocket_idle_timeout_is_opt_in_bounded_and_legacy_compatible() {
+        assert_eq!(Config::default().server.websocket_idle_timeout_secs, 0);
+        let legacy =
+            parse_config_text(r#"{"version":1,"server":{"port":31200},"rules":[]}"#).unwrap();
+        assert_eq!(legacy.server.websocket_idle_timeout_secs, 0);
+        for seconds in [0, 1, 3600] {
+            let mut config = Config::default();
+            config.server.websocket_idle_timeout_secs = seconds;
+            config.validate().unwrap();
+        }
+        let mut invalid = Config::default();
+        invalid.server.websocket_idle_timeout_secs = 3601;
+        assert!(invalid.validate().is_err());
     }
 
     #[test]
