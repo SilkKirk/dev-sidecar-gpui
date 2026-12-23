@@ -1639,8 +1639,14 @@ mod tests {
                     .map(|rule| rule.id.as_str()),
                 Some(key)
             );
-            assert!(set.match_request("github.com", "/owner/repo/issues").is_none());
-            assert!(set.match_request("raw.githubusercontent.com", "/owner/repo/main/README.md").is_none());
+            assert!(
+                set.match_request("github.com", "/owner/repo/issues")
+                    .is_none()
+            );
+            assert!(
+                set.match_request("raw.githubusercontent.com", "/owner/repo/main/README.md")
+                    .is_none()
+            );
         }
     }
 }
