@@ -4495,10 +4495,7 @@ impl DevSidecarApp {
                 "PAC、增强模式与工具链自动化",
                 "PAC 仅静态预览，不写入系统设置；Overwall 未迁移。npm/pip 持久环境变量自动化按 RFC 5.4 暂缓，仅提供当前 shell 片段。",
             ),
-            (
-                "桌面交付",
-                "托盘、安装包、代码签名与自动更新尚未实现。",
-            ),
+            ("桌面交付", "托盘、安装包、代码签名与自动更新尚未实现。"),
         ];
         let implemented_panel = list_panel(
             "已实现",
