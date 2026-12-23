@@ -16,8 +16,9 @@ use ds_core::{
     StatsSnapshot, TargetProbeReport, Tool, ToolchainManager, ToolchainState, ToolchainStatus,
     apply_autostart, apply_decision, apply_plan, autostart_registry, autostart_supported,
     block_after_failure, blocked_message, command_line, convert_rule_text, default_home,
-    package_source_environment_snippet, plan_autostart, plan_from_finding, rule_templates,
-    run_github_diagnostics_blocking, run_routing_probes_blocking, system_proxy, undo_plan,
+    generate_pac_preview, package_source_environment_snippet, plan_autostart, plan_from_finding,
+    rule_templates, run_github_diagnostics_blocking, run_routing_probes_blocking, system_proxy,
+    undo_plan,
 };
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement, PathPromptOptions, Render,
@@ -512,6 +513,32 @@ impl DevSidecarApp {
                     ))
                 }
                 Err(error) => Notice::error(format!("生成临时环境片段失败：{error:#}")),
+            },
+        );
+        cx.notify();
+    }
+
+    fn copy_pac_preview(&mut self, cx: &mut Context<Self>) {
+        self.notice = Some(
+            match generate_pac_preview(
+                &self.config.rules,
+                &self.config.server.client_address(),
+            ) {
+                Ok(preview) => {
+                    let summary = if preview.fallback_all_proxy {
+                        format!(
+                            "存在 {} 条无法按 host 转换的启用规则，全部 URL 走代理",
+                            preview.unsupported_rule_ids.len()
+                        )
+                    } else {
+                        format!("按 {} 个 host 模式匹配", preview.host_patterns.len())
+                    };
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(preview.script));
+                    Notice::ok(format!(
+                        "已复制 PAC 预览（{summary}）；仅复制文本，未写入系统代理设置"
+                    ))
+                }
+                Err(error) => Notice::error(format!("生成 PAC 预览失败：{error:#}")),
             },
         );
         cx.notify();
@@ -2145,6 +2172,122 @@ impl DevSidecarApp {
             );
         }
         root = root.child(import_panel);
+
+        // Static PAC preview: copy-only, no AutoConfigURL/registry/file writes.
+        match generate_pac_preview(&rules, &self.config.server.client_address()) {
+            Ok(preview) => {
+                let mut panel = div()
+                    .w_full()
+                    .rounded_xl()
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT))
+                                    .child("PAC 预览（只读）"),
+                            )
+                            .child(pill("仅复制 · 不写入系统设置", BLUE, BLUE_SOFT)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("从当前启用的规则生成静态 JavaScript 文本。PAC 只在 host 粒度判断：命中的 host 返回 PROXY，未命中返回 DIRECT；path 粒度不参与 PAC，可能比代理规则多路由但不会漏掉启用规则的 host。所有启用动作（含 pass）都按走代理处理，不为命中项提供 DIRECT 回退。若存在无法保守转换的 host 正则，则整个 PAC 回退为所有 URL 走 PROXY。"),
+                    );
+                if preview.fallback_all_proxy {
+                    panel = panel.child(
+                        div()
+                            .w_full()
+                            .p_3()
+                            .rounded_lg()
+                            .bg(rgb(WARN_SOFT))
+                            .text_xs()
+                            .text_color(rgb(WARN))
+                            .child(format!(
+                                "全代理回退：启用的 host 正则规则无法按 host 安全转换（规则：{}）。",
+                                preview.unsupported_rule_ids.join(", ")
+                            )),
+                    );
+                } else if preview.host_patterns.is_empty() {
+                    panel = panel.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("当前没有启用规则，因此 PAC 对所有 URL 返回 DIRECT。"),
+                    );
+                } else {
+                    panel = panel.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format!(
+                                "已启用规则归并为 {} 个去重 host 模式：{}",
+                                preview.host_patterns.len(),
+                                preview.host_patterns.join("、")
+                            )),
+                    );
+                }
+                panel = panel
+                    .child(
+                        div()
+                            .id("pac-preview-script")
+                            .w_full()
+                            .p_3()
+                            .rounded_lg()
+                            .bg(rgb(PANEL_ALT))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .font_family("Consolas")
+                            .text_xs()
+                            .text_color(rgb(TEXT_SOFT))
+                            .child(preview.script.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                button("复制 PAC 文本", ButtonKind::Secondary)
+                                    .id("pac-copy-script")
+                                    .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                                    .on_click(cx.listener(|this, _, _, cx| this.copy_pac_preview(cx))),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child("只写剪贴板；不写入 Windows AutoConfigURL、注册表或文件，也不执行脚本。"),
+                            ),
+                    );
+                root = root.child(panel);
+            }
+            Err(error) => {
+                root = root.child(
+                    div()
+                        .w_full()
+                        .p_3()
+                        .rounded_xl()
+                        .bg(rgb(WARN_SOFT))
+                        .text_xs()
+                        .text_color(rgb(WARN))
+                        .child(format!("无法生成 PAC 预览：{error:#}")),
+                );
+            }
+        }
+
         if let Ok(set) = RuleSet::compile(&rules) {
             let findings = set.audit();
             if !findings.is_empty() {
