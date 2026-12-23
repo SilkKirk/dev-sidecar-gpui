@@ -355,8 +355,9 @@ async fn handle_connect(
     state: Arc<ProxyRuntime>,
     started: Instant,
 ) -> Result<()> {
-    let (host, port) = split_host_port(&head.target, 443)
-        .with_context(|| format!("无效的 CONNECT 目标 `{}`", head.target))?;
+    // Do not echo the raw request target into traffic logs: a malformed target
+    // can carry query parameters and credentials that must stay out of JSONL.
+    let (host, port) = split_host_port(&head.target, 443).context("无效的 CONNECT 目标")?;
     let host = normalize_host(&host);
     let should_intercept = state.options.intercept
         && state
@@ -3534,8 +3535,7 @@ fn parse_request_target(
     fallback_port: u16,
 ) -> Result<RequestTarget> {
     if head.target.starts_with("http://") || head.target.starts_with("https://") {
-        let url = Url::parse(&head.target)
-            .with_context(|| format!("无法解析绝对 URL `{}`", head.target))?;
+        let url = Url::parse(&head.target).context("无法解析绝对 URL")?;
         let host = url.host_str().context("绝对 URL 缺少主机名")?.to_string();
         let host = normalize_host(&host);
         let port = url
@@ -3558,7 +3558,7 @@ fn parse_request_target(
     }
 
     if !head.target.starts_with('/') && head.target != "*" {
-        bail!("不支持的请求目标 `{}`", head.target);
+        bail!("不支持的请求目标");
     }
     let (host, port) = if let Some(host_header) = head.header("host") {
         split_host_port(host_header, fallback_port)?
@@ -4090,6 +4090,57 @@ mod tests {
         assert_eq!(snapshot.forwarded, 1);
         assert_eq!(snapshot.recent[0].path, "/o/r/releases/download/v1/a.zip");
         assert_eq!(snapshot.recent[2].status, Some(200));
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn malformed_request_errors_do_not_leak_raw_query_to_logs_or_responses() {
+        let config = test_config(Vec::new());
+        let home = temp_home();
+        let log_path = home.join("logs").join("traffic.jsonl");
+        let stats = Arc::new(Stats::new(Some(log_path.clone())));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        let sentinels = ["SECRET_MALFORMED_QUERY", "SECRET_UNSUPPORTED_QUERY"];
+
+        let malformed = format!(
+            "GET http://?token={} HTTP/1.1\r\nHost: invalid.test\r\nConnection: close\r\n\r\n",
+            sentinels[0]
+        );
+        let first = raw_http(proxy.local_addr(), &malformed);
+        assert!(first.starts_with("HTTP/1.1 400"), "{first}");
+        assert!(!first.contains(sentinels[0]), "{first}");
+
+        let unsupported = format!(
+            "GET invalid-target?token={} HTTP/1.1\r\nHost: invalid.test\r\nConnection: close\r\n\r\n",
+            sentinels[1]
+        );
+        let second = raw_http(proxy.local_addr(), &unsupported);
+        assert!(second.starts_with("HTTP/1.1 400"), "{second}");
+        assert!(!second.contains(sentinels[1]), "{second}");
+
+        // The response can reach the client just before the failed record lands.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 2);
+        assert_eq!(snapshot.failed, 2);
+        for record in &snapshot.recent {
+            assert_eq!(record.path, "/");
+            assert!(
+                record
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| !error.is_empty())
+            );
+        }
+        let serialized = serde_json::to_string(&snapshot).unwrap();
+        let log = fs::read_to_string(&log_path).unwrap();
+        for sentinel in sentinels {
+            assert!(!serialized.contains(sentinel));
+            assert!(!log.contains(sentinel));
+        }
         let _ = fs::remove_dir_all(home);
     }
 
