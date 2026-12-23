@@ -331,6 +331,32 @@ pub fn rule_templates() -> Vec<RuleTemplate> {
             },
         },
         RuleTemplate {
+            key: "xget-github-release-example",
+            summary: "示例：将 GitHub Release 附件请求 302 到公共 Xget 实例 https://xget.xi-xu.me/gh；第三方服务会看到仓库/文件请求与来源 IP，可用性与隐私不保证，启用前请确认。",
+            rule: Rule {
+                id: "xget-github-release-example".into(),
+                name: "Xget GitHub Release 加速（示例）".into(),
+                description: "示例：将 GitHub Release 附件请求 302 到公共 Xget 实例 https://xget.xi-xu.me/gh；第三方服务会看到仓库/文件请求与来源 IP，可用性与隐私不保证，启用前请确认。".into(),
+                enabled: false,
+                host: "github.com".into(),
+                path: r"^/[^/]+/[^/]+/releases/download/.+".into(),
+                action: redirect("https://xget.xi-xu.me/gh"),
+            },
+        },
+        RuleTemplate {
+            key: "xget-github-archive-example",
+            summary: "示例：将 GitHub 仓库 archive（zip / tar.gz）请求 302 到公共 Xget 实例 https://xget.xi-xu.me/gh；第三方服务会看到仓库/文件请求与来源 IP，可用性与隐私不保证。",
+            rule: Rule {
+                id: "xget-github-archive-example".into(),
+                name: "Xget GitHub 源码归档加速（示例）".into(),
+                description: "示例：将 GitHub 仓库 archive（zip / tar.gz）请求 302 到公共 Xget 实例 https://xget.xi-xu.me/gh；第三方服务会看到仓库/文件请求与来源 IP，可用性与隐私不保证。".into(),
+                enabled: false,
+                host: "github.com".into(),
+                path: r"^/[^/]+/[^/]+/archive/.+\.(zip|tar\.gz)$".into(),
+                action: redirect("https://xget.xi-xu.me/gh"),
+            },
+        },
+        RuleTemplate {
             key: "google-fonts-cn",
             summary: "把 fonts.googleapis.com 改写为 fonts.googleapis.cn；TLS 由代理重新发起，目标可用性需自行确认。",
             rule: Rule {
@@ -1574,5 +1600,53 @@ mod tests {
             release.instantiate(&same_id_different_rule).id,
             "github-release-mirror-2"
         );
+    }
+
+    #[test]
+    fn xget_templates_are_disabled_static_examples_for_scoped_github_downloads() {
+        let templates = rule_templates();
+        for (key, expected_path, matched_path) in [
+            (
+                "xget-github-release-example",
+                r"^/[^/]+/[^/]+/releases/download/.+",
+                "/owner/repo/releases/download/v1/asset.zip",
+            ),
+            (
+                "xget-github-archive-example",
+                r"^/[^/]+/[^/]+/archive/.+\.(zip|tar\.gz)$",
+                "/owner/repo/archive/refs/heads/main.tar.gz",
+            ),
+        ] {
+            let template = templates
+                .iter()
+                .find(|template| template.key == key)
+                .unwrap_or_else(|| panic!("missing Xget template {key}"));
+            assert!(!template.rule.enabled);
+            assert_eq!(template.rule.host, "github.com");
+            assert_eq!(template.rule.path, expected_path);
+            match &template.rule.action {
+                Action::Redirect { to, status, .. } => {
+                    assert_eq!(to, "https://xget.xi-xu.me/gh");
+                    assert_eq!(*status, 302);
+                }
+                other => panic!("unexpected Xget action: {other:?}"),
+            }
+            let mut enabled = template.rule.clone();
+            enabled.enabled = true;
+            let set = RuleSet::compile(&[enabled]).unwrap();
+            assert_eq!(
+                set.match_request("github.com", matched_path)
+                    .map(|rule| rule.id.as_str()),
+                Some(key)
+            );
+            assert!(
+                set.match_request("github.com", "/owner/repo/issues")
+                    .is_none()
+            );
+            assert!(
+                set.match_request("raw.githubusercontent.com", "/owner/repo/main/README.md")
+                    .is_none()
+            );
+        }
     }
 }

@@ -47,7 +47,7 @@
 | 自动 DNS 优选与上游路由切换 | ✅ 已实现（opt-in，默认关闭） | 固定 7 个 GitHub 白名单目标；系统 DNS + DoH 候选、逐候选 TCP + 可信 TLS + 最小 HTTP `HEAD /` 响应校验、30 分钟内存缓存；显式“应用最快 IP”后仅用于未被 `rewrite_host` 改写的原始目标，保留 Host/SNI 与证书校验；失败淘汰并回退一次系统 DNS；自动刷新仅在显式开启且代理运行时生效；不改系统 DNS/hosts |
 | 远程配置拉取与合并 | ❌ 未迁移 | 不自动信任远程规则 |
 | Tampermonkey / 响应脚本注入 | ❌ 未迁移 | 不做 JS 执行 |
-| npm 镜像环境变量自动化与 xget / free-eye 等插件 | ❌ 未迁移 | 涉及持久环境变量和更多工具链；当前不会自动写入环境变量，包源仅支持开发工具页的显式预设 |
+| npm 镜像环境变量自动化与 xget / free-eye 等插件 | 🟡 部分已迁移 | npm/pip 的 PowerShell/cmd 临时包源环境片段安全导出已完成（仅复制，不落盘不执行），Xget GitHub Release/archive 静态规则模板已完成（默认停用）；持久环境变量自动化、free-eye、远程插件/脚本与 Node 运行时未实现 |
 | P2P / 共享节点 | ❌ 未迁移 | 上游也处于受控发布状态 |
 | ECH / Cloudflare 优选路由 | ❌ 未迁移 | 依赖较新的 TLS 扩展与网络探测 |
 | 增强/Overwall 模式、PAC | ❌ 未迁移 | 可基于规则引擎扩展 |
@@ -59,7 +59,7 @@
 | `rewrite_host` 请求/响应头编辑 | ✅ 已实现（静态键值） | `request_headers` / `response_headers` 可设置或删除头；拒绝 Host、Content-Length、Transfer-Encoding、Connection、Expect、Content-Encoding 等受保护头；响应正文仍流式转发 |
 | 本地动作静态响应头 | ✅ 已实现（静态键值） | `redirect`/`block`/`mock` 的 `headers` 可补充 CORS/Cache-Control/Retry-After 等；拒绝 Content-Type、帧/逐跳/编码/升级/WebSocket 握手头，Redirect 另禁 Location；Content-Length 始终由实际正文生成 |
 | 规则安全审计（只读） | ✅ 已实现（规则生态第一增量） | 提示明确全主机模式触发宽泛 TLS 拦截、`rewrite_host.insecure`、静态敏感认证请求头、`redirect.to` URL 用户信息与可证明的同范围后项遮蔽；凭据提示不回显值，不修改规则，不做完整正则重叠/语言包含分析 |
-| 规则模板库（本地静态） | ✅ 已实现（规则生态第二增量） | “代理规则”页 9 个内置静态模板（GitHub Release/archive/raw、Google Fonts/AJAX、reCAPTCHA、遥测 Mock、阻断示例、HuggingFace 示例），展示 host/path/动作详情；不联网、不执行脚本；语义相同（host/path/action）已有规则显示“已存在”；添加即生成默认停用且唯一 ID（已占用则 `-2`/`-3`）的规则，编译/热更新/保存失败回滚；默认配置已含全部 9 条模板，删除或修改后可重新添加。仅静态模板，不含上游 JSON5 导入转换器、复杂重叠分析或模板自动应用 |
+| 规则模板库（本地静态） | ✅ 已实现（规则生态第二增量，后扩展 Xget 示例） | “代理规则”页现有 11 个内置静态模板：原 9 个（GitHub Release/archive/raw、Google Fonts/AJAX、reCAPTCHA、遥测 Mock、阻断示例、HuggingFace 示例）加 5.3 的 Xget GitHub Release/archive 两个示例。展示 host/path/动作详情；不联网、不执行脚本；语义相同（host/path/action）已有规则显示“已存在”；添加即生成默认停用且唯一 ID（已占用则 `-2`/`-3`）的规则，编译/热更新/保存失败回滚；默认配置仍只含原 9 条规则，两个 Xget 示例需用户显式添加且默认停用。仅静态模板，不含上游 JSON5 导入转换器、复杂重叠分析或模板自动应用 |
 | 客户端顺序 keep-alive | ✅ 已实现（本地、定长、chunked 与 close-delimited 重分帧转发响应） | Redirect/Block/Mock 成功响应，完整响应头（可跨首读有界聚合）、单一定长 Content-Length、无 TE 的转发响应，完整头、唯一 `Transfer-Encoding: chunked`、无 CL 的 200–599 转发响应，以及完整头、无 CL/TE 的 HTTP/1.1 200–599（非 204/205/304）close-delimited 转发响应可复用同一客户端连接；chunked 原样流式转发帧/扩展/trailer 并有界校验边界；close-delimited 响应重写为 chunked 分帧并按读取块流式转发，上游干净 EOF 后写终止块；无流水线，不符合条件仍关闭；跨首读聚合超限/提前 EOF/畸形按 502/Failed 关闭；上游池资格与客户端复用解耦：非 WebSocket、未命中 DNS 路由且无请求体 framing 的 HTTP/1.1 上游安全无体方法 GET/HEAD/OPTIONS/TRACE 在完整无多余字节定长/chunked（或 HEAD 无正文头）响应后可将上游连接放回空闲池，即使客户端 Connection: close 或 HTTP/1.0；POST/PUT/PATCH/DELETE、带请求体或非安全方法仍不池化 |
 | 上游连接池与 keep-alive | ✅ 已实现（上游池资格已与客户端复用解耦） | 仅对非 WebSocket、未命中 DNS 路由、无 Content-Length/Transfer-Encoding/Expect/Upgrade 的 HTTP/1.1 上游安全无体方法 GET/HEAD/OPTIONS/TRACE 发送 `Connection: keep-alive`，即使客户端 Connection: close 或 HTTP/1.0；POST/PUT/PATCH/DELETE、带请求体/Expect/Upgrade/非幂等请求仍发送 close 且不池化、不重试。HTTP/1.1、Connection/Proxy-Connection token 仅 keep-alive 或缺失、响应为完整无多余字节的定长或合法 chunked（HEAD 无正文且头后无额外字节）时放入有界池（30 秒、每 key 4 条、总量 16；key 含 scheme/host/port/有效 SNI/insecure）。池中陈旧连接失败只丢弃并仅对同一安全无体请求重试一次新连接；close-delimited、多余字节、错误或非安全/带体请求不池化，不实现 HTTP/2、后台清理或预建连接。非复用客户端的可池化定长/chunked/HEAD 响应强制 Connection: close 并关闭 |
 
@@ -144,7 +144,7 @@
 
 - **5.1 macOS/Linux 自动系统代理（L）**：在 `ds-core` 抽象系统代理后端 trait，保留 Windows 现有实现；macOS 通过 `networksetup` 参数数组按网络服务设置/恢复，Linux 先支持 GNOME `gsettings`（KDE/环境变量作为后续独立子项）；记录归属、失败可见、恢复失败可操作。CI 增加可行的核心编译/测试任务前先评估成本，命令构造与后端用 fake runner 做单元测试，不读写真实系统设置；无目标平台实机条件时明确标注未实机验证。
 - **5.2 PAC 生成与增强/Overwall 模式（M/L，设计门；🧭 静态预览/复制首增量已完成，系统写入/Overwall 未实现）**：新增纯函数 `generate_pac_preview` 与代理规则页只读预览/复制（`pac-preview-script`、`pac-copy-script`）。PAC 按启用规则（含 pass）的精确 host 或 `*`/`?` 通配做 host 级保守选择，忽略 path 粒度（可能多路由但不会漏路由）；命中返回单个 `PROXY <client_address>`、不附 DIRECT 回退；未命中 DIRECT；无启用规则全部 DIRECT。启用 host 正则/无法安全表示模式时整个 PAC 回退为全 PROXY 并报告规则 ID；停用规则忽略、重复模式去重。代理 endpoint 仅允许受限 ASCII host/port 字符并拒绝空白/控制/超长输入（IPv6 方括号可用）。按钮只写剪贴板，不写文件、Windows AutoConfigURL/注册表、不执行脚本、不新增配置字段；不读取远程脚本。新增 3 项纯函数测试，CI run `51247509616` 全绿（`ds-core` 149 passed / 0 failed）；未在本机运行 GUI/浏览器 PAC 引擎或写真实 AutoConfigURL。将 PAC 写入系统设置、Overwall/增强模式、远程脚本仍为后续独立设计门，当前不得描述为已实现。
-- **5.3 xget / free-eye 类扩展（M）**：优先把可静态表达的能力做成内置静态规则模板/工具链配置预设（经规则审计与显式启用），不引入远程插件代码或 Node 运行时；每类扩展须列出影响域名、动作与隐私说明。
+- **5.3 xget / free-eye 类扩展（M，🚧 部分完成：Xget GitHub 下载静态模板）**：新增 `xget-github-release-example` 与 `xget-github-archive-example` 两个内置静态模板，仅对 `github.com` 的 Release `/owner/repo/releases/download/...` 与 archive zip/tar.gz 路径以 302 重定向到公共 Xget 实例前缀 `https://xget.xi-xu.me/gh`；不覆盖 raw host 或普通仓库路径，不自动启用，不下载/执行远程规则、脚本或 Node 插件，不探测镜像。模板说明与 SECURITY 明确 Xget 官方 README 标注预部署公共实例仅评估/试用、生产应自托管，第三方会看到仓库/文件请求与来源 IP，可用性与隐私不保证。新增 1 项测试验证默认停用、host/path/302 前缀、命中的下载路径及不匹配 issues/raw host；CI run `51251400429` 全绿（`ds-core` 150 passed / 0 failed）。未在本机运行 GUI 或访问镜像验证可用性；free-eye 未核实可静态表达的公开语义，本轮未添加；不引入远程插件或脚本。
 - **5.4 npm 镜像环境变量自动化（设计门；✅ 安全导出已完成，持久自动化未实现）**：新增纯函数 `package_source_environment_snippet` 与工具链卡片预览/复制，仅对 npm/pip 生成 PowerShell `$env:NPM_CONFIG_REGISTRY = '...'`/`$env:PIP_INDEX_URL = '...'` 或 cmd `set "VAR=..."` 临时包源片段。URL 复用 HTTPS、无内嵌凭据、无查询串/片段校验，并额外限定 ASCII 安全字符 `[A-Za-z0-9:/._~+-]` 与 2048 字节上限；只输出包源变量，不含代理变量。UI 仅在 Applied 的 `applied_source`（或官方默认）及 NotApplied 的已识别内置预设/官方默认显示片段；Modified、Invalid 或无法识别的自定义 `observed_source` 不生成，避免错误导出。按钮 id `toolchain-env-powershell-<tool>`/`toolchain-env-cmd-<tool>`，只写剪贴板并提示仅当前 shell 生效；不落盘、不执行、不写环境变量/注册表，不读取剪贴板，不新增配置字段。新增 2 项纯函数测试（四种 npm/pip × PowerShell/cmd 精确输出、Git 拒绝、危险 URL/字符拒绝）；CI run `51243960287` 全绿（`ds-core` 146 passed / 0 failed）。未在本机运行 GUI/真实 shell；完整持久环境变量自动化、快照/应用/恢复/外部修改冲突检测仍为后续独立设计门，不得描述为已实现。
 - **5.5 远程配置拉取与合并（当前非目标；允许本地配置包）**：默认继续离线，不自动拉取远程规则。可在阶段 1 的规则导入/导出基础上提供本地配置包校验与差异预览；任何远程 URL 自动/手动拉取合并都需先决定信任模型（签名、来源、回滚），未经设计门不做。
 - **5.6 Tampermonkey / 响应脚本注入（长期非目标）**：不在代理进程内执行 JS、不下载油猴脚本；保留 `mock`/`redirect`/静态头等声明式能力作为替代。不将“未迁移”误写成“计划实现”。
@@ -177,7 +177,7 @@
 3. 阶段 2：退出/停止恢复保护（2.1，已完成）→ 开机自启（2.2，已完成）→ 图标/版本元数据（2.3，已完成）；2.4 托盘先做独立 spike，再决定是否纳入 `v0.7.0`。
 4. 阶段 3：诊断白名单（3.1，已完成）→ 候选缓存与用户态路由（3.2/3.3，已完成）→ UI（3.5，已完成）→ 显式 opt-in 自动刷新（3.4，已完成）；ECH 单独立项，不在首版承诺。
 5. 阶段 4：4.1 跨首读头复用、4.2 上游池资格解耦、4.3 可选请求体流式上传、4.4 可选 WebSocket 空闲超时均已完成；4.5 HTTP/2/HTTP/3 预研/RFC 已完成，结论为暂缓实现（No-Go for now），不引入依赖、不改变默认 HTTP/1.1；未来需独立 G1 原型/评审。
-6. 阶段 5：5.4 的安全导出（npm/pip 临时包源环境片段）与 5.2 的首个安全增量（静态 PAC 只读预览/复制）已完成；5.2 的系统 PAC 写入/Overwall、5.1、5.3、5.4 持久自动化、5.5+ 按设计门/优先级推进；阶段 6 需外部签名、打包条件。任何非目标项不因“打开截图看到 ❌”而偷偷放宽安全边界。
+6. 阶段 5：5.4 的安全导出（npm/pip 临时包源环境片段）、5.2 的首个安全增量（静态 PAC 只读预览/复制）与 5.3 的首个安全增量（Xget GitHub Release/archive 静态模板）已完成；5.2 系统 PAC 写入/Overwall、5.1、5.3 free-eye/其他扩展、5.4 持久自动化、5.5+ 按设计门/优先级推进；阶段 6 需外部签名、打包条件。任何非目标项不因“打开截图看到 ❌”而偷偷放宽安全边界。
 
 ### 每项工作包的跟踪方式
 
