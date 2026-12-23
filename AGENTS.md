@@ -332,6 +332,11 @@ cargo build --release -p ds-gpui
 - UI 在“代理规则”页显示只读脚本（稳定 id `pac-preview-script`）与“复制 PAC 文本”按钮（`pac-copy-script`）；点击只写剪贴板并提示未写入系统设置，不修改规则/配置。脚本必须清楚显示 host 粒度、path 忽略、host 正则全代理回退等差异；不得把预览按钮改成自动设置系统 PAC。
 - 测试为纯函数：精确/通配/大小写/trim/停用忽略/pass 纳入/path 不参与、host 正则回退与规则 ID、无启用规则全 DIRECT、代理 endpoint 注入/空白/控制/超长拒绝与 IPv6 接受。不得声称已做浏览器 PAC 引擎执行/实机 AutoConfigURL 验证。
 
+### 6.15 持久环境变量
+
+- 5.4 仅完成 [RFC 5.4](docs/RFC-5.4-ENV-AUTOMATION.md)，结论暂缓（No-Go for now）。当前只有 `package_source_environment_snippet` 的只读预览/复制；不得描述成已持久设置；未经用户明确要求并接受 RFC/另开安全评审，不得写用户或系统环境、注册表、配置字段或 UI 应用按钮，也不得调用 setx/shell。
+- 若未来获准：仅 Windows 当前用户 `HKCU\Environment` 的两个固定变量，显式应用/恢复、首次原文快照（含值类型/不存在区分）、Applied/Modified/Invalid 冲突拒绝、部分失败回滚、原值脱敏不记日志；必须用注入 fake backend 测试，CI 不碰真实注册表/环境、不广播。持久值不随停止/退出自动恢复；`WM_SETTINGCHANGE` 仅尽力通知，需用户重启进程/重登并实机验证，其他平台/变量另立门。
+
 ## 7. GPUI 界面规范
 
 - `gpui` 与 `gpui_platform` 必须保持相同版本（当前 `0.3.0`），由 `Cargo.lock` 锁定。
