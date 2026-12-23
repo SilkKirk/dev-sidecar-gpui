@@ -60,6 +60,7 @@ Windows 上应用通过 HKCU `Internet Settings` 写入 `ProxyEnable`、`ProxySe
 “开发工具”页对 Git、npm、pip 的改动是显式的用户级配置写入，不是启动时的隐式副作用：
 
 - 代理键只在用户点击代理“应用”且本地代理正在运行时写入对应工具的默认用户级配置文件（Git、npm、pip）。npm/pip 包源预设则由用户显式点击切换，不要求代理运行；二者都不会写项目文件、系统环境变量或 Windows 注册表，也不会修改工具信任库。
+- 包源临时环境片段（阶段 5.4 安全导出）只生成并复制文本：不落盘、不执行 shell、不写当前用户/系统环境变量、不写注册表，也不改变持久包源配置。生成入口只接受 npm/pip，URL 必须通过 HTTPS、无内嵌凭据、无查询串/片段及无空白/控制字符校验，并进一步限定 ASCII 安全字符 `[A-Za-z0-9:/._~+-]` 和 2048 字节上限；PowerShell 使用单引号赋值、cmd 使用 `set "VAR=..."`，仅输出 `NPM_CONFIG_REGISTRY` 或 `PIP_INDEX_URL`，不含代理变量或任意命令。界面只在 Applied 的 `applied_source`（或官方默认）及 NotApplied 中可精确识别的内置预设/官方默认时显示；Modified、Invalid 或含隐藏部分/自定义 `observed_source` 不生成，且脱敏展示文本绝不作为片段输入。按钮只写剪贴板并提示仅当前 shell 生效；应用不读取剪贴板、不记录片段/URL 到流量日志。持久环境变量自动化仍未实现，不得把此安全导出描述为自动设置或回滚环境。
 - 代理设置不会关闭 `http.sslVerify`、`strict-ssl` 或其他 TLS 证书校验，也不会因代理操作自动新增软件源/镜像。npm/pip 包源切换只接受 HTTPS URL（拒绝内嵌凭据、查询串、片段与控制字符），只写 `registry` 或 `[global] index-url`；不会改 `strict-ssl`、`cafile`、`trusted-host`、`extra-index-url`、`@scope:registry` 等其他键。用户保留的额外源/信任设置仍生效，应自行审计。
 - 内置包源预设指向 npm 官方 registry、npmmirror、PyPI 官方与清华 PyPI 镜像。第三方镜像会看到你的包名、请求元数据与公网 IP，可能滞后、不可用或改变内容呈现；本应用不探测其可用性，也不验证包签名/哈希，完整性校验仍由 npm/pip 客户端完成。HTTPS 保护传输不等于对镜像内容背书。
 - 应用前的配置原文保存在 `%USERPROFILE%\.dev-sidecar\toolchain\*.json`（或 `DEVSIDECAR_HOME` 指定的数据目录）。v2 快照记录代理 URL 与/或包源 URL，并可自动读取旧 v1 代理快照；快照包含原有代理地址中的用户名、密码、令牌或手工配置的自定义源。它们与根证书私钥同属本机敏感数据：不要提交到仓库、粘贴到 issue 或分享整个数据目录。
