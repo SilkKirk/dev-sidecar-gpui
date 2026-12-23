@@ -31,8 +31,8 @@ pub use config::{
     default_home,
 };
 pub use diagnostics::{
-    CheckStatus, DIAGNOSTIC_PORT, DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage,
-    DiagnosticStageKind, DiagnosticsOptions, TcpCandidate, run_github_diagnostics,
+    CandidateCheck, CheckStatus, DIAGNOSTIC_PORT, DIAGNOSTIC_TARGET, DiagnosticReport,
+    DiagnosticStage, DiagnosticStageKind, DiagnosticsOptions, TcpCandidate, run_github_diagnostics,
     run_github_diagnostics_blocking,
 };
 pub use dns_routing::{
