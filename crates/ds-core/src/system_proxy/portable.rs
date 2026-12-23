@@ -260,9 +260,6 @@ mod gnome {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub(super) use gnome::GnomeProxy;
-
 #[cfg(any(test, target_os = "macos"))]
 mod macos {
     use anyhow::{Context, Result, bail};
@@ -411,9 +408,6 @@ mod macos {
     }
 }
 
-#[cfg(any(test, target_os = "macos"))]
-pub(super) use macos::MacOsProxy;
-
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 struct SystemCommandRunner;
 
@@ -434,32 +428,32 @@ impl CommandRunner for SystemCommandRunner {
 
 #[cfg(target_os = "macos")]
 pub(super) fn native_status() -> SystemProxyStatus {
-    MacOsProxy::new(SystemCommandRunner).status()
+    macos::MacOsProxy::new(SystemCommandRunner).status()
 }
 
 #[cfg(target_os = "macos")]
 pub(super) fn native_enable(address: &str, bypass: &[String]) -> Result<()> {
-    MacOsProxy::new(SystemCommandRunner).enable(address, bypass)
+    macos::MacOsProxy::new(SystemCommandRunner).enable(address, bypass)
 }
 
 #[cfg(target_os = "macos")]
 pub(super) fn native_disable() -> Result<()> {
-    MacOsProxy::new(SystemCommandRunner).disable()
+    macos::MacOsProxy::new(SystemCommandRunner).disable()
 }
 
 #[cfg(target_os = "linux")]
 pub(super) fn native_status() -> SystemProxyStatus {
-    GnomeProxy::new(SystemCommandRunner).status()
+    gnome::GnomeProxy::new(SystemCommandRunner).status()
 }
 
 #[cfg(target_os = "linux")]
 pub(super) fn native_enable(address: &str, bypass: &[String]) -> Result<()> {
-    GnomeProxy::new(SystemCommandRunner).enable(address, bypass)
+    gnome::GnomeProxy::new(SystemCommandRunner).enable(address, bypass)
 }
 
 #[cfg(target_os = "linux")]
 pub(super) fn native_disable() -> Result<()> {
-    GnomeProxy::new(SystemCommandRunner).disable()
+    gnome::GnomeProxy::new(SystemCommandRunner).disable()
 }
 
 #[cfg(test)]
