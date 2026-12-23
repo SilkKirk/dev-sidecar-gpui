@@ -247,34 +247,35 @@ mod tests {
     #[test]
     fn bundle_validation_rejects_unknown_fields_versions_duplicates_and_invalid_rules() {
         let base = rule("one", "example.com", ".*", Action::Pass);
-        let valid = export_rule_bundle(&[base.clone()]).unwrap();
+        let single = std::slice::from_ref(&base);
+        let valid = export_rule_bundle(single).unwrap();
         let value: Value = serde_json::from_str(&valid).unwrap();
 
         let mut wrong_format = value.clone();
         wrong_format["format"] = Value::String("other".into());
-        assert!(preview_rule_bundle(&[base.clone()], &wrong_format.to_string())
+        assert!(preview_rule_bundle(single, &wrong_format.to_string())
             .unwrap_err()
             .to_string()
             .contains("格式"));
 
         let mut wrong_version = value.clone();
         wrong_version["version"] = Value::from(99);
-        assert!(preview_rule_bundle(&[base.clone()], &wrong_version.to_string())
+        assert!(preview_rule_bundle(single, &wrong_version.to_string())
             .unwrap_err()
             .to_string()
             .contains("版本"));
 
         let mut unknown_top = value.clone();
         unknown_top["extra"] = Value::Bool(true);
-        assert!(preview_rule_bundle(&[base.clone()], &unknown_top.to_string()).is_err());
+        assert!(preview_rule_bundle(single, &unknown_top.to_string()).is_err());
 
         let mut unknown_rule = value.clone();
         unknown_rule["rules"][0]["unexpected"] = Value::Bool(true);
-        assert!(preview_rule_bundle(&[base.clone()], &unknown_rule.to_string()).is_err());
+        assert!(preview_rule_bundle(single, &unknown_rule.to_string()).is_err());
 
         let mut unknown_action = value.clone();
         unknown_action["rules"][0]["action"]["unexpected"] = Value::Bool(true);
-        assert!(preview_rule_bundle(&[base.clone()], &unknown_action.to_string()).is_err());
+        assert!(preview_rule_bundle(single, &unknown_action.to_string()).is_err());
 
         let duplicate = vec![base.clone(), base.clone()];
         let duplicate_value = serde_json::to_value(RuleBundleWire {
@@ -283,7 +284,7 @@ mod tests {
             rules: duplicate,
         })
         .unwrap();
-        assert!(preview_rule_bundle(&[base.clone()], &duplicate_value.to_string())
+        assert!(preview_rule_bundle(single, &duplicate_value.to_string())
             .unwrap_err()
             .to_string()
             .contains("重复规则 ID"));
