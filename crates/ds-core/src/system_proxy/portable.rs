@@ -47,14 +47,14 @@ fn proxy_host_port(address: &str) -> Result<(String, u16)> {
     {
         bail!("系统代理地址不能包含空白或控制字符");
     }
-    let (host, port_text) = if let Some(rest) = address.strip_prefix('[') {
+    let (host, port_text, is_ipv6) = if let Some(rest) = address.strip_prefix('[') {
         let (host, port) = rest
             .split_once("]:")
             .context("IPv6 系统代理地址必须使用 [host]:port 形式")?;
         if host.parse::<Ipv6Addr>().is_err() {
             bail!("系统代理地址不是有效的 IPv6 地址");
         }
-        (host, port)
+        (host, port, true)
     } else {
         let (host, port) = address
             .rsplit_once(':')
@@ -62,12 +62,13 @@ fn proxy_host_port(address: &str) -> Result<(String, u16)> {
         if host.contains(':') {
             bail!("IPv6 系统代理地址必须使用方括号");
         }
-        (host, port)
+        (host, port, false)
     };
     if host.is_empty() || host.len() > 253 {
         bail!("系统代理主机无效");
     }
-    if host.parse::<Ipv4Addr>().is_err()
+    if !is_ipv6
+        && host.parse::<Ipv4Addr>().is_err()
         && !host.bytes().all(|byte| {
             byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')
         })
