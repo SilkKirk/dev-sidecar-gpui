@@ -41,6 +41,13 @@ struct ParsedHead {
     http11: bool,
 }
 
+fn bind_socket_addr(host: &str, port: u16) -> Result<SocketAddr> {
+    let ip: IpAddr = host
+        .parse()
+        .with_context(|| format!("无法解析监听 IP `{host}`"))?;
+    Ok(SocketAddr::new(ip, port))
+}
+
 impl ParsedHead {
     fn header(&self, name: &str) -> Option<&str> {
         self.headers
@@ -174,14 +181,7 @@ impl RunningProxy {
     ) -> Result<Self> {
         config.validate().context("配置校验失败")?;
         dns_router.configure(&config.dns_routing);
-        let bind_addr: SocketAddr = format!("{}:{}", config.server.host, config.server.port)
-            .parse()
-            .with_context(|| {
-                format!(
-                    "无法解析监听地址 {}:{}",
-                    config.server.host, config.server.port
-                )
-            })?;
+        let bind_addr = bind_socket_addr(&config.server.host, config.server.port)?;
         let std_listener = std::net::TcpListener::bind(bind_addr)
             .with_context(|| format!("无法监听 {bind_addr}（端口可能已被占用）"))?;
         std_listener
@@ -3997,6 +3997,19 @@ mod tests {
         let mut body = vec![0u8; length];
         stream.read_exact(&mut body).unwrap();
         (head_text, body)
+    }
+
+    #[test]
+    fn bind_socket_addr_accepts_ipv4_and_bracketed_ipv6_rendering() {
+        assert_eq!(
+            bind_socket_addr("127.0.0.1", 31181).unwrap().to_string(),
+            "127.0.0.1:31181"
+        );
+        assert_eq!(
+            bind_socket_addr("::1", 31181).unwrap().to_string(),
+            "[::1]:31181"
+        );
+        assert!(bind_socket_addr("not-an-ip", 31181).is_err());
     }
 
     #[test]

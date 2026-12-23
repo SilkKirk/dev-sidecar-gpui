@@ -6,6 +6,17 @@
 //! value is ever written: no service, no admin/UAC, no machine-wide change.
 
 use anyhow::{Result, bail};
+#[cfg(any(windows, test))]
+use anyhow::Context;
+
+#[cfg(any(windows, test))]
+fn check_delete_result(result: std::io::Result<()>) -> Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("删除当前用户开机自启值失败"),
+    }
+}
 
 /// Build the command line stored in the Run value from an executable path and
 /// arguments. The path is quoted and any control characters are rejected.
@@ -132,9 +143,7 @@ mod platform {
             let key = RegKey::predef(HKEY_CURRENT_USER)
                 .open_subkey_with_flags(RUN_KEY, winreg::enums::KEY_ALL_ACCESS)
                 .context("无法打开当前用户的启动项注册表项")?;
-            match key.delete_value(VALUE_NAME) {
-                Ok(()) | Err(_) => Ok(()),
-            }
+            check_delete_result(key.delete_value(VALUE_NAME))
         }
     }
 
@@ -296,5 +305,25 @@ mod tests {
         );
         apply(&registry, &AutostartPlan::Delete, desired).unwrap();
         assert_eq!(registry.read().unwrap(), None);
+    }
+
+    #[test]
+    fn delete_ignores_only_not_found_and_propagates_permission_errors() {
+        assert!(check_delete_result(Ok(())).is_ok());
+        assert!(
+            check_delete_result(Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing"
+            )))
+            .is_ok()
+        );
+        let error = check_delete_result(Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "access denied",
+        )))
+        .unwrap_err();
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains("删除当前用户开机自启值失败"));
+        assert!(rendered.contains("access denied"));
     }
 }
