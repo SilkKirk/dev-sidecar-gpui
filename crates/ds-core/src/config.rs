@@ -505,8 +505,10 @@ mod tests {
         let original = br#"{"version":99,"rules":[]}"#;
         fs::write(store.config_path(), original).unwrap();
         assert!(store.load_or_init().is_err());
-        let mut config = Config::default();
-        config.version = 99;
+        let config = Config {
+            version: 99,
+            ..Config::default()
+        };
         assert!(store.save(&config).is_err());
         assert_eq!(
             fs::read(store.config_path()).unwrap(),
