@@ -154,8 +154,10 @@
 | FUP-02 | 已实现（核心与启动对账） | PR #19，合并提交 `a7f2d428`；run `51295043954` 全绿。写前持久化 `system_proxy/ownership.json`、启动仅精确匹配实时 endpoint 才认领、失败保留标记、仅成功关闭后清除；含 4 个注入后端/临时文件测试。 | 真实系统代理启停与 Windows 重启仍由用户实机验证；应用前原始代理快照/事务回滚仍属 FUP-11，不在本次范围。 |
 | FUP-12 | 已修复（待实机） | PR #20，合并提交 `2fe53f38`；run `51298096245` 全绿。开机自启删除只忽略 NotFound，权限错误上抛；保存配置失败尝试回滚原 Run 值并明确报告。 | 真实 Windows 注册表权限失败/登录启动由用户验证。 |
 | FUP-14 | 已修复 | PR #20。监听地址改为经校验的 IP + `SocketAddr::new`，`::1` 等合法 IPv6 不再因字符串拼接启动失败；补 v4/v6 与非法 host 单测。 | 真实 IPv6 网络环境由用户实机验证。 |
+| FUP-15 | 已修复 | PR #22，合并提交 `e8d7303`；run `51303020058` 全绿。`audit_report` 暴露启用数/已进入规则数/已比较对数/规则与配对截断标志；UI 对预算耗尽即使零 finding 也显示“结果不完整”和计数；移除两个 anchored glob 仅凭共享后缀判相交的误报，新增预算与反例测试。 | 仍为保守启发式，无法证明的表达式继续不提示；不代表完整形式化证明。 |
+| FUP-13 | 核心与 UI 回滚已实现 | PR #23 原子写/备份/未知版本门（合并提交 `e6e5925`，run `51305633236` 全绿，新增 2 个临时目录测试）；PR #24 保存失败回滚规则/端口/HTTPS 解密/上游校验/请求流式/系统代理自动开关并重载旧规则（合并提交 `f236a1d`，run `51306666777` 全绿）。 | UI 失败路径是状态编排代码审查 + CI 编译通过，尚无 GPUI 失败注入自动化；真实只读磁盘/写失败由用户实机验证。 |
 | FUP-20 | 部分修复 | PR #20 修复 Applied 但无 `applied_source` 时对自定义/脱敏 `observed_source` 错导出官方片段的问题。 | 凭据快照加密/Windows ACL、跨进程文件锁与条件重写尚未实现。 |
-| FUP-03 | 已实现，CI 外部阻塞 | PR #18（未合并）。纠正 `is_supported` 断言、停止测试触碰真实 Unix 后端、启用 `ds-core` 的 `serde_json/preserve_order` 并解除测试对 map 顺序的依赖。Windows 与 Ubuntu `ds-core` 检查通过（run `51291562900` attempt 2）。 | `macos-latest` 两次排队后由托管 runner 取消（无 runner/steps），不是代码失败；待 macOS runner 可用后重跑再合并。 |
+| FUP-03 | 已实现，CI 外部阻塞 | PR #18（未合并）。纠正 `is_supported` 断言、停止测试触碰真实 Unix 后端、启用 `ds-core` 的 `serde_json/preserve_order` 并解除测试对 map 顺序的依赖。Windows 与 Ubuntu `ds-core` 检查通过（run `51291562900`）。 | `macos-latest` 在 attempt 2 与 attempt 3 均排队约 15 分钟后由托管 runner 取消（无 runner/steps），不是代码失败；待 macOS runner 可用后重跑再合并。 |
 
 其他 P0/P1/P2 项仍按第 4–7 节状态执行；本表只记录已有合并提交或 PR 证据的进展，不把“下一步计划”写成已完成。
 
