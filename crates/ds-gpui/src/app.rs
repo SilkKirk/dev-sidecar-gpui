@@ -12,13 +12,13 @@ use ds_core::{
     Action, AutostartPlan, CertificateAuthority, CheckStatus, Config, ConfigStore, DIAGNOSTIC_PORT,
     DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage, DiagnosticStageKind, DiagnosticsOptions,
     DnsRouter, ExitDecision, ExitGuardState, ImportFindingKind, ImportOutcome, Outcome,
-    ROUTING_TARGETS, RepairPlan, Rule, RuleAuditKind, RuleSet, RunningProxy, ShellFlavor, Stats,
-    StatsSnapshot, TargetProbeReport, Tool, ToolchainManager, ToolchainState, ToolchainStatus,
-    apply_autostart, apply_decision, apply_plan, autostart_registry, autostart_supported,
-    block_after_failure, blocked_message, command_line, convert_rule_text, default_home,
-    generate_pac_preview, package_source_environment_snippet, plan_autostart, plan_from_finding,
-    rule_templates, run_github_diagnostics_blocking, run_routing_probes_blocking, system_proxy,
-    undo_plan,
+    ROUTING_TARGETS, RepairPlan, Rule, RuleAuditKind, RuleBundlePreview, RuleSet, RunningProxy,
+    ShellFlavor, Stats, StatsSnapshot, TargetProbeReport, Tool, ToolchainManager, ToolchainState,
+    ToolchainStatus, apply_autostart, apply_decision, apply_plan, autostart_registry,
+    autostart_supported, block_after_failure, blocked_message, command_line, convert_rule_text,
+    default_home, export_rule_bundle, generate_pac_preview, package_source_environment_snippet,
+    plan_autostart, plan_from_finding, preview_rule_bundle, rule_templates,
+    run_github_diagnostics_blocking, run_routing_probes_blocking, system_proxy, undo_plan,
 };
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement, PathPromptOptions, Render,
@@ -133,6 +133,8 @@ pub struct DevSidecarApp {
     dns_probe_running: bool,
     import_report: Option<ImportOutcome>,
     import_error: Option<String>,
+    bundle_report: Option<RuleBundlePreview>,
+    bundle_error: Option<String>,
     /// Repair awaiting explicit user confirmation. Nothing is written before
     /// the user clicks the confirm button.
     pending_repair: Option<RepairPlan>,
@@ -270,6 +272,8 @@ impl DevSidecarApp {
             dns_probe_running: false,
             import_report: None,
             import_error: None,
+            bundle_report: None,
+            bundle_error: None,
             pending_repair: None,
             exit_guard: ExitGuardState::Idle,
             guard_context: GuardContext::Stop,
@@ -1119,6 +1123,67 @@ impl DevSidecarApp {
     fn clear_import(&mut self, cx: &mut Context<Self>) {
         self.import_report = None;
         self.import_error = None;
+        cx.notify();
+    }
+
+    /// Copy complete static rules as a strict local package. No redaction is
+    /// possible without changing semantics, so the notice warns about content.
+    fn copy_rule_bundle(&mut self, cx: &mut Context<Self>) {
+        match export_rule_bundle(&self.config.rules) {
+            Ok(text) => {
+                let count = self.config.rules.len();
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                self.notice = Some(Notice::ok(format!(
+                    "已复制本地规则包（{count} 条完整静态规则；可能含敏感头或 URL，请勿公开分享）。未修改配置"
+                )));
+            }
+            Err(error) => {
+                self.notice = Some(Notice::error(format!("无法导出本地规则包：{error:#}")));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Validate clipboard text as our strict package and compare against the
+    /// current rules. This is read-only: it never adds, changes or applies rules.
+    fn inspect_rule_bundle(&mut self, cx: &mut Context<Self>) {
+        let text = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        if text.is_empty() {
+            self.bundle_report = None;
+            self.bundle_error = Some("剪贴板为空或没有可读文本".to_string());
+            self.notice = Some(Notice::error("剪贴板为空或没有可读文本"));
+            cx.notify();
+            return;
+        }
+        match preview_rule_bundle(&self.config.rules, &text) {
+            Ok(preview) => {
+                self.bundle_error = None;
+                self.notice = Some(Notice::ok(format!(
+                    "规则包校验通过：{} 条；当前相同 {}，同 ID 不同 {}，新 ID {}{}",
+                    preview.rule_count,
+                    preview.identical_ids.len(),
+                    preview.changed_ids.len(),
+                    preview.added_ids.len(),
+                    if preview.same_semantics_ids.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "（其中 {} 条与已有规则同语义）",
+                            preview.same_semantics_ids.len()
+                        )
+                    }
+                )));
+                self.bundle_report = Some(preview);
+            }
+            Err(error) => {
+                self.bundle_report = None;
+                self.bundle_error = Some(format!("{error:#}"));
+                self.notice = Some(Notice::error(format!("规则包校验失败：{error:#}")));
+            }
+        }
         cx.notify();
     }
 
@@ -2169,6 +2234,106 @@ impl DevSidecarApp {
             );
         }
         root = root.child(import_panel);
+
+        // Local strict-JSON rule bundle: export to clipboard and read-only diff
+        // preview. This increment never applies a package or performs I/O.
+        let mut bundle_panel = div()
+            .w_full()
+            .rounded_xl()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT))
+                            .child("本地规则包（校验预览）"),
+                    )
+                    .child(pill("只读 · 不自动应用", BLUE, BLUE_SOFT)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("将当前全部规则导出为严格 JSON 规则包并写入剪贴板；包内保留完整静态配置，可能包含自定义敏感请求头、私有镜像或带令牌 URL，请仅在可信环境使用。从剪贴板读取规则包时只做格式/编译校验与差异预览：列出完全相同、同 ID 不同、新 ID，以及新 ID 中与已有规则 host/path/动作 相同的条目。最多 256 条、512 KiB，未知字段/版本、重复或空 ID、非法正则/动作均拒绝。本增量不会添加、启用、修改或自动应用任何规则，也不访问网络。"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        button("复制当前规则包", ButtonKind::Secondary)
+                            .id("rule-bundle-copy")
+                            .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| this.copy_rule_bundle(cx))),
+                    )
+                    .child(
+                        button("校验剪贴板规则包", ButtonKind::Secondary)
+                            .id("rule-bundle-inspect")
+                            .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| this.inspect_rule_bundle(cx))),
+                    ),
+            );
+        if let Some(error) = &self.bundle_error {
+            bundle_panel = bundle_panel.child(
+                div()
+                    .w_full()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(rgb(DANGER_SOFT))
+                    .text_xs()
+                    .text_color(rgb(DANGER))
+                    .child(format!("规则包校验失败：{error}")),
+            );
+        }
+        if let Some(report) = &self.bundle_report {
+            let ids = |values: &[String]| {
+                if values.is_empty() {
+                    "无".to_string()
+                } else {
+                    values.join("、")
+                }
+            };
+            bundle_panel = bundle_panel.child(
+                div()
+                    .w_full()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(rgb(PANEL_ALT))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(rgb(TEXT_SOFT))
+                    .child(format!(
+                        "规则包共 {} 条；完全相同的规则 ID：{}",
+                        report.rule_count,
+                        ids(&report.identical_ids)
+                    ))
+                    .child(format!(
+                        "同 ID 但字段不同的规则 ID：{}",
+                        ids(&report.changed_ids)
+                    ))
+                    .child(format!("当前不存在的规则 ID：{}", ids(&report.added_ids)))
+                    .child(format!(
+                        "新 ID 中与已有规则 host/path/动作相同：{}",
+                        ids(&report.same_semantics_ids)
+                    ))
+                    .child("提示：这里只是只读差异预览，不会修改当前规则。"),
+            );
+        }
+        root = root.child(bundle_panel);
 
         // Static PAC preview: copy-only, no AutoConfigURL/registry/file writes.
         match generate_pac_preview(&rules, &self.config.server.client_address()) {

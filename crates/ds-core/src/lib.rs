@@ -12,6 +12,7 @@ pub mod exit_guard;
 pub mod pac;
 pub mod proxy;
 pub mod rule_audit;
+pub mod rule_bundle;
 pub mod rule_import;
 pub mod rule_repair;
 pub mod rules;
@@ -45,6 +46,10 @@ pub use exit_guard::{
 };
 pub use pac::{PacPreview, generate_pac_preview};
 pub use proxy::RunningProxy;
+pub use rule_bundle::{
+    RULE_BUNDLE_FORMAT, RULE_BUNDLE_MAX_BYTES, RULE_BUNDLE_MAX_RULES, RULE_BUNDLE_VERSION,
+    RuleBundlePreview, export_rule_bundle, preview_rule_bundle,
+};
 pub use rule_import::{
     ImportFinding, ImportFindingKind, ImportOutcome, MAX_IMPORT_BYTES, MAX_IMPORT_RULES,
     convert_rule_text,
