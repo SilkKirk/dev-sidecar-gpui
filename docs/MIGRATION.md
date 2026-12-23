@@ -53,7 +53,7 @@
 | 增强/Overwall 模式、PAC | ❌ 未迁移 | 可基于规则引擎扩展 |
 | macOS / Linux 自动系统代理 | ❌ 未迁移 | 核心仍可跨平台编译，系统集成为 Windows |
 | 托盘、开机自启、自动更新、安装包签名 | ❌ 未迁移 | 当前产物为单个未签名 `.exe` |
-| HTTP/2、HTTP/3 | ❌ 未实现 | CONNECT 隧道本身可承载任意上层协议；MITM 内部只解析 HTTP/1.1，不支持 h2/h3 或 Extended CONNECT |
+| HTTP/2、HTTP/3 | ❌ 未实现（RFC 4.5 预研完成，暂缓实现） | CONNECT 不透明 TCP 隧道可承载客户端到目标的 h2（不解析）；h3 为 QUIC/UDP，不能由当前 TCP CONNECT 承载。MITM 内层只解析 HTTP/1.1；未引入 h2/hyper/quinn，未广告 ALPN h2/h3。详见 `docs/RFC-4.5-HTTP2-HTTP3.md` |
 | WebSocket 升级穿透（HTTP/1.1 Upgrade） | ✅ 已实现（按需 MITM 与转发路径） | 仅标准无请求体 `GET` + `Connection: Upgrade` + 唯一 `Upgrade: websocket`；上游受控升级头，`101` 后双向原始字节，非 101 按普通响应；不解析帧或限制长连接 |
 | 分块请求体（`Transfer-Encoding: chunked`） | ✅ 已实现（有界缓冲） | 支持分块扩展与 trailers；解码后的正文受 `max_request_body_bytes` 限制，向上游改发准确 `Content-Length`；其他传输编码与 TE+CL 冲突明确拒绝 |
 | `rewrite_host` 请求/响应头编辑 | ✅ 已实现（静态键值） | `request_headers` / `response_headers` 可设置或删除头；拒绝 Host、Content-Length、Transfer-Encoding、Connection、Expect、Content-Encoding 等受保护头；响应正文仍流式转发 |
@@ -137,7 +137,7 @@
 - **4.2 上游连接池资格解耦（M，✅ 已完成）**：上游池资格改为独立于客户端复用：非 WebSocket、未命中 DNS 路由、无 Content-Length/Transfer-Encoding/Expect/Upgrade（包括零长度 CL/chunked 空体）的 HTTP/1.1 上游安全无体方法 GET/HEAD/OPTIONS/TRACE 发送 `Connection: keep-alive` 并取用/放回池；客户端 HTTP/1.0/Connection: close 不排除。POST/PUT/PATCH/DELETE/未知方法、带请求体、Expect/Upgrade 仍发送 `Connection: close` 且不池化不重试。非复用客户端的可池化定长/chunked/HEAD 响应强制 `Connection: close`、移除 `Proxy-Connection` 并应用 `response_headers` 后关闭；HEAD 按无消息体处理且只有头后无已预读额外字节才池化。沿用 key、30 秒/每 key 4/总 16、陈旧连接丢弃并仅同一安全无体请求重试一次等安全条件；池化响应仍要求 HTTP/1.1 200–599、Connection token 仅 keep-alive/缺失、完整 clean 定长/chunked（HEAD 另行约束）。5 项新增测试含资格/响应模式纯单元、关闭客户端后定长复用、OPTIONS 后 chunked 复用、HEAD 后 GET 复用及 POST/带体 GET 不池化；CI run `51018930810` 全绿（`ds-core` 136 passed / 0 failed）。
 - **4.3 请求体流式上传（L，✅ 已完成，opt-in 默认关闭）**：新增 `server.stream_request_body`（默认 false、旧配置兼容、启动读取/运行中锁定），UI 系统设置提供 `toggle-stream-request-body`。开启后对将被转发、非 WebSocket 的已知正数 `Content-Length` 或唯一精确 `Transfer-Encoding: chunked` 请求体启用有界流式：定长重建单个 `Content-Length`，按声明字节数每次最多 16 KiB 写入上游；chunked 重建 `Transfer-Encoding: chunked`（无 CL/Trailer），原样增量转发长度行（含扩展、单行 8 KiB 上限）与数据字节，逐块校验 CRLF，在声明每个新块前检查累计解码字节不超过 `max_request_body_bytes`，超限在该块发给上游前 400/Failed（先前块无法撤回、立即丢弃上游）；零长度块后的 trailer 单行 8 KiB/总量 64 KiB 有界校验但不转发，写空 trailer 终止段。均移除原逐跳/framing/Expect 头、强制上游 `Connection: close`、应用 `request_headers` 编辑；`Expect: 100-continue` 由代理本地回 100；每次读写/flush/等待响应受 `default_timeout_ms` 限制。流式请求不进入上游池、不自动重试、不启用客户端 keep-alive；错误映射 400/502/504 Failed，单条 TrafficRecord。`Content-Length: 0` 与无体请求仍走原路径。总上传墙钟时限、速率/并发配额未实现，不是公网加固上传网关。测试新增 6 项（固定长度 4 + chunked 2），覆盖默认/旧配置、计划函数、真实回环“前半/首块已到上游再发后半”、请求头编辑、Expect、chunked trailer 剥离与第二块超限；固定长度 run `51025559524`（140 passed），chunked run `51232836490` 全绿（`ds-core` 142 passed / 0 failed）。
 - **4.4 WebSocket 加固（M，✅ 可选空闲超时已完成；未新增握手审计元数据）**：保留 101 后原始双工透传，不解析帧、不按总寿命截断、不合成 Close 帧。新增 `server.websocket_idle_timeout_secs`（默认 `0` 关闭且旧配置兼容，合法 `0` 或 `1..=3600` 秒，启动读取/重启生效；配置文件高级选项，无新增 UI）。默认 `0` 仍走既有 `copy_bidirectional`；非 0 仅对确认的 WebSocket 101 隧道启用原始字节双向中继：任一方向读/写任意原始字节（不识别 opcode/ping/pong/掩码/消息）都会重置共享空闲期限，每方向读取缓冲 16 KiB，正常 EOF 保留半关闭语义。双向均无活动达到配置秒数时取消中继并关闭连接，不发送额外 Close 帧、不自动重连；仍只记单条 `TrafficRecord`，超时记 `Failed`/status 101 且错误含 `WebSocket 空闲超时`。不透明 CONNECT、非 101 响应与其他 Upgrade 不受影响；`default_timeout_ms`/`max_request_body_bytes` 不替代该超时。未实现握手审计元数据、消息内容检查、消息大小/速率/并发限制或协议级限流。新增 2 项测试：配置默认/旧配置兼容/范围校验；回环以非帧原始字节持续活动 1.25 秒（超时 1 秒）仍双向回显，停止后约 1 秒关闭、上游收到全部 5 字节、统计 Failed/101/空闲超时。run `51237467462` 全绿（`ds-core` 144 passed / 0 failed）。
-- **4.5 HTTP/2 与 HTTP/3（XL，RFC/依赖门）**：先提交设计文档，评估 `h2`/`hyper` 或等价库、ALPN、HPACK/头部上限、流控、上游连接池交互、MITM 下 h2 终止、Extended CONNECT 与降级策略；HTTP/3（QUIC）单独评估 `quinn` 等依赖与证书/重放风险。未经 CI 与安全评审不把 HTTP/2/3 标为已实现；当前 CONNECT 隧道仍可天然承载客户端到目标的 h2/h3（不解析）。
+- **4.5 HTTP/2 与 HTTP/3（XL，🧭 预研/RFC 已完成，暂缓实现）**：新增 [RFC 4.5](RFC-4.5-HTTP2-HTTP3.md)，评估 `h2`/`hyper` 与 `quinn`/`h3`/`h3-quinn` 的版本/许可证/rust-version、ALPN、HPACK/头部上限、流控与背压、上游池交互、MITM 下 h2 终止、Extended CONNECT、降级、QUIC/UDP/0-RTT/重放风险。结论：本轮不引入任何依赖、不广告 ALPN h2/h3、不改变默认 HTTP/1.1；不透明 CONNECT 内的 h2 仅是 TCP 透传，h3（QUIC/UDP）不能由当前 CONNECT 承载。若未来有明确需求，先做默认关闭的“下游 h2 MITM + 上游 h1”独立原型并过 G1 门槛；HTTP/3 需独立 RFC 与 MASQUE/UDP 方案。
 - **4.6 动态/模板头改写（默认不实施）**：当前头编辑有意只做静态、经校验的键值；任意模板/变量/正则/脚本不进入默认计划。若未来确需有限动态字段，必须先改 `AGENTS.md`/安全文档，限定封闭变量集合、严格注入校验与回滚，不支持任意 JS/表达式。
 
 ### 阶段 5：跨平台、PAC 与工具链扩展（P2/P3）
@@ -168,7 +168,7 @@
 | 自动改写系统 DNS/hosts | 不实施 | 阶段 3 只做进程内上游 IP 路由，不改系统设置 |
 | 动态/模板/正则头改写 | 不实施 | 保持静态键值安全边界；需设计门 |
 | 响应自动解压 | 不实施 | 会改变载荷/编码/长度与上游语义，保持透明转发 |
-| PAC/Overwall、自动 DNS 刷新、ECH、HTTP/2/3、托盘/签名/更新 | 需设计门或预研 | 分别见 5.2、3.3/3.4、3.6、4.5、2.4、6.2/6.3；不通过则保持未实现 |
+| PAC/Overwall、自动 DNS 刷新、ECH、HTTP/2/3、托盘/签名/更新 | 需设计门或预研 | 分别见 5.2、3.3/3.4、3.6、4.5、2.4、6.2/6.3；HTTP/2/3 的 4.5 预研结论为暂缓实现（No-Go for now），不通过 G1 则保持未实现 |
 
 ### 建议执行顺序（第一批可立即开工的独立增量）
 
@@ -176,7 +176,7 @@
 2. 阶段 1：规则模板库（1.1，已完成）→ 上游 JSON5 安全转换器（1.2，已完成）→ 重叠/可达性分析（1.3，已完成）→ 交互式修复动作（1.4，已完成），阶段 1 全部完成，发布 `v0.6.0`。
 3. 阶段 2：退出/停止恢复保护（2.1，已完成）→ 开机自启（2.2，已完成）→ 图标/版本元数据（2.3，已完成）；2.4 托盘先做独立 spike，再决定是否纳入 `v0.7.0`。
 4. 阶段 3：诊断白名单（3.1，已完成）→ 候选缓存与用户态路由（3.2/3.3，已完成）→ UI（3.5，已完成）→ 显式 opt-in 自动刷新（3.4，已完成）；ECH 单独立项，不在首版承诺。
-5. 阶段 4：4.1 跨首读头复用、4.2 上游池资格解耦、4.3 可选请求体流式上传、4.4 可选 WebSocket 空闲超时均已完成；4.5 HTTP/2/HTTP/3 预研尚未开始，需独立 RFC/依赖评估。
+5. 阶段 4：4.1 跨首读头复用、4.2 上游池资格解耦、4.3 可选请求体流式上传、4.4 可选 WebSocket 空闲超时均已完成；4.5 HTTP/2/HTTP/3 预研/RFC 已完成，结论为暂缓实现（No-Go for now），不引入依赖、不改变默认 HTTP/1.1；未来需独立 G1 原型/评审。
 6. 需外部条件/较大改动的阶段 4.3–4.6、阶段 5 与阶段 6 在对应设计门通过后按优先级插入；任何非目标项不因“打开截图看到 ❌”而偷偷放宽安全边界。
 
 ### 每项工作包的跟踪方式

@@ -120,6 +120,12 @@ Windows 上应用通过 HKCU `Internet Settings` 写入 `ProxyEnable`、`ProxySe
 - 需要设置诸如静态 `Authorization` 等秘密时，值会以明文保存在 `config.json5`、保存时的配置和可能的备份中；不要把长期高权限令牌写入规则。删除请求头只阻止该请求经此规则继续携带，不改变本机流量日志（日志本来就不记录头）。
 - 启用响应头编辑时，代理必须等完整上游响应头到达并受 `max_header_bytes` 限制后才向客户端开始写响应；它保留原始状态行和未编辑头，不修改消息体或 `Content-Encoding`，正文仍流式转发。若上游头和正文本身已有歧义/攻击性内容，本功能不提供内容清洗。
 
+## HTTP/2 与 HTTP/3 预研边界
+
+- 当前仍未实现 HTTP/2 或 HTTP/3：MITM 内层只解析 HTTP/1.1，CA 服务端和上游客户端均不广告 ALPN h2/h3；未引入 `h2`、`hyper`、`quinn`、`h3` 等依赖，也没有 UDP/QUIC 监听。详见 [RFC 4.5](RFC-4.5-HTTP2-HTTP3.md)，结论为暂缓实现。
+- 不透明 CONNECT 是 TCP 隧道，客户端到目标可在其中自行 TLS 协商 h2，代理只透传原始字节；HTTP/3 使用 QUIC/UDP，不能由当前 TCP CONNECT 承载，不要把它描述为已支持。
+- 若未来推进下游 h2 MITM 原型，必须默认关闭、保持 h1 回退、单独限制解压头/HPACK、stream/流控/背压/并发/内存与超时，并明确处理 Extended CONNECT/WebSocket 与上游池隔离；未过 G1 前不得广告 h2/h3 或改变默认 HTTP/1.1 安全边界。
+
 ## WebSocket 升级隧道边界
 
 - 仅对满足严格条件的转发请求开启：`GET`、无请求体帧头、`Connection` token 含 `Upgrade`、只有一个 `Upgrade: websocket`。全 `Sec-WebSocket-*` 握手头与 `Connection`/`Upgrade` 一样禁止由 `request_headers`/`response_headers` 静态编辑覆盖，避免握手被配置意外破坏或降级。非标准/未知 Upgrade 不被当作 WebSocket，按普通请求剥离逐跳头处理。
