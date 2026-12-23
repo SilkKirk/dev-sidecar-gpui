@@ -69,18 +69,16 @@ fn proxy_host_port(address: &str) -> Result<(String, u16)> {
     }
     if !is_ipv6
         && host.parse::<Ipv4Addr>().is_err()
-        && !host.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')
-        })
+        && !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
     {
         bail!("系统代理主机仅允许 ASCII 主机名或 IP 地址");
     }
     if port_text.is_empty() || !port_text.bytes().all(|byte| byte.is_ascii_digit()) {
         bail!("系统代理端口必须是十进制数字");
     }
-    let port = port_text
-        .parse::<u16>()
-        .context("系统代理端口无效")?;
+    let port = port_text.parse::<u16>().context("系统代理端口无效")?;
     if port == 0 {
         bail!("系统代理端口必须在 1..=65535 之间");
     }
@@ -234,16 +232,17 @@ mod gnome {
 
     fn parse_gvariant_string(raw: &str) -> Result<String> {
         let raw = raw.trim();
-        let Some(inner) = raw.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')) else {
+        let Some(inner) = raw
+            .strip_prefix('\'')
+            .and_then(|rest| rest.strip_suffix('\''))
+        else {
             bail!("gsettings 字符串输出格式无效");
         };
         let mut output = String::with_capacity(inner.len());
         let mut characters = inner.chars();
         while let Some(character) = characters.next() {
             if character == '\\' {
-                let escaped = characters
-                    .next()
-                    .context("gsettings 字符串转义不完整")?;
+                let escaped = characters.next().context("gsettings 字符串转义不完整")?;
                 match escaped {
                     '\\' | '\'' => output.push(escaped),
                     _ => bail!("gsettings 字符串包含不支持的转义"),
@@ -486,9 +485,10 @@ mod tests {
 
     impl CommandRunner for FakeRunner {
         fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
-            self.calls
-                .borrow_mut()
-                .push((program.to_string(), args.iter().map(|arg| arg.to_string()).collect()));
+            self.calls.borrow_mut().push((
+                program.to_string(),
+                args.iter().map(|arg| arg.to_string()).collect(),
+            ));
             match self.outputs.borrow_mut().pop_front() {
                 Some(Ok(output)) => Ok(output),
                 Some(Err(error)) => bail!(error),
@@ -514,28 +514,20 @@ mod tests {
     }
 
     fn call(program: &str, args: &[&str]) -> (String, Vec<String>) {
-        (program.to_string(), args.iter().map(|arg| arg.to_string()).collect())
+        (
+            program.to_string(),
+            args.iter().map(|arg| arg.to_string()).collect(),
+        )
     }
 
     #[test]
     fn gnome_enable_uses_argument_arrays_and_sets_mode_last() {
-        let runner = FakeRunner::with(vec![
-            ok(""),
-            ok(""),
-            ok(""),
-            ok(""),
-            ok(""),
-            ok(""),
-        ]);
+        let runner = FakeRunner::with(vec![ok(""), ok(""), ok(""), ok(""), ok(""), ok("")]);
         let proxy = gnome::GnomeProxy::new(runner);
         proxy
             .enable(
                 "127.0.0.1:31181",
-                &[
-                    "localhost".into(),
-                    "127.*".into(),
-                    "it's\\local".into(),
-                ],
+                &["localhost".into(), "127.*".into(), "it's\\local".into()],
             )
             .unwrap();
         let calls = proxy.runner.calls();
@@ -555,12 +547,7 @@ mod tests {
             calls[1],
             call(
                 "gsettings",
-                &[
-                    "set",
-                    "org.gnome.system.proxy.http",
-                    "host",
-                    "'127.0.0.1'",
-                ]
+                &["set", "org.gnome.system.proxy.http", "host", "'127.0.0.1'",]
             )
         );
         assert_eq!(
@@ -574,12 +561,7 @@ mod tests {
             calls[4],
             call(
                 "gsettings",
-                &[
-                    "set",
-                    "org.gnome.system.proxy.https",
-                    "port",
-                    "31181",
-                ]
+                &["set", "org.gnome.system.proxy.https", "port", "31181",]
             )
         );
         assert_eq!(
@@ -622,11 +604,7 @@ mod tests {
 
     #[test]
     fn gnome_failure_does_not_enable_partial_proxy_and_reports_stderr() {
-        let runner = FakeRunner::with(vec![
-            ok(""),
-            ok(""),
-            fail("dconf is read-only"),
-        ]);
+        let runner = FakeRunner::with(vec![ok(""), ok(""), fail("dconf is read-only")]);
         let proxy = gnome::GnomeProxy::new(runner);
         let error = proxy.enable("127.0.0.1:31181", &[]).unwrap_err();
         assert!(format!("{error:#}").contains("dconf is read-only"));
@@ -642,7 +620,9 @@ mod tests {
     #[test]
     fn macos_enable_targets_enabled_services_with_domain_bypass() {
         let runner = FakeRunner::with(vec![
-            ok("An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n*Thunderbolt Bridge\nUSB LAN\n"),
+            ok(
+                "An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n*Thunderbolt Bridge\nUSB LAN\n",
+            ),
             ok(""),
             ok(""),
             ok(""),
@@ -660,10 +640,7 @@ mod tests {
             .enable("127.0.0.1:31181", &["localhost".into(), "*.local".into()])
             .unwrap();
         let calls = proxy.runner.calls();
-        assert_eq!(
-            calls[0],
-            call("networksetup", &["-listallnetworkservices"])
-        );
+        assert_eq!(calls[0], call("networksetup", &["-listallnetworkservices"]));
         assert_eq!(
             calls[1],
             call(
@@ -682,13 +659,14 @@ mod tests {
             calls[4],
             call("networksetup", &["-setwebproxystate", "Wi-Fi", "on"])
         );
+        assert!(calls.iter().all(|(program, args)| {
+            program == "networksetup" && !args.iter().any(|arg| arg.contains("Thunderbolt"))
+        }));
         assert!(
-            calls.iter().all(|(program, args)| {
-                program == "networksetup"
-                    && !args.iter().any(|arg| arg.contains("Thunderbolt"))
-            })
+            calls
+                .iter()
+                .any(|(_, args)| args.iter().any(|arg| arg == "USB LAN"))
         );
-        assert!(calls.iter().any(|(_, args)| args.iter().any(|arg| arg == "USB LAN")));
     }
 
     #[test]
