@@ -948,11 +948,15 @@ struct ClientChunkedUploadReader<'a, S> {
     timeout_duration: Duration,
 }
 
-impl<S> ClientChunkedUploadReader<'_, S>
+impl<'a, S> ClientChunkedUploadReader<'a, S>
 where
     S: AsyncRead + Unpin,
 {
-    fn new(client: &mut S, initial: &[u8], timeout_duration: Duration) -> ClientChunkedUploadReader<'_, S> {
+    fn new(
+        client: &'a mut S,
+        initial: &[u8],
+        timeout_duration: Duration,
+    ) -> ClientChunkedUploadReader<'a, S> {
         ClientChunkedUploadReader {
             client,
             buffer: initial.to_vec(),
