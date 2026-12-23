@@ -4057,10 +4057,10 @@ impl DevSidecarApp {
                         ));
                     }
                     candidate_panel = candidate_panel.child(row).child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(format!("TLS：{}；HTTP：{}", check.tls.summary, check.http.summary)),
+                        div().text_xs().text_color(rgb(MUTED)).child(format!(
+                            "TLS：{}；HTTP：{}",
+                            check.tls.summary, check.http.summary
+                        )),
                     );
                 }
                 results = results.child(candidate_panel);

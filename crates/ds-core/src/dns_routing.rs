@@ -691,12 +691,7 @@ impl DnsRouter {
             .collect::<Vec<_>>();
         for (target, ip) in missing {
             state.routes.remove(&target);
-            push_fallback(
-                &mut state,
-                &target,
-                ip,
-                "自动刷新未返回该目标的测速结果",
-            );
+            push_fallback(&mut state, &target, ip, "自动刷新未返回该目标的测速结果");
         }
         updated
     }

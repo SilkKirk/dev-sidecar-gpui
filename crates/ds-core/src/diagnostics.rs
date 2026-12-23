@@ -654,10 +654,7 @@ fn summarize_candidate_checks(checks: &[CandidateCheck]) -> (DiagnosticStage, Di
             DiagnosticStageKind::Tls,
             format!("{total} 个可达候选均未通过 TLS 握手/证书校验"),
             detail.clone(),
-            checks
-                .iter()
-                .filter_map(|check| check.tls.latency_ms)
-                .min(),
+            checks.iter().filter_map(|check| check.tls.latency_ms).min(),
         )
     } else {
         DiagnosticStage::passed(
@@ -1204,11 +1201,7 @@ mod tests {
         assert!(report.stage(DiagnosticStageKind::Tcp).is_none());
     }
 
-    fn check(
-        address: &str,
-        tls: CheckStatus,
-        http: CheckStatus,
-    ) -> CandidateCheck {
+    fn check(address: &str, tls: CheckStatus, http: CheckStatus) -> CandidateCheck {
         let address = address.parse::<IpAddr>().unwrap();
         let tls_stage = match tls {
             CheckStatus::Passed => DiagnosticStage::passed(
@@ -1226,12 +1219,9 @@ mod tests {
             CheckStatus::Skipped => DiagnosticStage::skipped(DiagnosticStageKind::Tls, "跳过"),
         };
         let http_stage = match http {
-            CheckStatus::Passed => DiagnosticStage::passed(
-                DiagnosticStageKind::Http,
-                "GitHub 返回 HTTP 200",
-                None,
-                20,
-            ),
+            CheckStatus::Passed => {
+                DiagnosticStage::passed(DiagnosticStageKind::Http, "GitHub 返回 HTTP 200", None, 20)
+            }
             CheckStatus::Failed => DiagnosticStage::failed(
                 DiagnosticStageKind::Http,
                 "读取 GitHub HTTP 响应失败",
