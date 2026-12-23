@@ -6,9 +6,9 @@
 
 use anyhow::Result;
 
+mod ownership;
 #[cfg(any(test, target_os = "macos", target_os = "linux"))]
 mod portable;
-mod ownership;
 
 pub use ownership::{
     SystemProxyOwnership, clear_ownership, disable_owned, enable_owned, load_ownership,

@@ -93,8 +93,7 @@ fn save_record(home: &Path, record: &SystemProxyOwnership) -> Result<()> {
     }
     if let Err(error) = fs::rename(&temp, &path) {
         let _ = fs::remove_file(&temp);
-        return Err(error)
-            .with_context(|| format!("无法提交系统代理归属记录 {}", path.display()));
+        return Err(error).with_context(|| format!("无法提交系统代理归属记录 {}", path.display()));
     }
     Ok(())
 }
@@ -103,9 +102,7 @@ fn save_record(home: &Path, record: &SystemProxyOwnership) -> Result<()> {
 /// wrote. A marker pointing elsewhere is not proof of ownership and must not
 /// cause automatic disabling of a user's later proxy change.
 pub fn ownership_matches(status: &SystemProxyStatus, record: &SystemProxyOwnership) -> bool {
-    status.supported
-        && status.enabled
-        && status.server.as_deref() == Some(record.endpoint.as_str())
+    status.supported && status.enabled && status.server.as_deref() == Some(record.endpoint.as_str())
 }
 
 /// Only return a marker when the current system state still points to the
@@ -181,7 +178,11 @@ mod tests {
     fn ownership_record_round_trips_and_clears_idempotently() {
         let home = temp_home();
         assert_eq!(load_ownership(&home).unwrap(), None);
-        save_record(&home, &SystemProxyOwnership::current("127.0.0.1:31181").unwrap()).unwrap();
+        save_record(
+            &home,
+            &SystemProxyOwnership::current("127.0.0.1:31181").unwrap(),
+        )
+        .unwrap();
         let record = load_ownership(&home).unwrap().unwrap();
         assert_eq!(record.endpoint, "127.0.0.1:31181");
         assert_eq!(record.version, OWNERSHIP_VERSION);
@@ -199,11 +200,7 @@ mod tests {
         fs::write(&path, b"{not valid json").unwrap();
         assert!(load_ownership(&home).is_err());
         assert!(path.exists());
-        fs::write(
-            &path,
-            br#"{"version":99,"endpoint":"127.0.0.1:31181"}"#,
-        )
-        .unwrap();
+        fs::write(&path, br#"{"version":99,"endpoint":"127.0.0.1:31181"}"#).unwrap();
         assert!(load_ownership(&home).is_err());
         assert!(path.exists());
         let _ = fs::remove_dir_all(home);
