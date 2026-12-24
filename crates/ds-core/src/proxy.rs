@@ -8042,7 +8042,8 @@ mod tests {
         held.flush().unwrap();
         thread::sleep(Duration::from_millis(150));
 
-        let request = b"GET http://blocked.test/ HTTP/1.1\r\nHost: blocked.test\r\nConnection: close\r\n\r\n";
+        let request =
+            b"GET http://blocked.test/ HTTP/1.1\r\nHost: blocked.test\r\nConnection: close\r\n\r\n";
         let mut rejected = String::new();
         for _ in 0..20 {
             let mut probe = std::net::TcpStream::connect(addr).unwrap();
