@@ -31,7 +31,7 @@
 
 ### 完整配置备份（本地剪贴板）
 
-“系统与设置”页提供完整配置备份导出、校验预览与显式确认恢复；只在用户点击时读取/写入剪贴板，不联网、不写额外文件。备份格式为严格 JSON，`format = "dev-sidecar-gpui.config-backup"`、`version = 1`，包含 `created_unix`、`checksum_sha256` 和完整 `config` 对象（全部规则及 `server`/`system_proxy`/`dns_routing`/`autostart` 等字段）。`checksum_sha256` 是规范化 `config` JSON 的 SHA-256；解析上限 4 MiB，拒绝未知嵌套字段、格式/版本不符、校验和不匹配或无法通过 `Config::validate` 的配置。备份可能含规则中的静态敏感头或镜像 URL，必须按敏感配置处理；不包含 `ca/root-ca.key`、`ca/root-ca.crt`、`toolchain/*.json` 快照、系统代理归属标记或 `logs/traffic.jsonl`。
+“系统与设置”页提供完整配置备份导出、校验预览与显式确认恢复；只在用户点击时读取/写入剪贴板，不联网、不写额外文件。备份格式为严格 JSON，`format = "dev-sidecar-gpui.config-backup"`、`version = 1`，包含 `created_unix`、`checksum_sha256` 和完整 `config` 对象（全部规则及 `server`/`system_proxy`/`dns_routing`/`autostart` 等字段）。`checksum_sha256` 对当前完整 schema 的 `config` 规范化 JSON 计算 SHA-256，同时兼容按备份中原始 `config` 紧凑对象计算的校验和（保留字段顺序）；因此旧版导出后来才新增且有默认值的字段时，只要原对象未改动仍可校验并取默认值，字段缺失、重排或任何值改动均可能导致不匹配。解析上限 4 MiB，拒绝未知嵌套字段、格式/版本不符、校验和不匹配或无法通过 `Config::validate` 的配置。备份可能含规则中的静态敏感头或镜像 URL，必须按敏感配置处理；不包含 `ca/root-ca.key`、`ca/root-ca.crt`、`toolchain/*.json` 快照、系统代理归属标记或 `logs/traffic.jsonl`。
 
 - 按钮 `config-backup-copy` 只把带校验和的备份复制到剪贴板，不写文件。“校验剪贴板配置备份”（`config-backup-inspect`）只解析并预览规则数、创建时间、校验和前缀以及是否与当前一致；不会修改任何配置。
 - 预览后点击“恢复配置…”（`config-backup-restore`）只进入待确认状态，必须先停止代理；再点“确认恢复配置”（`config-backup-confirm`）才用候选配置覆盖内存并原子保存，保存前自动备份当前配置到 `config.json5.bak`；保存失败回滚内存。点“取消”（`config-backup-cancel`）不修改配置。

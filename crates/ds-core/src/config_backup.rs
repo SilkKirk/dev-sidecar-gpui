@@ -44,10 +44,14 @@ pub struct ConfigBackupPreview {
     pub autostart_differs: bool,
 }
 
-fn checksum_hex(config: &Config) -> Result<String> {
-    let canonical = serde_json::to_vec(config).context("无法序列化配置以计算校验和")?;
+fn checksum_serialized(value: &impl Serialize) -> Result<String> {
+    let canonical = serde_json::to_vec(value).context("无法序列化配置以计算校验和")?;
     let digest = Sha256::digest(&canonical);
     Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn checksum_hex(config: &Config) -> Result<String> {
+    checksum_serialized(config)
 }
 
 fn reject_unknown_fields(input: &Value, normalized: &Value, path: &str) -> Result<()> {
@@ -111,8 +115,16 @@ pub fn parse_config_backup(text: &str) -> Result<ParsedConfigBackup> {
     }
     let normalized = serde_json::to_value(&wire).context("无法规范化配置备份用于字段校验")?;
     reject_unknown_fields(&input, &normalized, "配置备份")?;
-    let expected = checksum_hex(&wire.config)?;
-    if wire.checksum_sha256 != expected {
+    // Existing backups checksum the compact Config struct serialization. A
+    // backup exported before a later defaulted field was added still carries
+    // that exact compact object without the new member, so also verify the
+    // preserved-order raw `config` value. Reordering or editing either form
+    // breaks the checksum; accepting the normalized form keeps compatibility
+    // with backups of the current complete schema.
+    let raw_config = input.get("config").context("配置备份缺少 config 对象")?;
+    let expected_normalized = checksum_hex(&wire.config)?;
+    let expected_raw = checksum_serialized(raw_config)?;
+    if wire.checksum_sha256 != expected_normalized && wire.checksum_sha256 != expected_raw {
         bail!("配置备份校验和不匹配，文件可能损坏或被修改");
     }
     wire.config.validate().context("配置备份中的配置无效")?;
@@ -197,5 +209,30 @@ mod tests {
         assert!(parse_config_backup(&serde_json::to_string(&wire).unwrap()).is_err());
         assert!(parse_config_backup("").is_err());
         assert!(parse_config_backup(&" ".repeat(CONFIG_BACKUP_MAX_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn older_backup_missing_new_defaulted_fields_verifies_its_original_checksum() {
+        let text = export_config_backup(&Config::default(), 42).unwrap();
+        let mut legacy: Value = serde_json::from_str(&text).unwrap();
+        let server = legacy["config"]["server"].as_object_mut().unwrap();
+        assert!(
+            server
+                .remove("max_connections")
+                .is_some()
+        );
+        assert!(
+            server
+                .remove("max_concurrent_stream_uploads")
+                .is_some()
+        );
+        legacy["checksum_sha256"] =
+            Value::String(checksum_serialized(&legacy["config"]).unwrap());
+        let parsed = parse_config_backup(&legacy.to_string()).unwrap();
+        assert_eq!(parsed.config.server.max_connections, 512);
+        assert_eq!(parsed.config.server.max_concurrent_stream_uploads, 4);
+
+        legacy["config"]["server"]["port"] = Value::from(32000u64);
+        assert!(parse_config_backup(&legacy.to_string()).is_err());
     }
 }
