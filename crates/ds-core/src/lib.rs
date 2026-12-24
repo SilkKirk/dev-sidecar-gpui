@@ -20,6 +20,7 @@ pub mod rules;
 pub mod stats;
 pub mod system_proxy;
 pub mod toolchain;
+pub mod trust_store;
 
 pub use autostart::{
     AutostartPlan, AutostartRegistry, AutostartState, apply as apply_autostart, classify,
@@ -67,6 +68,7 @@ pub use rules::{
     rule_templates,
 };
 pub use stats::{Outcome, Stats, StatsSnapshot, TrafficRecord};
+pub use trust_store::{certutil_store_contains_sha1, parse_certutil_sha1};
 pub use toolchain::{
     ShellFlavor, Tool, ToolchainManager, ToolchainState, ToolchainStatus,
     package_source_environment_snippet,
