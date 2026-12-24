@@ -47,14 +47,8 @@ fn run_command_with_timeout(
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("无法启动 {program}"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .context("命令标准输出管道未创建")?;
-    let stderr = child
-        .stderr
-        .take()
-        .context("命令标准错误管道未创建")?;
+    let stdout = child.stdout.take().context("命令标准输出管道未创建")?;
+    let stderr = child.stderr.take().context("命令标准错误管道未创建")?;
     let stdout_reader = thread::spawn(move || read_bounded(stdout));
     let stderr_reader = thread::spawn(move || read_bounded(stderr));
     let deadline = Instant::now() + timeout;
