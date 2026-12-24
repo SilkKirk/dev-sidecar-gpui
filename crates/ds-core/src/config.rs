@@ -102,6 +102,9 @@ impl Config {
         if !(1..=64).contains(&self.server.max_concurrent_stream_uploads) {
             bail!("server.max_concurrent_stream_uploads 必须在 1..=64 之间");
         }
+        if !(1..=64).contains(&self.server.max_concurrent_buffered_request_bodies) {
+            bail!("server.max_concurrent_buffered_request_bodies 必须在 1..=64 之间");
+        }
         if !(100..=86_400_000).contains(&self.server.transfer_total_timeout_ms) {
             bail!("server.transfer_total_timeout_ms 必须在 100..=86400000 之间");
         }
@@ -157,6 +160,9 @@ pub struct ServerConfig {
     /// held only until that body has been relayed or failed, not for the
     /// subsequent response download.
     pub max_concurrent_stream_uploads: usize,
+    /// Maximum simultaneous non-streaming forwarded requests that declare a
+    /// request body and therefore buffer it up to max_request_body_bytes.
+    pub max_concurrent_buffered_request_bodies: usize,
     /// Total wall-clock budget for one forwarded response-body relay or one
     /// streaming request-body upload. Separate from per-I/O idle timeouts.
     pub transfer_total_timeout_ms: u64,
@@ -181,6 +187,7 @@ impl Default for ServerConfig {
             max_header_bytes: 64 * 1024,
             max_connections: 512,
             max_concurrent_stream_uploads: 4,
+            max_concurrent_buffered_request_bodies: 8,
             transfer_total_timeout_ms: 300_000,
             max_requests_per_second: 1_000,
             stream_request_body: false,
@@ -444,6 +451,39 @@ mod tests {
             let config = Config {
                 server: ServerConfig {
                     max_concurrent_stream_uploads: valid,
+                    ..ServerConfig::default()
+                },
+                ..Config::default()
+            };
+            config.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn buffered_request_body_limit_is_bounded_and_legacy_compatible() {
+        assert_eq!(
+            Config::default()
+                .server
+                .max_concurrent_buffered_request_bodies,
+            8
+        );
+        let legacy =
+            parse_config_text(r#"{"version":1,"server":{"port":31200},"rules":[]}"#).unwrap();
+        assert_eq!(legacy.server.max_concurrent_buffered_request_bodies, 8);
+        for invalid in [0, 65] {
+            let config = Config {
+                server: ServerConfig {
+                    max_concurrent_buffered_request_bodies: invalid,
+                    ..ServerConfig::default()
+                },
+                ..Config::default()
+            };
+            assert!(config.validate().is_err());
+        }
+        for valid in [1, 8, 64] {
+            let config = Config {
+                server: ServerConfig {
+                    max_concurrent_buffered_request_bodies: valid,
                     ..ServerConfig::default()
                 },
                 ..Config::default()
