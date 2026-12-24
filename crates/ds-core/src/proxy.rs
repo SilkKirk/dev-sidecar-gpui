@@ -7824,13 +7824,18 @@ mod tests {
                     .unwrap();
                 let (_head, mut body) = read_test_origin_head_and_extra(&mut socket);
                 let mut buffer = [0u8; 1024];
-                while body.len() < 10 {
+                while body.len() < 5 {
                     let read = socket.read(&mut buffer).unwrap();
-                    assert!(read > 0, "origin closed before fixed upload body arrived");
+                    assert!(read > 0, "origin closed before first body half arrived");
                     body.extend_from_slice(&buffer[..read]);
                 }
                 if bodies.is_empty() {
                     first_half_tx.send(()).unwrap();
+                }
+                while body.len() < 10 {
+                    let read = socket.read(&mut buffer).unwrap();
+                    assert!(read > 0, "origin closed before fixed upload body arrived");
+                    body.extend_from_slice(&buffer[..read]);
                 }
                 socket
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
