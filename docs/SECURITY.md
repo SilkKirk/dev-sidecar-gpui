@@ -106,7 +106,7 @@ macOS / Linux GNOME 的配置后端（阶段 5.1 首增量）仍未在目标平�
 - 普通 HTTP 转发以及命中规则的 HTTPS 解密请求都执行相同的请求体规则。`max_request_body_bytes`（默认 32 MiB）限制解码后的实际正文；`Transfer-Encoding: chunked` 在流式读取每个分块时检查累计字节数，超限立即返回 400，不连接上游、不把超限数据继续转发。
 - 为降低请求走私/歧义风险，同时出现 `Transfer-Encoding: chunked` 与 `Content-Length` 时直接拒绝；只有一个精确的 `chunked` 编码才接受，其他未知/多层编码拒绝；冲突的 `Content-Length` 拒绝。分块长度仅接受 ASCII 十六进制，数据块后必须紧跟 CRLF，长度行/trailer 长度和提前 EOF 都有显式上限或错误。
 - 分块扩展只用于解析边界，内容被忽略；trailer 会被有界读取但不转发。上游请求移除 `Transfer-Encoding`、`Trailer`、`Expect` 和原 `Content-Length`，再按解码后的字节数重写 `Content-Length` 并附上正文，避免上游按错误帧长解释。
-- 默认 `server.stream_request_body = false` 时，请求体整块缓冲在内存中，最坏约为每个并发转发连接 32 MiB（另加有限解析开销）。`server.max_connections`（默认 512，允许 1–4096）限制同时存在的客户端连接总数；超限连接不创建处理任务，只尝试写 `503 Service Unavailable` 并关闭。该上限覆盖握手、空闲、普通请求与 CONNECT 隧道，但本应用仍无速率限制、每目标连接/上传并发上限或流量配额，且等待首个请求头的读取受 `default_timeout_ms` 限制；不要在不可信网络开放监听端口（见顶部威胁模型，当前也只允许回环监听）。响应体不会因请求支持 chunked 而整体缓冲，仍从上游流式复制到客户端；chunked 响应复用路径只保留有界的长度行/trailer 计数，close-delimited 重分帧路径每次仅读取最多 16 KiB 并立即编码写出，不整体缓存响应正文。
+- 默认 `server.stream_request_body = false` 时，请求体整块缓冲在内存中，最坏约为每个并发转发连接 32 MiB（另加有限解析开销）。`server.max_connections`（默认 512，允许 1–4096）限制同时存在的客户端连接总数；超限连接不创建处理任务，只尝试写 `503 Service Unavailable` 并关闭。该上限覆盖握手、空闲、普通请求与 CONNECT 隧道，但本应用仍无速率限制、每目标连接/上传并发上限或总墙钟配额；等待首个请求头的读取、普通转发响应体路由中每次上游读取/客户端写入、以及请求体流式每次读写/flush 均受 `default_timeout_ms` 无进展时限，超时后只记 Failed 并关闭连接，不再追加成功状态或截断后的终止块。不要据此认为不透明 CONNECT、默认关闭空闲超时的 WebSocket 隧道或长期占用 permit 的连接有总寿命限制；不要在不可信网络开放监听端口（见顶部威胁模型，当前也只允许回环监听）。响应体不会因请求支持 chunked 而整体缓冲，仍从上游流式复制到客户端；chunked 响应复用路径只保留有界的长度行/trailer 计数，close-delimited 重分帧路径每次仅读取最多 16 KiB 并立即编码写出，不整体缓存响应正文。
 - `Expect: 100-continue` 仅在请求将被转发且确实有正文帧时先向客户端发送中间 100 响应；畸形或超限请求在读取阶段失败并记录为失败请求，不会到达上游。诊断模块的 chunked 响应读取上限独立且更小，不能用于代理请求。
 
 ## 可选请求体流式转发边界（`server.stream_request_body`）
