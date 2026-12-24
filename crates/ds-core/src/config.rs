@@ -13,6 +13,7 @@ use crate::rules::{Rule, RuleSet};
 
 pub const APP_DIR_NAME: &str = ".dev-sidecar";
 pub const CONFIG_VERSION: u32 = 1;
+pub const MAX_CONFIG_RULES: usize = 1024;
 pub const DEFAULT_CONFIG_SOURCE: &str = include_str!("../resources/default-config.json");
 
 /// Root configuration persisted as JSON5 in the dev-sidecar home directory.
@@ -98,8 +99,8 @@ impl Config {
         if self.server.websocket_idle_timeout_secs > 3600 {
             bail!("server.websocket_idle_timeout_secs 必须为 0（关闭）或 1..=3600");
         }
-        if self.rules.len() > 1024 {
-            bail!("规则数量不能超过 1024");
+        if self.rules.len() > MAX_CONFIG_RULES {
+            bail!("规则数量不能超过 {MAX_CONFIG_RULES}");
         }
         self.dns_routing
             .validate()
