@@ -1968,9 +1968,16 @@ where
             }
             UpstreamPoolResponseMode::HeadNoBody => {
                 let clean = body_prefix.is_empty();
-                match stream.write_all(&client_head).await {
+                match response_write_with_timeout(
+                    stream,
+                    &client_head,
+                    timeout_duration,
+                    "向客户端写入响应头",
+                )
+                .await
+                {
                     Ok(()) => Ok((client_head.len() as u64, clean)),
-                    Err(error) => Err((0, format!("向客户端写入响应头失败: {error}"))),
+                    Err(error) => Err((0, error)),
                 }
             }
         };
@@ -2020,7 +2027,14 @@ where
     }
 
     let written_bytes = if response_header_edits.is_empty() {
-        if let Err(error) = stream.write_all(response_prefix).await {
+        if let Err(error) = response_write_with_timeout(
+            stream,
+            response_prefix,
+            timeout_duration,
+            "向客户端写入响应",
+        )
+        .await
+        {
             record_traffic(
                 &state.stats,
                 &method,
@@ -2032,7 +2046,7 @@ where
                 upstream_status,
                 started,
                 response_prefix.len() as u64,
-                Some(format!("向客户端写入响应失败: {error}")),
+                Some(error),
             );
             return Ok(());
         }
@@ -2093,7 +2107,10 @@ where
                 .await;
             }
         };
-        if let Err(error) = stream.write_all(&head).await {
+        if let Err(error) =
+            response_write_with_timeout(stream, &head, timeout_duration, "向客户端写入响应头")
+                .await
+        {
             record_traffic(
                 &state.stats,
                 &method,
@@ -2105,11 +2122,18 @@ where
                 upstream_status,
                 started,
                 head.len() as u64,
-                Some(format!("向客户端写入响应头失败: {error}")),
+                Some(error),
             );
             return Ok(());
         }
-        if let Err(error) = stream.write_all(&body_prefix).await {
+        if let Err(error) = response_write_with_timeout(
+            stream,
+            &body_prefix,
+            timeout_duration,
+            "向客户端写入响应",
+        )
+        .await
+        {
             record_traffic(
                 &state.stats,
                 &method,
@@ -2121,7 +2145,7 @@ where
                 upstream_status,
                 started,
                 head.len() as u64,
-                Some(format!("向客户端写入响应失败: {error}")),
+                Some(error),
             );
             return Ok(());
         }
@@ -8294,6 +8318,18 @@ mod tests {
             client_reader.read_to_end(&mut delivered).await.unwrap();
             assert_eq!(delivered, b"partial".as_slice());
             drop(upstream_writer);
+
+            let (mut blocked_client, _unread_peer) = tokio::io::duplex(8);
+            let payload = [b'a'; 1024];
+            let error = response_write_with_timeout(
+                &mut blocked_client,
+                &payload,
+                Duration::from_millis(60),
+                "向客户端写入响应头",
+            )
+            .await
+            .unwrap_err();
+            assert!(error.contains("向客户端写入响应头超时"), "{error}");
         });
     }
 }
