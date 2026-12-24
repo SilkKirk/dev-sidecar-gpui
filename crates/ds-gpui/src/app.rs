@@ -22,12 +22,12 @@ use ds_core::{
     plan_rule_bundle_apply, preview_config_backup, preview_rule_bundle, rule_templates,
     run_github_diagnostics_blocking, run_routing_probes_blocking, system_proxy, undo_plan,
 };
+#[cfg(windows)]
+use ds_core::{certutil_store_contains_sha1, parse_certutil_sha1};
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement, PathPromptOptions, Render,
     SharedString, Styled, Window, div, prelude::*, px, rgb,
 };
-#[cfg(windows)]
-use ds_core::{certutil_store_contains_sha1, parse_certutil_sha1};
 
 use crate::theme::*;
 
@@ -167,10 +167,7 @@ fn verify_certutil_install(cert_path: &Path) -> Result<bool, String> {
         ));
     }
     let store_text = String::from_utf8_lossy(&store_output.stdout);
-    Ok(certutil_store_contains_sha1(
-        store_text.as_ref(),
-        &sha1,
-    ))
+    Ok(certutil_store_contains_sha1(store_text.as_ref(), &sha1))
 }
 
 pub struct DevSidecarApp {

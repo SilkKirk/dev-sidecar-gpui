@@ -16,9 +16,7 @@ pub fn parse_certutil_sha1(output: &str) -> Option<String> {
 /// Check that a `certutil -user -store Root` listing contains the exact
 /// 40-hex-character SHA-1 thumbprint as a standalone contiguous token.
 pub fn certutil_store_contains_sha1(output: &str, expected_sha1: &str) -> bool {
-    if expected_sha1.len() != 40
-        || !expected_sha1.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
+    if expected_sha1.len() != 40 || !expected_sha1.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return false;
     }
     output.lines().any(|line| {
