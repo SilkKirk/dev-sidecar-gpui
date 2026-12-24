@@ -3078,6 +3078,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn relay_response_or_upgrade<S>(
     stream: &mut S,
     upstream: &mut Box<dyn IoStream>,
