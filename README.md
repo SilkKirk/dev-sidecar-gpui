@@ -130,7 +130,7 @@
 
 ## 配置
 
-配置文件：`%USERPROFILE%\.dev-sidecar\config.json5`（可用环境变量 `DEVSIDECAR_HOME` 覆盖数据目录）。首次启动从内置默认配置生成；之后界面修改会写回该文件，也可以手工编辑后重启应用。
+配置文件：`%USERPROFILE%\.dev-sidecar\config.json5`（可用环境变量 `DEVSIDECAR_HOME` 覆盖数据目录）。首次启动从内置默认配置生成；之后界面修改会写回该文件，也可以手工编辑后重启应用。`server.host` 当前仅接受回环 IP；由于没有代理认证或来源白名单，`0.0.0.0`、`::` 或局域网/公网地址会在启动前被配置校验拒绝。
 
 最小结构：
 
