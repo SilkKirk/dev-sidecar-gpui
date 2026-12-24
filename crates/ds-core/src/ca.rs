@@ -336,10 +336,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert_eq!(
-            ca.inner.cache.lock().unwrap().len(),
-            MAX_LEAF_CACHE_ENTRIES
-        );
+        assert_eq!(ca.inner.cache.lock().unwrap().len(), MAX_LEAF_CACHE_ENTRIES);
         // Refresh the oldest entry so it is no longer the LRU victim.
         let _ = ca
             .server_config_at("host-0.test", now + Duration::seconds(1_000))
