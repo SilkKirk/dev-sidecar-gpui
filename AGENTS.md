@@ -257,7 +257,7 @@ cargo build --release -p ds-gpui
 ### 6.6 系统代理（`system_proxy.rs`）
 
 - Windows 后端只操作当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`， 写入 `ProxyEnable`、`ProxyServer`、`ProxyOverride` 并调用 WinINet 刷新；不修改 HKLM。
-- macOS/Linux GNOME 后端位于 `system_proxy/portable.rs`：只通过可注入 `CommandRunner` 以参数数组调用 `networksetup`/`gsettings`，禁止 shell/sudo；macOS 只处理 `-listallnetworkservices` 中未禁用服务，Linux 首版只支持 GNOME schema 并最后写 `mode=manual`。地址必须校验 ASCII 主机/IPv4 或方括号 IPv6 + 有效端口；绕过项拒绝控制字符/超限。状态解析与失败必须可见；关闭只恢复直连/关闭代理状态，不保存还原应用前原生代理端点或绕过列表，得到 fake runner 测试但不执行真实命令；CI 仅覆盖 Windows fake，实机未验证必须标注。其他 Unix 仍返回可操作错误。
+- macOS/Linux GNOME 后端位于 `system_proxy/portable.rs`：只通过可注入 `CommandRunner` 以参数数组调用 `networksetup`/`gsettings`，禁止 shell/sudo；macOS 只处理 `-listallnetworkservices` 中未禁用服务，Linux 首版只支持 GNOME schema 并最后写 `mode=manual`。地址必须校验 ASCII 主机/IPv4 或方括号 IPv6 + 有效端口；绕过项拒绝控制字符/超限。真实 `SystemCommandRunner` 必须把 stdin 置空、stdout/stderr 分别用独立线程有界保留并排空（每流最多 64 KiB），以 20 ms（且不超过超时/4）轮询 `try_wait`，单条命令超过 15 秒必须 `kill`/`wait` 并显式报错，避免管道满死锁与无限等待；测试只用受控参数数组验证成功/非零退出/超时终止与输出截断，不调用真实系统写命令。状态解析与失败必须可见；关闭只恢复直连/关闭代理状态，不保存还原应用前原生代理端点或绕过列表，得到 fake runner 测试但不执行真实命令；CI 仅覆盖 Windows fake，实机未验证必须标注。命令仍为同步调用，阻塞 UI 线程、整次操作取消及跨命令共享总预算尚未实现。其他 Unix 仍返回可操作错误。
 - 其他非 Windows 目标必须返回可操作错误，UI 说明手动配置；不得假装成功。
 - UI 的 `system_proxy_owned` 标志表示“当前系统代理是否由本次应用运行设置”，只有它为真时
   自动恢复才应关闭系统代理；停止代理和退出应用都会尝试恢复，并报告失败。
