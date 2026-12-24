@@ -2108,8 +2108,7 @@ where
             }
         };
         if let Err(error) =
-            response_write_with_timeout(stream, &head, timeout_duration, "向客户端写入响应头")
-                .await
+            response_write_with_timeout(stream, &head, timeout_duration, "向客户端写入响应头").await
         {
             record_traffic(
                 &state.stats,
@@ -2126,13 +2125,9 @@ where
             );
             return Ok(());
         }
-        if let Err(error) = response_write_with_timeout(
-            stream,
-            &body_prefix,
-            timeout_duration,
-            "向客户端写入响应",
-        )
-        .await
+        if let Err(error) =
+            response_write_with_timeout(stream, &body_prefix, timeout_duration, "向客户端写入响应")
+                .await
         {
             record_traffic(
                 &state.stats,
