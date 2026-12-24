@@ -99,6 +99,9 @@ impl Config {
         if !(1..=4096).contains(&self.server.max_connections) {
             bail!("server.max_connections 必须在 1..=4096 之间");
         }
+        if !(1..=64).contains(&self.server.max_concurrent_stream_uploads) {
+            bail!("server.max_concurrent_stream_uploads 必须在 1..=64 之间");
+        }
         if self.server.websocket_idle_timeout_secs > 3600 {
             bail!("server.websocket_idle_timeout_secs 必须为 0（关闭）或 1..=3600");
         }
@@ -144,6 +147,10 @@ pub struct ServerConfig {
     /// Total accepted client connections allowed at once; excess connections
     /// receive 503 before any request bytes are processed.
     pub max_connections: usize,
+    /// Maximum simultaneous forwarded streaming request bodies. A permit is
+    /// held only until that body has been relayed or failed, not for the
+    /// subsequent response download.
+    pub max_concurrent_stream_uploads: usize,
     /// Opt-in streaming for fixed-length forwarded request bodies. Defaults off.
     pub stream_request_body: bool,
     /// Opt-in idle timeout for confirmed WebSocket 101 tunnels. Zero disables it.
@@ -161,6 +168,7 @@ impl Default for ServerConfig {
             max_request_body_bytes: 32 * 1024 * 1024,
             max_header_bytes: 64 * 1024,
             max_connections: 512,
+            max_concurrent_stream_uploads: 4,
             stream_request_body: false,
             websocket_idle_timeout_secs: 0,
         }
@@ -394,6 +402,34 @@ mod tests {
             let config = Config {
                 server: ServerConfig {
                     max_connections: valid,
+                    ..ServerConfig::default()
+                },
+                ..Config::default()
+            };
+            config.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn concurrent_stream_upload_limit_is_bounded_and_legacy_compatible() {
+        assert_eq!(Config::default().server.max_concurrent_stream_uploads, 4);
+        let legacy =
+            parse_config_text(r#"{"version":1,"server":{"port":31200},"rules":[]}"#).unwrap();
+        assert_eq!(legacy.server.max_concurrent_stream_uploads, 4);
+        for invalid in [0, 65] {
+            let config = Config {
+                server: ServerConfig {
+                    max_concurrent_stream_uploads: invalid,
+                    ..ServerConfig::default()
+                },
+                ..Config::default()
+            };
+            assert!(config.validate().is_err());
+        }
+        for valid in [1, 4, 64] {
+            let config = Config {
+                server: ServerConfig {
+                    max_concurrent_stream_uploads: valid,
                     ..ServerConfig::default()
                 },
                 ..Config::default()

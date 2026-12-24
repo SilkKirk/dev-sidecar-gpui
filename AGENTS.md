@@ -204,7 +204,7 @@ cargo build --release -p ds-gpui
 ### 6.3 代理（`proxy.rs`）
 
 - 单端口同时处理普通 HTTP 代理请求和 `CONNECT`，默认端口 31181。
-- `server.max_connections`（默认 512，允许 1–4096）必须限制 accept 后同时活动的客户端连接总数：每个成功连接任务持有 Semaphore permit 到任务结束；超限连接不得 spawn 新任务，只能非阻塞尝试返回 503 后关闭。等待首个请求头必须有 `default_timeout_ms` 上限。普通转发响应的客户端响应头/已读正文前缀写入及响应体每次上游读取/客户端写入（定长、chunked、close-delimited 重分帧与未改写响应）也必须使用该无进展时限，超时在已写部分后只记 Failed 并关闭、不得伪造终止块；仍无速率/每目标并发/上传并发/总墙钟配额以及不透明 CONNECT、默认 WebSocket 隧道总寿命限制要在文档中如实保留。
+- `server.max_connections`（默认 512，允许 1–4096）必须限制 accept 后同时活动的客户端连接总数：每个成功连接任务持有 Semaphore permit 到任务结束；超限连接不得 spawn 新任务，只能非阻塞尝试返回 503 后关闭。等待首个请求头必须有 `default_timeout_ms` 上限。普通转发响应的客户端响应头/已读正文前缀写入及响应体每次上游读取/客户端写入（定长、chunked、close-delimited 重分帧与未改写响应）也必须使用该无进展时限，超时在已写部分后只记 Failed 并关闭、不得伪造终止块；流式上传另受 `server.max_concurrent_stream_uploads`（默认 4，允许 1–64，旧配置兼容）Semaphore 限制：只在实际进入流式上传时以 `try_acquire_owned` 取额度，额满须在发送 100/连接上游前返回 503/Failed，正文发送或失败后立即释放，不覆盖响应下载、不改为排队；仍无速率/每目标并发/总墙钟配额以及不透明 CONNECT、默认 WebSocket 隧道总寿命限制要在文档中如实保留。
 - `RunningProxy::start` 绑定监听、加载/创建 CA、创建运行时并启动 accept 循环；
   停止时通过 oneshot 关闭监听并用短 grace period 关闭 Tokio runtime；`Drop` 也必须清理。
 - 规则在运行中通过 `RwLock<Arc<RuleSet>>` 原子热替换；端口和服务级 TLS 选项需要重启生效。
@@ -308,7 +308,7 @@ cargo build --release -p ds-gpui
 ### 6.11 可选有界请求体流式转发（`server.stream_request_body`）
 
 - `server.stream_request_body` 默认 false，旧配置缺字段必须兼容；开启后改变的是**转发请求**的请求体处理，`max_request_body_bytes` 仍是绝对上限，`max_header_bytes`、`default_timeout_ms` 与上游证书校验均不得放宽。配置在代理启动时读取，运行中锁定；UI 开关使用稳定 id `toggle-stream-request-body` 并在保存后提示需重启生效。local Redirect/Block/Mock 仍在读取请求体前返回，不受此开关影响。
-- `server.stream_request_body = true` 时，对转发请求中**已知正数固定 Content-Length** 的请求体及**唯一精确 `Transfer-Encoding: chunked`（不得同时带 Content-Length）**的请求体启用有界流式；先校验 framing（非法/多层 TE、CL+TE、冲突 CL 等回退原有 400 校验，且不得连接上游）；`Content-Length > max_request_body_bytes` 必须在上游建连前返回 400/Failed。`Content-Length: 0` 与无体请求仍走既有整块缓冲/无体路径；单纯 `identity` 编码按固定长度规则处理。
+- `server.stream_request_body = true` 时，对转发请求中**已知正数固定 Content-Length** 的请求体及**唯一精确 `Transfer-Encoding: chunked`（不得同时带 Content-Length）**的请求体启用有界流式；先校验 framing（非法/多层 TE、CL+TE、冲突 CL 等回退原有 400 校验，且不得连接上游）；`Content-Length > max_request_body_bytes` 必须在上游建连前返回 400/Failed。`Content-Length: 0` 与无体请求仍走既有整块缓冲/无体路径；单纯 `identity` 编码按固定长度规则处理。实际进入流式路径还须从 `server.max_concurrent_stream_uploads`（默认 4，允许 1–64）Semaphore `try_acquire_owned`；额满在发送 100/连接上游前返回 503/Failed，不能排队；额度只在正文发送/失败期间持有，发送结果返回后立即释放，不覆盖响应下载；不进入池的流式请求不重试，故不得重新取第二份额度。
 - 流式路径不得把整个请求体读入内存：请求头先发给上游，已随请求头读到的 `rest` 先转发不超过声明的长度，剩余正文按每次最多 16 KiB 从客户端读取并写入上游；每次读取、写入、flush 与等待响应都受 `default_timeout_ms` 限制。始终只发送声明的字节数，不把多余字节转发给上游。
 - 流式请求的出站头必须由统一头构造器生成：移除客户端原 `Connection`/`Proxy-Connection` 等逐跳头与原 `Content-Length`/`Transfer-Encoding`，定长请求重新生成恰好等于声明长度的单个 `Content-Length`，chunked 请求重新生成唯一 `Transfer-Encoding: chunked` 且不带 `Content-Length`/`Trailer`，强制上游 `Connection: close`，再按静态 `request_header_edits` 应用用户头编辑；受保护 framing 头仍不可改写。`Expect: 100-continue` 仅对将被转发的流式请求体由代理向客户端回本地 100 后读取正文，不把 `Expect` 发给上游；向客户端发送 100 失败按 400/Failed 处理。
 - 流式请求不得进入上游连接池、不得取用池连接、不得自动重试，也不得启用客户端顺序 keep-alive；即使响应本身可池化也不得放回。响应头编辑与响应体转发沿用既有非复用/关闭路径。

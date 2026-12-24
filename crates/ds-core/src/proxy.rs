@@ -78,6 +78,7 @@ struct ProxyOptions {
     max_request_body_bytes: usize,
     max_header_bytes: usize,
     max_connections: usize,
+    max_concurrent_stream_uploads: usize,
     stream_request_body: bool,
     websocket_idle_timeout_secs: u64,
 }
@@ -150,6 +151,7 @@ struct ProxyRuntime {
     secure_client: TlsConnector,
     insecure_client: TlsConnector,
     upstream_pool: UpstreamPool,
+    stream_upload_limit: Arc<Semaphore>,
     dns_router: Arc<DnsRouter>,
 }
 
@@ -199,6 +201,7 @@ impl RunningProxy {
             max_request_body_bytes: config.server.max_request_body_bytes,
             max_header_bytes: config.server.max_header_bytes,
             max_connections: config.server.max_connections,
+            max_concurrent_stream_uploads: config.server.max_concurrent_stream_uploads,
             stream_request_body: config.server.stream_request_body,
             websocket_idle_timeout_secs: config.server.websocket_idle_timeout_secs,
         };
@@ -211,6 +214,9 @@ impl RunningProxy {
             secure_client,
             insecure_client,
             upstream_pool: UpstreamPool::new(),
+            stream_upload_limit: Arc::new(Semaphore::new(
+                config.server.max_concurrent_stream_uploads,
+            )),
             dns_router: dns_router.clone(),
         });
 
@@ -1495,6 +1501,41 @@ where
     } else {
         None
     };
+    let mut upload_permit = if streaming_plan.is_some() {
+        match state.stream_upload_limit.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                let message = format!(
+                    "并发流式上传数已达上限（{}），请稍后重试",
+                    state.options.max_concurrent_stream_uploads
+                );
+                let _ = write_simple_response(
+                    stream,
+                    503,
+                    "Service Unavailable",
+                    &text_headers(),
+                    message.as_bytes(),
+                )
+                .await;
+                record_traffic(
+                    &state.stats,
+                    &method,
+                    &target.host,
+                    &log_path,
+                    &action_label,
+                    Outcome::Failed,
+                    rule_id,
+                    Some(503),
+                    started,
+                    message.len() as u64,
+                    Some(message),
+                );
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
     let mut streaming_upload: Option<(StreamingRequestBody, Vec<u8>)> = None;
     let (body, pending_upgrade_bytes) = if websocket_upgrade {
         (
@@ -1727,6 +1768,9 @@ where
             )
             .await
         };
+        // The concurrency budget protects upload relay only; once the body is
+        // sent or failed, release it before any response download begins.
+        drop(upload_permit.take());
         match send_result {
             Ok(first_len) => break (candidate, first_len),
             Err((message, status, reason)) => {
@@ -7763,6 +7807,130 @@ mod tests {
         assert_eq!(snapshot.total, 1);
         assert_eq!(snapshot.forwarded, 1);
         assert_eq!(snapshot.failed, 0);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn concurrent_stream_uploads_reject_excess_until_body_relay_releases() {
+        let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let (first_half_tx, first_half_rx) = std::sync::mpsc::channel();
+        let origin_thread = thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = origin.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(8)))
+                    .unwrap();
+                let (_head, mut body) = read_test_origin_head_and_extra(&mut socket);
+                let mut buffer = [0u8; 1024];
+                while body.len() < 10 {
+                    let read = socket.read(&mut buffer).unwrap();
+                    assert!(read > 0, "origin closed before fixed upload body arrived");
+                    body.extend_from_slice(&buffer[..read]);
+                }
+                if bodies.is_empty() {
+                    first_half_tx.send(()).unwrap();
+                }
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .unwrap();
+                socket.flush().unwrap();
+                bodies.push(String::from_utf8(body[..10].to_vec()).unwrap());
+            }
+            bodies
+        });
+
+        let mut config = test_config(vec![rule(
+            "stream-concurrency",
+            "origin.test",
+            ".*",
+            Action::RewriteHost {
+                host: "127.0.0.1".into(),
+                port: Some(origin_port),
+                sni: None,
+                insecure: false,
+                request_headers: BTreeMap::new(),
+                response_headers: BTreeMap::new(),
+            },
+        )]);
+        config.server.stream_request_body = true;
+        config.server.max_concurrent_stream_uploads = 1;
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+
+        let mut first = std::net::TcpStream::connect(proxy.local_addr()).unwrap();
+        first
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        first
+            .write_all(
+                b"POST http://origin.test/first HTTP/1.1\r\nHost: origin.test\r\nContent-Length: 10\r\n\r\nhello",
+            )
+            .unwrap();
+        first.flush().unwrap();
+        first_half_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first upload did not occupy the streaming permit");
+
+        let mut excess = std::net::TcpStream::connect(proxy.local_addr()).unwrap();
+        excess
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        excess
+            .write_all(
+                b"POST http://origin.test/excess HTTP/1.1\r\nHost: origin.test\r\nContent-Length: 10\r\nConnection: close\r\n\r\nworld",
+            )
+            .unwrap();
+        let mut excess_response = Vec::new();
+        excess.read_to_end(&mut excess_response).unwrap();
+        let excess_response = String::from_utf8(excess_response).unwrap();
+        assert!(
+            excess_response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+            "{excess_response}"
+        );
+        assert!(excess_response.contains("并发流式上传数已达上限（1）"));
+
+        first.write_all(b"world").unwrap();
+        first.flush().unwrap();
+        let _ = first.shutdown(std::net::Shutdown::Write);
+        let mut first_response = Vec::new();
+        first.read_to_end(&mut first_response).unwrap();
+        assert!(
+            String::from_utf8_lossy(&first_response).starts_with("HTTP/1.1 200 OK\r\n"),
+            "{first_response:?}"
+        );
+
+        let mut third = std::net::TcpStream::connect(proxy.local_addr()).unwrap();
+        third
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        third
+            .write_all(
+                b"POST http://origin.test/third HTTP/1.1\r\nHost: origin.test\r\nContent-Length: 10\r\nConnection: close\r\n\r\nagain12345",
+            )
+            .unwrap();
+        let mut third_response = Vec::new();
+        third.read_to_end(&mut third_response).unwrap();
+        assert!(
+            String::from_utf8_lossy(&third_response).starts_with("HTTP/1.1 200 OK\r\n"),
+            "{third_response:?}"
+        );
+
+        assert_eq!(
+            origin_thread.join().unwrap(),
+            vec!["helloworld".to_string(), "again12345".to_string()]
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 3 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 3);
+        assert_eq!(snapshot.forwarded, 2);
+        assert_eq!(snapshot.failed, 1);
+        proxy.stop();
         let _ = fs::remove_dir_all(home);
     }
 
