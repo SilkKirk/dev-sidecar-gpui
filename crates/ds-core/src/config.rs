@@ -79,10 +79,17 @@ impl Config {
         if self.server.host.trim().is_empty() {
             bail!("server.host 不能为空");
         }
-        self.server
+        let listen_ip = self
+            .server
             .host
             .parse::<IpAddr>()
             .with_context(|| format!("server.host `{}` 不是有效的 IP 地址", self.server.host))?;
+        if !listen_ip.is_loopback() {
+            bail!(
+                "server.host `{}` 不是回环地址；当前版本没有代理认证或来源白名单，拒绝监听非回环地址，请改为 127.0.0.1 或 ::1",
+                self.server.host
+            );
+        }
         if self.server.port == 0 {
             bail!("server.port 必须在 1..=65535 之间");
         }
@@ -414,6 +421,31 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(server.client_address(), "127.0.0.1:31181");
+    }
+
+    #[test]
+    fn listener_validation_rejects_non_loopback_addresses() {
+        for host in ["0.0.0.0", "192.168.1.10", "::", "2001:db8::1"] {
+            let config = Config {
+                server: ServerConfig {
+                    host: host.to_string(),
+                    ..ServerConfig::default()
+                },
+                ..Config::default()
+            };
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains("回环"), "host {host}: {error}");
+        }
+        for host in ["127.0.0.1", "127.0.0.2", "::1"] {
+            let config = Config {
+                server: ServerConfig {
+                    host: host.to_string(),
+                    ..ServerConfig::default()
+                },
+                ..Config::default()
+            };
+            config.validate().unwrap();
+        }
     }
 
     #[test]
