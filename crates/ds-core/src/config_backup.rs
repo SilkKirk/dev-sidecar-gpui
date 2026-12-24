@@ -216,18 +216,9 @@ mod tests {
         let text = export_config_backup(&Config::default(), 42).unwrap();
         let mut legacy: Value = serde_json::from_str(&text).unwrap();
         let server = legacy["config"]["server"].as_object_mut().unwrap();
-        assert!(
-            server
-                .remove("max_connections")
-                .is_some()
-        );
-        assert!(
-            server
-                .remove("max_concurrent_stream_uploads")
-                .is_some()
-        );
-        legacy["checksum_sha256"] =
-            Value::String(checksum_serialized(&legacy["config"]).unwrap());
+        assert!(server.remove("max_connections").is_some());
+        assert!(server.remove("max_concurrent_stream_uploads").is_some());
+        legacy["checksum_sha256"] = Value::String(checksum_serialized(&legacy["config"]).unwrap());
         let parsed = parse_config_backup(&legacy.to_string()).unwrap();
         assert_eq!(parsed.config.server.max_connections, 512);
         assert_eq!(parsed.config.server.max_concurrent_stream_uploads, 4);
