@@ -261,7 +261,7 @@ cargo build --release -p ds-gpui
 - 其他非 Windows 目标必须返回可操作错误，UI 说明手动配置；不得假装成功。
 - UI 的 `system_proxy_owned` 标志表示“当前系统代理是否由本次应用运行设置”，只有它为真时
   自动恢复才应关闭系统代理；停止代理和退出应用都会尝试恢复，并报告失败。
-- 系统代理归属必须持久化到 `<数据目录>/system_proxy/ownership.json`（仅 endpoint 与版本，不含凭据）：通过 `system_proxy::enable_owned` 在修改前写入，`disable_owned` 仅在关闭成功后删除；启动对账只认当前仍启用且服务器等于记录 endpoint 的遗留，不覆盖用户后来的代理选择。损坏/版本不符的记录须显式报错，`Drop` 只做尽力清理，不得把进程内布尔值当作崩溃恢复依据。
+- 系统代理归属必须持久化到 `<数据目录>/system_proxy/ownership.json`：v2 记录 endpoint 与 Windows 原 `ProxyEnable`/`ProxyServer`/`ProxyOverride` 值（可空，可能含用户原代理地址，按本机私密数据处理），旧 v1 仅 endpoint 仍兼容并走关闭为直连。`enable_owned` 修改前先保存归属与原值；中途失败必须尝试恢复原值，恢复成功才清标记，失败保留标记并报告组合错误。`disable_owned` 在存在快照且当前仍启用并精确指向记录 endpoint 时恢复原三值后清标记；当前指向其他代理/记录损坏时拒绝覆盖并保留快照；无快照的旧 v1/macOS/Linux 仍关闭为直连。Windows 空 bypass 必须删除旧 `ProxyOverride`。启动对账只认当前仍启用且服务器等于记录 endpoint 的遗留，不覆盖用户后来的代理选择；损坏/版本不符记录显式报错，`Drop` 只尽力清理，不得把进程内布尔值当作崩溃恢复依据。macOS/Linux 原值快照/恢复仍属未完成。
 - 自动设置必须由 `system_proxy.auto_enable` 控制；系统代理地址取 `server.client_address()`，
   `0.0.0.0` 对客户端映射为 `127.0.0.1`。不要加入 PAC 脚本、服务安装或 UAC 提权。
 - 退出/停止恢复保护（`exit_guard` + 窗口关闭拦截）：本应用仍拥有系统代理或已应用工具链代理时，停止/退出前必须尝试恢复；恢复失败或仍有归属时，**不得静默退出或显示假成功**，必须以阻塞式可操作提示（失败原因、重试恢复、手工恢复指引、明确强制退出）让用户决策。`exit_guard` 状态机纯逻辑、可注入恢复结果以测试（`evaluate_recovery`/`apply_decision`/`blocked_message`），核心层不读写注册表；`Drop` 只做尽力清理，不承担交互阻塞。重试成功才允许退出；`强制退出` 是用户显式选择的例外，须提示配置可能未恢复。新增平台支持时保持“先记录归属，再修改；恢复失败可见”的原则，并加平台条件编译测试。

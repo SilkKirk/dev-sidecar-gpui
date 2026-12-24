@@ -13,9 +13,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{SystemProxyStatus, disable, enable, status};
+use super::{OriginalSystemProxy, SystemProxyStatus, disable, enable, status};
 
-const OWNERSHIP_VERSION: u32 = 1;
+const OWNERSHIP_VERSION: u32 = 2;
+const LEGACY_OWNERSHIP_VERSION: u32 = 1;
 const OWNERSHIP_DIR: &str = "system_proxy";
 const OWNERSHIP_FILE: &str = "ownership.json";
 
@@ -23,18 +24,43 @@ const OWNERSHIP_FILE: &str = "ownership.json";
 pub struct SystemProxyOwnership {
     pub version: u32,
     pub endpoint: String,
+    /// Present when the backend could capture the values this application
+    /// overwrote. `None` keeps legacy v1 markers on the disable-only path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<OriginalSystemProxy>,
 }
 
 impl SystemProxyOwnership {
+    #[cfg(test)]
     fn current(endpoint: &str) -> Result<Self> {
+        Self::with_original(endpoint, None)
+    }
+
+    fn with_original(endpoint: &str, original: Option<OriginalSystemProxy>) -> Result<Self> {
         if !valid_endpoint(endpoint) {
             bail!("系统代理归属记录的目标地址无效");
+        }
+        if let Some(original) = &original {
+            validate_original(original)?;
         }
         Ok(Self {
             version: OWNERSHIP_VERSION,
             endpoint: endpoint.to_string(),
+            original,
         })
     }
+}
+
+fn validate_original(original: &OriginalSystemProxy) -> Result<()> {
+    for value in [&original.proxy_server, &original.proxy_override]
+        .into_iter()
+        .flatten()
+    {
+        if value.len() > 8192 || value.chars().any(|character| character.is_control()) {
+            bail!("系统代理原配置快照中的字符串无效");
+        }
+    }
+    Ok(())
 }
 
 fn valid_endpoint(endpoint: &str) -> bool {
@@ -63,15 +89,19 @@ pub fn load_ownership(home: &Path) -> Result<Option<SystemProxyOwnership>> {
     };
     let record: SystemProxyOwnership = serde_json::from_str(&text)
         .with_context(|| format!("系统代理归属记录格式无效 {}", path.display()))?;
-    if record.version != OWNERSHIP_VERSION {
+    if record.version != OWNERSHIP_VERSION && record.version != LEGACY_OWNERSHIP_VERSION {
         bail!(
-            "系统代理归属记录版本 {} 不受支持（当前 {}）",
+            "系统代理归属记录版本 {} 不受支持（当前支持 {} 或旧版 {}）",
             record.version,
-            OWNERSHIP_VERSION
+            OWNERSHIP_VERSION,
+            LEGACY_OWNERSHIP_VERSION
         );
     }
     if !valid_endpoint(&record.endpoint) {
         bail!("系统代理归属记录的目标地址无效");
+    }
+    if let Some(original) = &record.original {
+        validate_original(original)?;
     }
     Ok(Some(record))
 }
@@ -120,9 +150,33 @@ pub fn recoverable_ownership(home: &Path) -> Result<Option<SystemProxyOwnership>
 /// marker is removed only when the live state no longer matches our endpoint;
 /// a partially written exact endpoint stays recoverable.
 pub fn enable_owned(home: &Path, address: &str, bypass: &[String]) -> Result<()> {
-    enable_with_backend(home, address, bypass, enable, status)
+    let existing = load_ownership(home).context("无法读取已有系统代理归属记录")?;
+    let original = original_for_enable(existing, &status(), || {
+        super::platform::capture_original().context("无法读取系统代理原配置，未修改系统代理")
+    })?;
+    enable_with_snapshot_backend(
+        home,
+        address,
+        bypass,
+        original,
+        enable,
+        super::platform::restore_original,
+        status,
+    )
 }
 
+fn original_for_enable(
+    existing: Option<SystemProxyOwnership>,
+    current: &SystemProxyStatus,
+    capture: impl FnOnce() -> Result<Option<OriginalSystemProxy>>,
+) -> Result<Option<OriginalSystemProxy>> {
+    match existing {
+        Some(record) if ownership_matches(current, &record) => Ok(record.original),
+        _ => capture(),
+    }
+}
+
+#[cfg(test)]
 fn enable_with_backend(
     home: &Path,
     address: &str,
@@ -130,11 +184,42 @@ fn enable_with_backend(
     enable_fn: impl FnOnce(&str, &[String]) -> Result<()>,
     status_fn: impl FnOnce() -> SystemProxyStatus,
 ) -> Result<()> {
-    let record = SystemProxyOwnership::current(address)?;
+    enable_with_snapshot_backend(
+        home,
+        address,
+        bypass,
+        None,
+        enable_fn,
+        |_| Ok(()),
+        status_fn,
+    )
+}
+
+fn enable_with_snapshot_backend(
+    home: &Path,
+    address: &str,
+    bypass: &[String],
+    original: Option<OriginalSystemProxy>,
+    enable_fn: impl FnOnce(&str, &[String]) -> Result<()>,
+    restore_fn: impl FnOnce(&OriginalSystemProxy) -> Result<()>,
+    status_fn: impl FnOnce() -> SystemProxyStatus,
+) -> Result<()> {
+    let record = SystemProxyOwnership::with_original(address, original)?;
     save_record(home, &record).context("无法写入系统代理归属记录，未修改系统代理")?;
     match enable_fn(address, bypass) {
         Ok(()) => Ok(()),
         Err(error) => {
+            if let Some(original) = &record.original {
+                return match restore_fn(original) {
+                    Ok(()) => {
+                        let _ = clear_ownership(home);
+                        Err(error).context("设置系统代理失败；已恢复原配置")
+                    }
+                    Err(restore_error) => Err(error).context(format!(
+                        "设置系统代理失败，且恢复原配置失败：{restore_error:#}"
+                    )),
+                };
+            }
             if !ownership_matches(&status_fn(), &record) {
                 let _ = clear_ownership(home);
             }
@@ -146,8 +231,32 @@ fn enable_with_backend(
 /// Disable the proxy and only then remove the marker. A failed disable keeps
 /// the marker so startup/retry can still find the leftover setting.
 pub fn disable_owned(home: &Path) -> Result<()> {
-    disable().context("关闭系统代理失败")?;
-    clear_ownership(home).context("系统代理已关闭，但清理归属记录失败")
+    disable_with_backend(home, disable, super::platform::restore_original, status)
+}
+
+fn disable_with_backend(
+    home: &Path,
+    disable_fn: impl FnOnce() -> Result<()>,
+    restore_fn: impl FnOnce(&OriginalSystemProxy) -> Result<()>,
+    status_fn: impl FnOnce() -> SystemProxyStatus,
+) -> Result<()> {
+    let Some(record) = load_ownership(home)? else {
+        disable_fn().context("关闭系统代理失败")?;
+        return clear_ownership(home).context("系统代理已关闭，但清理归属记录失败");
+    };
+    if let Some(original) = &record.original {
+        if !ownership_matches(&status_fn(), &record) {
+            bail!(
+                "系统代理已被外部修改，当前不再指向本应用记录的 {}；未覆盖或恢复原配置，请手动检查系统代理设置",
+                record.endpoint
+            );
+        }
+        restore_fn(original).context("恢复系统代理原配置失败")?;
+        clear_ownership(home).context("已恢复系统代理原配置，但清理归属记录失败")
+    } else {
+        disable_fn().context("关闭系统代理失败")?;
+        clear_ownership(home).context("系统代理已关闭，但清理归属记录失败")
+    }
 }
 
 pub fn clear_ownership(home: &Path) -> Result<()> {
@@ -164,6 +273,7 @@ pub fn clear_ownership(home: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_home() -> PathBuf {
@@ -283,5 +393,199 @@ mod tests {
         assert!(no_write.is_err());
         assert_eq!(load_ownership(&home).unwrap(), None);
         let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn original_proxy_snapshot_round_trips_and_restores_on_disable() {
+        let home = temp_home();
+        let original = OriginalSystemProxy {
+            proxy_enable: Some(1),
+            proxy_server: Some("10.0.0.1:8080".into()),
+            proxy_override: Some("localhost;*.local".into()),
+        };
+        let restored = RefCell::new(None);
+        enable_with_snapshot_backend(
+            &home,
+            "127.0.0.1:31181",
+            &["localhost".into()],
+            Some(original.clone()),
+            |_, _| Ok(()),
+            |_| Ok(()),
+            || panic!("status must not run on success"),
+        )
+        .unwrap();
+        let record = load_ownership(&home).unwrap().unwrap();
+        assert_eq!(record.version, OWNERSHIP_VERSION);
+        assert_eq!(record.original.as_ref(), Some(&original));
+
+        disable_with_backend(
+            &home,
+            || panic!("disable must not run when snapshot exists"),
+            |value| {
+                *restored.borrow_mut() = Some(value.clone());
+                Ok(())
+            },
+            || SystemProxyStatus {
+                supported: true,
+                enabled: true,
+                server: Some("127.0.0.1:31181".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(restored.borrow().as_ref(), Some(&original));
+        assert_eq!(load_ownership(&home).unwrap(), None);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn enable_failure_restores_original_and_clears_marker_only_when_restore_succeeds() {
+        let home = temp_home();
+        let original = OriginalSystemProxy {
+            proxy_enable: Some(0),
+            proxy_server: None,
+            proxy_override: Some("localhost".into()),
+        };
+        let restored = RefCell::new(None);
+        let result = enable_with_snapshot_backend(
+            &home,
+            "127.0.0.1:31181",
+            &[],
+            Some(original.clone()),
+            |_, _| bail!("write failed after setting endpoint"),
+            |value| {
+                *restored.borrow_mut() = Some(value.clone());
+                Ok(())
+            },
+            || panic!("status must not run when snapshot restore handles failure"),
+        );
+        assert!(result.is_err());
+        assert_eq!(restored.borrow().as_ref(), Some(&original));
+        assert_eq!(load_ownership(&home).unwrap(), None);
+
+        let result = enable_with_snapshot_backend(
+            &home,
+            "127.0.0.1:31181",
+            &[],
+            Some(original.clone()),
+            |_, _| bail!("write failed"),
+            |_| bail!("restore failed"),
+            || panic!("status must not run when snapshot restore handles failure"),
+        );
+        assert!(result.is_err());
+        let record = load_ownership(&home).unwrap().unwrap();
+        assert_eq!(record.original.as_ref(), Some(&original));
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn disable_refuses_to_overwrite_an_externally_changed_proxy_and_keeps_snapshot() {
+        let home = temp_home();
+        let original = OriginalSystemProxy {
+            proxy_enable: Some(1),
+            proxy_server: Some("10.0.0.1:8080".into()),
+            proxy_override: None,
+        };
+        enable_with_snapshot_backend(
+            &home,
+            "127.0.0.1:31181",
+            &[],
+            Some(original.clone()),
+            |_, _| Ok(()),
+            |_| Ok(()),
+            || panic!("status must not run on success"),
+        )
+        .unwrap();
+        let called = Cell::new(false);
+        let result = disable_with_backend(
+            &home,
+            || panic!("disable must not run"),
+            |_| {
+                called.set(true);
+                Ok(())
+            },
+            || SystemProxyStatus {
+                supported: true,
+                enabled: true,
+                server: Some("127.0.0.1:8080".into()),
+            },
+        );
+        assert!(result.is_err());
+        assert!(!called.get());
+        let record = load_ownership(&home).unwrap().unwrap();
+        assert_eq!(record.original.as_ref(), Some(&original));
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn legacy_v1_marker_without_snapshot_still_uses_disable_fallback() {
+        let home = temp_home();
+        let path = ownership_path(&home);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, br#"{"version":1,"endpoint":"127.0.0.1:31181"}"#).unwrap();
+        let record = load_ownership(&home).unwrap().unwrap();
+        assert_eq!(record.version, LEGACY_OWNERSHIP_VERSION);
+        assert_eq!(record.original, None);
+        let disabled = Cell::new(false);
+        let restored = Cell::new(false);
+        disable_with_backend(
+            &home,
+            || {
+                disabled.set(true);
+                Ok(())
+            },
+            |_| {
+                restored.set(true);
+                Ok(())
+            },
+            || panic!("status must not run for legacy fallback"),
+        )
+        .unwrap();
+        assert!(disabled.get());
+        assert!(!restored.get());
+        assert_eq!(load_ownership(&home).unwrap(), None);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn original_snapshot_rejects_control_characters_and_oversized_strings() {
+        let invalid = OriginalSystemProxy {
+            proxy_server: Some("bad\0value".into()),
+            ..Default::default()
+        };
+        assert!(SystemProxyOwnership::with_original("127.0.0.1:31181", Some(invalid)).is_err());
+        let oversized = OriginalSystemProxy {
+            proxy_override: Some("a".repeat(8193)),
+            ..Default::default()
+        };
+        assert!(SystemProxyOwnership::with_original("127.0.0.1:31181", Some(oversized)).is_err());
+    }
+
+    #[test]
+    fn existing_matching_ownership_keeps_its_snapshot_without_recapturing_our_endpoint() {
+        let original = OriginalSystemProxy {
+            proxy_enable: Some(0),
+            proxy_server: Some("10.0.0.1:8080".into()),
+            proxy_override: None,
+        };
+        let existing =
+            SystemProxyOwnership::with_original("127.0.0.1:31181", Some(original.clone())).unwrap();
+        let matching = SystemProxyStatus {
+            supported: true,
+            enabled: true,
+            server: Some("127.0.0.1:31181".into()),
+        };
+        let kept = original_for_enable(Some(existing.clone()), &matching, || {
+            panic!("must not recapture while the recorded endpoint is still active")
+        })
+        .unwrap();
+        assert_eq!(kept, Some(original.clone()));
+
+        let changed = SystemProxyStatus {
+            server: Some("127.0.0.1:8080".into()),
+            ..matching.clone()
+        };
+        let recaptured =
+            original_for_enable(Some(existing), &changed, || Ok(Some(original.clone()))).unwrap();
+        assert_eq!(recaptured, Some(original));
     }
 }

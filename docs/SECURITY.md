@@ -45,7 +45,7 @@ certutil -user -delstore Root "<证书的 SHA-1 指纹或序列号>"
 
 ## 系统代理恢复
 
-Windows 上应用通过 HKCU `Internet Settings` 写入 `ProxyEnable`、`ProxyServer`、`ProxyOverride` 并调用 WinINet 通知。`auto_enable = true` 时启动成功会自动设置；停止代理、退出窗口时会尝试恢复直连。只应在应用自己设置过代理时自动恢复。应用在修改前会把当前写入的 endpoint 记录到本机 `<数据目录>/system_proxy/ownership.json`（不含凭据）；只有关闭成功才删除记录。启动时仅在系统状态仍启用且服务器等于记录 endpoint 时认作本应用遗留并提示恢复；当前指向其他代理或记录损坏时不会自动关闭，以免覆盖用户后来的选择。
+Windows 上应用通过 HKCU `Internet Settings` 写入 `ProxyEnable`、`ProxyServer`、`ProxyOverride` 并调用 WinINet 通知。`auto_enable = true` 时启动成功会自动设置；停止代理、退出窗口时会尝试恢复。只应在应用自己设置过代理时自动恢复。应用在修改前会把当前写入的 endpoint 及 Windows 原 `ProxyEnable`/`ProxyServer`/`ProxyOverride` 值记录到本机 `<数据目录>/system_proxy/ownership.json`；原值可能包含用户此前手工配置的代理地址，应按本机私密数据处理。启用中途失败会尝试恢复原值，恢复成功才清除标记；正常关闭时仅当系统代理仍启用且服务器等于记录 endpoint 才恢复原三值，当前指向其他代理或记录损坏时拒绝覆盖并保留快照。空 `bypass` 会删除 `ProxyOverride`，避免旧绕过项残留。旧版 v1 记录与 macOS/Linux 仍只关闭为直连，不还原原代理设置。
 macOS / Linux GNOME 的配置后端（阶段 5.1 首增量）仍未在目标平台实机验证：
 
 - macOS 只用参数数组调用 `networksetup`，枚举 `-listallnetworkservices` 中未禁用的服务并设置 HTTP/HTTPS 手动代理及原生绕过域列表；关闭时对全部这些服务尝试关闭代理状态，若某一命令失败会继续尝试其余服务后返回错误。此范围可能包含当前未连接但未禁用的网络服务；不请求管理员权限，系统授权限制/失败会作为错误显示。
