@@ -63,6 +63,7 @@
 | `max_header_bytes` | `65536` | 请求头上限，以及需完整收集的转发响应头上限（64 KiB）。 |
 | `max_connections` | `512` | 同时接受的客户端连接总数上限，允许 1–4096；包含握手、普通请求、keep-alive 与不透明 CONNECT 隧道。超限连接不进入处理任务，立即尝试返回 `503 Service Unavailable` 并关闭。尚无每目标连接或速率/总墙钟配额；流式上传另受 `max_concurrent_stream_uploads` 限制。 |
 | `max_concurrent_stream_uploads` | `4` | 同时处于流式请求体转发的数量上限，允许 1–64，旧配置缺字段取默认值。只对启用 `stream_request_body` 后实际进入固定长度/精确 chunked 流式路径的转发请求生效；额度在向上游发送正文（或失败）后立即释放，不覆盖后续响应下载。额满时在发送 `100 Continue`、读取正文或连接上游前返回 `503 Service Unavailable` 并记 Failed，不排队等待。 |
+| `transfer_total_timeout_ms` | `300000` | 单个普通转发响应体流式中继（定长/chunked/close-delimited 重分帧/未改写响应）或单个流式请求体上传的总墙钟预算，允许 100–86400000，旧配置缺字段取默认值。与每次读写的 `default_timeout_ms` 无进展超时独立：即使上游/客户端持续滴速也可在总预算耗尽后记 Failed；流式上传返回 504/Failed 并关闭上游，不重试、不放池。不覆盖不透明 CONNECT、WebSocket 隧道或本地小响应（后者已有整次 `default_timeout_ms` 上限）。 |
 | `stream_request_body` | `false` | 是否对将被转发的正数固定 `Content-Length` 或唯一精确 `Transfer-Encoding: chunked` 请求体启用有界流式上传。默认关闭；开启后仍受 `max_request_body_bytes` 与 `default_timeout_ms` 限制，不进入上游池、不重试。chunked 流式路径保留分块 framing（trailer 不转发），零长度与无体请求仍走原有缓冲/无体路径。需要重启代理生效。 |
 | `websocket_idle_timeout_secs` | `0` | 已确认 WebSocket `101` 隧道的可选空闲超时（秒）。`0` 关闭并保持既有无限长原始双向复制；`1..=3600` 开启，双向均无原始字节活动达到该秒数后关闭隧道并记 Failed/101。不解析帧、不按总寿命截断、不合成 Close 帧；仅配置文件设置，重启生效。 |
 

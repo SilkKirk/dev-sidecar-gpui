@@ -79,6 +79,7 @@ struct ProxyOptions {
     max_header_bytes: usize,
     max_connections: usize,
     max_concurrent_stream_uploads: usize,
+    transfer_total_timeout_ms: u64,
     stream_request_body: bool,
     websocket_idle_timeout_secs: u64,
 }
@@ -202,6 +203,7 @@ impl RunningProxy {
             max_header_bytes: config.server.max_header_bytes,
             max_connections: config.server.max_connections,
             max_concurrent_stream_uploads: config.server.max_concurrent_stream_uploads,
+            transfer_total_timeout_ms: config.server.transfer_total_timeout_ms,
             stream_request_body: config.server.stream_request_body,
             websocket_idle_timeout_secs: config.server.websocket_idle_timeout_secs,
         };
@@ -1641,6 +1643,7 @@ where
     };
 
     let timeout_duration = Duration::from_millis(state.options.timeout_ms);
+    let total_timeout = Duration::from_millis(state.options.transfer_total_timeout_ms);
     // DNS routing applies only to an unmodified original whitelist target.
     // A rewrite to another host/port/SNI is an explicit different upstream and
     // must never inherit the original target's selected IP. Routed targets do
@@ -1745,7 +1748,7 @@ where
         let send_result = if let Some((body_kind, initial_body)) = streaming_upload.as_mut() {
             match *body_kind {
                 StreamingRequestBody::FixedLength(body_length) => {
-                    send_streaming_upstream_request(
+                    let future = send_streaming_upstream_request(
                         &mut candidate,
                         &outbound,
                         stream,
@@ -1755,11 +1758,18 @@ where
                         &upstream_host,
                         upstream_port,
                         &mut first,
-                    )
-                    .await
+                    );
+                    match timeout(total_timeout, future).await {
+                        Ok(result) => result,
+                        Err(_) => Err((
+                            format!("流式上传超过总时限（{} ms）", total_timeout.as_millis()),
+                            504,
+                            "Gateway Timeout",
+                        )),
+                    }
                 }
                 StreamingRequestBody::Chunked => {
-                    send_chunked_streaming_upstream_request(
+                    let future = send_chunked_streaming_upstream_request(
                         &mut candidate,
                         &outbound,
                         stream,
@@ -1769,8 +1779,15 @@ where
                         &upstream_host,
                         upstream_port,
                         &mut first,
-                    )
-                    .await
+                    );
+                    match timeout(total_timeout, future).await {
+                        Ok(result) => result,
+                        Err(_) => Err((
+                            format!("流式上传超过总时限（{} ms）", total_timeout.as_millis()),
+                            504,
+                            "Gateway Timeout",
+                        )),
+                    }
                 }
             }
         } else {
@@ -1903,6 +1920,7 @@ where
                     body_prefix,
                     body_len,
                     timeout_duration,
+                    total_timeout,
                 )
                 .await
             }
@@ -1913,6 +1931,7 @@ where
                     &head,
                     body_prefix,
                     timeout_duration,
+                    total_timeout,
                 )
                 .await
             }
@@ -1922,6 +1941,7 @@ where
                 &head,
                 body_prefix,
                 timeout_duration,
+                total_timeout,
             )
             .await
             .map(|written| (written, false)),
@@ -2014,6 +2034,7 @@ where
                     body_prefix,
                     body_len,
                     timeout_duration,
+                    total_timeout,
                 )
                 .await
             }
@@ -2024,6 +2045,7 @@ where
                     &client_head,
                     body_prefix,
                     timeout_duration,
+                    total_timeout,
                 )
                 .await
             }
@@ -2119,6 +2141,7 @@ where
             websocket_upgrade,
             already_written,
             timeout_duration,
+            total_timeout,
             state.options.websocket_idle_timeout_secs,
         )
         .await
@@ -2213,6 +2236,7 @@ where
             websocket_upgrade,
             already_written,
             timeout_duration,
+            total_timeout,
             state.options.websocket_idle_timeout_secs,
         )
         .await
@@ -2557,12 +2581,14 @@ async fn write_chunked_response_body<C, U>(
     head: &[u8],
     body_prefix: &[u8],
     timeout_duration: Duration,
+    total_timeout: Duration,
 ) -> std::result::Result<(u64, bool), (u64, String)>
 where
     C: AsyncWrite + Unpin,
     U: AsyncRead + Unpin,
 {
     let mut written = 0u64;
+    let deadline = Instant::now() + total_timeout;
     if let Err(error) =
         response_write_with_timeout(client, head, timeout_duration, "向客户端写入响应头").await
     {
@@ -2575,6 +2601,15 @@ where
     let mut trailer_bytes = 0usize;
     let mut pending = body_prefix.to_vec();
     loop {
+        if Instant::now() >= deadline {
+            return Err((
+                written,
+                format!(
+                    "上游 chunked 响应体传输超过总时限（{} ms）",
+                    total_timeout.as_millis()
+                ),
+            ));
+        }
         let mut consumed = 0usize;
         let mut finished = false;
         while consumed < pending.len() {
@@ -2735,12 +2770,23 @@ async fn write_reframed_chunked_response_body<C, U>(
     head: &[u8],
     body_prefix: &[u8],
     timeout_duration: Duration,
+    total_timeout: Duration,
 ) -> std::result::Result<u64, (u64, String)>
 where
     C: AsyncWrite + Unpin,
     U: AsyncRead + Unpin,
 {
     let mut written = 0u64;
+    let deadline = Instant::now() + total_timeout;
+    if Instant::now() >= deadline {
+        return Err((
+            written,
+            format!(
+                "无长度响应体传输超过总时限（{} ms）",
+                total_timeout.as_millis()
+            ),
+        ));
+    }
     if let Err(error) =
         response_write_with_timeout(client, head, timeout_duration, "向客户端写入响应头").await
     {
@@ -2756,6 +2802,15 @@ where
     }
     let mut buffer = [0u8; 16 * 1024];
     loop {
+        if Instant::now() >= deadline {
+            return Err((
+                written,
+                format!(
+                    "无长度响应体传输超过总时限（{} ms）",
+                    total_timeout.as_millis()
+                ),
+            ));
+        }
         match response_read_with_timeout(
             upstream,
             &mut buffer,
@@ -2817,11 +2872,13 @@ async fn write_fixed_response_body<S>(
     body_prefix: &[u8],
     body_len: u64,
     timeout_duration: Duration,
+    total_timeout: Duration,
 ) -> std::result::Result<(u64, bool), (u64, String)>
 where
     S: AsyncWrite + Unpin,
 {
     let mut written = 0u64;
+    let deadline = Instant::now() + total_timeout;
     let mut clean = (body_prefix.len() as u64) <= body_len;
     if let Err(error) =
         response_write_with_timeout(stream, head, timeout_duration, "向客户端写入响应头").await
@@ -2847,6 +2904,15 @@ where
     let mut remaining = body_len - prefix_take as u64;
     let mut buffer = [0u8; 16 * 1024];
     while remaining > 0 {
+        if Instant::now() >= deadline {
+            return Err((
+                written,
+                format!(
+                    "定长响应体传输超过总时限（{} ms）",
+                    total_timeout.as_millis()
+                ),
+            ));
+        }
         let read = match response_read_with_timeout(
             upstream,
             &mut buffer,
@@ -2971,14 +3037,22 @@ async fn copy_response_body_with_timeout<U, W>(
     upstream: &mut U,
     client: &mut W,
     timeout_duration: Duration,
+    total_timeout: Duration,
 ) -> std::result::Result<u64, String>
 where
     U: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     let mut copied = 0u64;
+    let deadline = Instant::now() + total_timeout;
     let mut buffer = [0u8; 16 * 1024];
     loop {
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "响应体传输超过总时限（{} ms）",
+                total_timeout.as_millis()
+            ));
+        }
         let read =
             response_read_with_timeout(upstream, &mut buffer, timeout_duration, "读取上游响应体")
                 .await?;
@@ -2996,6 +3070,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn relay_response_or_upgrade<S>(
     stream: &mut S,
     upstream: &mut Box<dyn IoStream>,
@@ -3003,6 +3078,7 @@ async fn relay_response_or_upgrade<S>(
     websocket_upgrade: bool,
     already_written: u64,
     response_timeout: Duration,
+    total_timeout: Duration,
     websocket_idle_timeout_secs: u64,
 ) -> std::result::Result<u64, String>
 where
@@ -3028,7 +3104,9 @@ where
             Err(message) => Err(message),
         }
     } else {
-        match copy_response_body_with_timeout(upstream, stream, response_timeout).await {
+        match copy_response_body_with_timeout(upstream, stream, response_timeout, total_timeout)
+            .await
+        {
             Ok(copied) => Ok(already_written.saturating_add(copied)),
             Err(error) => Err(format!("转发响应体时中断: {error}")),
         }
@@ -6308,6 +6386,7 @@ mod tests {
                     head,
                     b"",
                     Duration::from_secs(2),
+                    Duration::from_secs(60),
                 )
                 .await
                 .unwrap();
@@ -6339,6 +6418,7 @@ mod tests {
                 head,
                 wire,
                 Duration::from_secs(2),
+                Duration::from_secs(60),
             )
             .await
             .unwrap();
@@ -6394,6 +6474,7 @@ mod tests {
                     head,
                     b"",
                     Duration::from_secs(2),
+                    Duration::from_secs(60),
                 )
                 .await
                 .unwrap_err();
@@ -6599,6 +6680,7 @@ mod tests {
                         head,
                         b"",
                         Duration::from_secs(2),
+                        Duration::from_secs(60),
                     )
                     .await
                     .unwrap();
@@ -6658,6 +6740,7 @@ mod tests {
                 head,
                 b"",
                 Duration::from_secs(2),
+                Duration::from_secs(60),
             )
             .await
             .unwrap_err();
@@ -6681,6 +6764,7 @@ mod tests {
                 head,
                 b"",
                 Duration::from_secs(2),
+                Duration::from_secs(60),
             )
             .await
             .unwrap_err();
@@ -8100,6 +8184,71 @@ mod tests {
     }
 
     #[test]
+    fn streaming_upload_exceeding_total_timeout_returns_504_once() {
+        let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_thread = thread::spawn(move || {
+            let (mut socket, _) = origin.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let (_head, mut body) = read_test_origin_head_and_extra(&mut socket);
+            let mut buffer = [0u8; 256];
+            loop {
+                match socket.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => body.extend_from_slice(&buffer[..read]),
+                    Err(error) => panic!("origin read failed before proxy closed: {error}"),
+                }
+            }
+            body
+        });
+        let mut config = test_config(vec![rule(
+            "stream-total-timeout",
+            "origin.test",
+            ".*",
+            Action::RewriteHost {
+                host: "127.0.0.1".into(),
+                port: Some(origin_port),
+                sni: None,
+                insecure: false,
+                request_headers: BTreeMap::new(),
+                response_headers: BTreeMap::new(),
+            },
+        )]);
+        config.server.stream_request_body = true;
+        config.server.transfer_total_timeout_ms = 100;
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        let mut client = std::net::TcpStream::connect(proxy.local_addr()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        client
+            .write_all(
+                b"POST http://origin.test/slow HTTP/1.1\r\nHost: origin.test\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhello",
+            )
+            .unwrap();
+        client.flush().unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.starts_with("HTTP/1.1 504"), "{response}");
+        assert!(origin_thread.join().unwrap().starts_with(b"hello"));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.failed, 1);
+        assert_eq!(snapshot.forwarded, 0);
+        proxy.stop();
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
     fn chunked_request_body_streams_frames_before_client_finishes_and_drops_trailers() {
         let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
         let origin_port = origin.local_addr().unwrap().port();
@@ -8540,6 +8689,7 @@ mod tests {
                 head,
                 b"",
                 Duration::from_millis(200),
+                Duration::from_secs(60),
             )
             .await
             .unwrap_err();
@@ -8554,6 +8704,7 @@ mod tests {
                 &mut upstream_reader,
                 &mut client_writer,
                 Duration::from_millis(200),
+                Duration::from_secs(60),
             )
             .await
             .unwrap_err();
@@ -8563,6 +8714,29 @@ mod tests {
             client_reader.read_to_end(&mut delivered).await.unwrap();
             assert_eq!(delivered, b"partial".as_slice());
             drop(upstream_writer);
+
+            let (mut drip_writer, mut drip_reader) = tokio::io::duplex(1024);
+            let drip = tokio::spawn(async move {
+                loop {
+                    if drip_writer.write_all(b"x").await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+            let (mut drip_client, _drip_peer) = tokio::io::duplex(1024);
+            let started = Instant::now();
+            let error = copy_response_body_with_timeout(
+                &mut drip_reader,
+                &mut drip_client,
+                Duration::from_millis(200),
+                Duration::from_millis(120),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.contains("响应体传输超过总时限"), "{error}");
+            assert!(started.elapsed() < Duration::from_secs(2));
+            drip.abort();
 
             let (mut blocked_client, _unread_peer) = tokio::io::duplex(8);
             let payload = [b'a'; 1024];
