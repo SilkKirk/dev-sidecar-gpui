@@ -5,7 +5,13 @@
 //! runner is compiled only for macOS/Linux and is not exercised by CI.
 
 use anyhow::{Context, Result, bail};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::{
+    io::Read,
+    net::{Ipv4Addr, Ipv6Addr},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
 
 use super::SystemProxyStatus;
 
@@ -18,6 +24,82 @@ pub(super) struct CommandOutput {
 
 pub(super) trait CommandRunner {
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput>;
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+const COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const COMMAND_OUTPUT_LIMIT: u64 = 64 * 1024;
+
+/// Run one argument-array command without inheriting stdio. Both pipes are
+/// drained on dedicated threads so a child cannot deadlock on a full pipe;
+/// only bounded prefixes are retained for error reporting.
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+fn run_command_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<CommandOutput> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("无法启动 {program}"))?;
+    let stdout = child.stdout.take().context("命令标准输出管道未创建")?;
+    let stderr = child.stderr.take().context("命令标准错误管道未创建")?;
+    let stdout_reader = thread::spawn(move || read_bounded(stdout));
+    let stderr_reader = thread::spawn(move || read_bounded(stderr));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                // A descendant can inherit the pipes and keep them open after
+                // the direct child is gone. Do not let timeout reporting wait
+                // for those detached readers; they finish once handles close.
+                bail!(
+                    "命令 {program} 在 {} ms 内未完成，已终止",
+                    timeout.as_millis()
+                );
+            }
+            Ok(None) => thread::sleep(COMMAND_POLL_INTERVAL.min(timeout / 4)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error).with_context(|| format!("无法等待命令 {program} 完成"));
+            }
+        }
+    };
+    let stdout = stdout_reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("读取 {program} 标准输出的线程异常退出"))??;
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("读取 {program} 标准错误的线程异常退出"))??;
+    Ok(CommandOutput {
+        success: status.success(),
+        stdout,
+        stderr,
+    })
+}
+
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+fn read_bounded(mut reader: impl Read) -> Result<String> {
+    let mut retained = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read = reader.read(&mut chunk).context("读取命令输出失败")?;
+        if read == 0 {
+            break;
+        }
+        let remaining = COMMAND_OUTPUT_LIMIT.saturating_sub(retained.len() as u64) as usize;
+        retained.extend_from_slice(&chunk[..read.min(remaining)]);
+    }
+    Ok(String::from_utf8_lossy(&retained).into_owned())
 }
 
 fn run_ok<R: CommandRunner>(runner: &R, program: &str, args: &[&str]) -> Result<CommandOutput> {
@@ -416,15 +498,7 @@ struct SystemCommandRunner;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 impl CommandRunner for SystemCommandRunner {
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
-        let output = std::process::Command::new(program)
-            .args(args)
-            .output()
-            .with_context(|| format!("无法启动 {program}"))?;
-        Ok(CommandOutput {
-            success: output.status.success(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
+        run_command_with_timeout(program, args, COMMAND_TIMEOUT)
     }
 }
 
@@ -726,5 +800,53 @@ mod tests {
         );
         assert!(validate_bypass(&["ok".into(), "bad\nvalue".into()]).is_err());
         assert!(validate_bypass(&["ok".into(), "  ".into()]).unwrap().len() == 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bounded_runner_preserves_exit_status_and_captures_each_output_stream() {
+        let output = run_command_with_timeout(
+            "cmd",
+            &["/D", "/C", "echo hello & echo oops 1>&2 & exit /b 7"],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(!output.success);
+        assert!(output.stdout.contains("hello"), "{output:?}");
+        assert!(output.stderr.contains("oops"), "{output:?}");
+
+        let normalized = run_command_with_timeout(
+            "cmd",
+            &["/D", "/C", "echo normalized"],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(normalized.success);
+        assert!(normalized.stdout.contains("normalized"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bounded_runner_returns_after_timeout_without_waiting_for_inherited_pipes() {
+        let started = Instant::now();
+        let error = run_command_with_timeout(
+            "cmd",
+            &["/D", "/C", "ping -n 10 127.0.0.1 >nul"],
+            Duration::from_millis(150),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("在 150 ms 内未完成，已终止"),
+            "{error:#}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn bounded_command_output_is_truncated_but_fully_drained() {
+        let input = vec![b'x'; COMMAND_OUTPUT_LIMIT as usize + 4096];
+        let output = read_bounded(std::io::Cursor::new(input)).unwrap();
+        assert_eq!(output.len(), COMMAND_OUTPUT_LIMIT as usize);
+        assert!(output.bytes().all(|byte| byte == b'x'));
     }
 }
