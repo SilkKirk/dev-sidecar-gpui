@@ -231,12 +231,7 @@ fn enable_with_snapshot_backend(
 /// Disable the proxy and only then remove the marker. A failed disable keeps
 /// the marker so startup/retry can still find the leftover setting.
 pub fn disable_owned(home: &Path) -> Result<()> {
-    disable_with_backend(
-        home,
-        disable,
-        super::platform::restore_original,
-        status,
-    )
+    disable_with_backend(home, disable, super::platform::restore_original, status)
 }
 
 fn disable_with_backend(
@@ -526,11 +521,7 @@ mod tests {
         let home = temp_home();
         let path = ownership_path(&home);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(
-            &path,
-            br#"{"version":1,"endpoint":"127.0.0.1:31181"}"#,
-        )
-        .unwrap();
+        fs::write(&path, br#"{"version":1,"endpoint":"127.0.0.1:31181"}"#).unwrap();
         let record = load_ownership(&home).unwrap().unwrap();
         assert_eq!(record.version, LEGACY_OWNERSHIP_VERSION);
         assert_eq!(record.original, None);
@@ -561,16 +552,12 @@ mod tests {
             proxy_server: Some("bad\0value".into()),
             ..Default::default()
         };
-        assert!(
-            SystemProxyOwnership::with_original("127.0.0.1:31181", Some(invalid)).is_err()
-        );
+        assert!(SystemProxyOwnership::with_original("127.0.0.1:31181", Some(invalid)).is_err());
         let oversized = OriginalSystemProxy {
             proxy_override: Some("a".repeat(8193)),
             ..Default::default()
         };
-        assert!(
-            SystemProxyOwnership::with_original("127.0.0.1:31181", Some(oversized)).is_err()
-        );
+        assert!(SystemProxyOwnership::with_original("127.0.0.1:31181", Some(oversized)).is_err());
     }
 
     #[test]
@@ -580,11 +567,8 @@ mod tests {
             proxy_server: Some("10.0.0.1:8080".into()),
             proxy_override: None,
         };
-        let existing = SystemProxyOwnership::with_original(
-            "127.0.0.1:31181",
-            Some(original.clone()),
-        )
-        .unwrap();
+        let existing =
+            SystemProxyOwnership::with_original("127.0.0.1:31181", Some(original.clone())).unwrap();
         let matching = SystemProxyStatus {
             supported: true,
             enabled: true,
@@ -600,10 +584,8 @@ mod tests {
             server: Some("127.0.0.1:8080".into()),
             ..matching.clone()
         };
-        let recaptured = original_for_enable(Some(existing), &changed, || {
-            Ok(Some(original.clone()))
-        })
-        .unwrap();
+        let recaptured =
+            original_for_enable(Some(existing), &changed, || Ok(Some(original.clone()))).unwrap();
         assert_eq!(recaptured, Some(original));
     }
 }
