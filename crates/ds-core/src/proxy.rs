@@ -1855,17 +1855,15 @@ where
                 )
                 .await
             }
-            ForwardedResponseReuse::CloseDelimited => {
-                write_reframed_chunked_response_body(
-                    stream,
-                    &mut upstream,
-                    &head,
-                    body_prefix,
-                    timeout_duration,
-                )
-                .await
-                .map(|written| (written, false))
-            }
+            ForwardedResponseReuse::CloseDelimited => write_reframed_chunked_response_body(
+                stream,
+                &mut upstream,
+                &head,
+                body_prefix,
+                timeout_duration,
+            )
+            .await
+            .map(|written| (written, false)),
         };
         match relay {
             Ok((written_bytes, upstream_clean)) => {
@@ -2726,20 +2724,9 @@ where
         "向客户端写入分块响应体",
     )
     .await?;
-    response_write_with_timeout(
-        client,
-        data,
-        timeout_duration,
-        "向客户端写入分块响应体",
-    )
-    .await?;
-    response_write_with_timeout(
-        client,
-        b"\r\n",
-        timeout_duration,
-        "向客户端写入分块响应体",
-    )
-    .await?;
+    response_write_with_timeout(client, data, timeout_duration, "向客户端写入分块响应体").await?;
+    response_write_with_timeout(client, b"\r\n", timeout_duration, "向客户端写入分块响应体")
+        .await?;
     Ok(header.len() as u64 + data.len() as u64 + 2)
 }
 
@@ -2912,13 +2899,9 @@ where
     let mut copied = 0u64;
     let mut buffer = [0u8; 16 * 1024];
     loop {
-        let read = response_read_with_timeout(
-            upstream,
-            &mut buffer,
-            timeout_duration,
-            "读取上游响应体",
-        )
-        .await?;
+        let read =
+            response_read_with_timeout(upstream, &mut buffer, timeout_duration, "读取上游响应体")
+                .await?;
         if read == 0 {
             return Ok(copied);
         }
@@ -6212,16 +6195,15 @@ mod tests {
             let (upstream_writer, mut upstream_reader) = tokio::io::duplex(8);
             drop(upstream_writer);
             let (mut client_writer, mut client_reader) = tokio::io::duplex(4096);
-            let (written, clean) =
-                write_chunked_response_body(
-                    &mut client_writer,
-                    &mut upstream_reader,
-                    head,
-                    wire,
-                    Duration::from_secs(2),
-                )
-                .await
-                .unwrap();
+            let (written, clean) = write_chunked_response_body(
+                &mut client_writer,
+                &mut upstream_reader,
+                head,
+                wire,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
             assert!(!clean);
             drop(client_writer);
             let mut output = Vec::new();
@@ -6532,16 +6514,15 @@ mod tests {
                 position: 0,
             };
             let (mut client_writer, mut client_reader) = tokio::io::duplex(1024);
-            let (written, message) =
-                write_reframed_chunked_response_body(
-                    &mut client_writer,
-                    &mut upstream,
-                    head,
-                    b"",
-                    Duration::from_secs(2),
-                )
-                .await
-                .unwrap_err();
+            let (written, message) = write_reframed_chunked_response_body(
+                &mut client_writer,
+                &mut upstream,
+                head,
+                b"",
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
             assert!(message.contains("读取上游无长度响应体失败"), "{message}");
             drop(client_writer);
             let mut output = Vec::new();
