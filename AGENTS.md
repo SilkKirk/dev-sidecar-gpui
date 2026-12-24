@@ -204,7 +204,7 @@ cargo build --release -p ds-gpui
 ### 6.3 代理（`proxy.rs`）
 
 - 单端口同时处理普通 HTTP 代理请求和 `CONNECT`，默认端口 31181。
-- `server.max_connections`（默认 512，允许 1–4096）必须限制 accept 后同时活动的客户端连接总数：每个成功连接任务持有 Semaphore permit 到任务结束；超限连接不得 spawn 新任务，只能非阻塞尝试返回 503 后关闭。等待首个请求头必须有 `default_timeout_ms` 上限；仍无速率/每目标并发/上传并发配额的限制要在文档中如实保留。
+- `server.max_connections`（默认 512，允许 1–4096）必须限制 accept 后同时活动的客户端连接总数：每个成功连接任务持有 Semaphore permit 到任务结束；超限连接不得 spawn 新任务，只能非阻塞尝试返回 503 后关闭。等待首个请求头必须有 `default_timeout_ms` 上限。普通转发响应体的每次上游读取/客户端写入（定长、chunked、close-delimited 重分帧与未改写响应）也必须使用该无进展时限，超时在已写头后只记 Failed 并关闭、不得伪造终止块；仍无速率/每目标并发/上传并发/总墙钟配额以及不透明 CONNECT、默认 WebSocket 隧道总寿命限制要在文档中如实保留。
 - `RunningProxy::start` 绑定监听、加载/创建 CA、创建运行时并启动 accept 循环；
   停止时通过 oneshot 关闭监听并用短 grace period 关闭 Tokio runtime；`Drop` 也必须清理。
 - 规则在运行中通过 `RwLock<Arc<RuleSet>>` 原子热替换；端口和服务级 TLS 选项需要重启生效。

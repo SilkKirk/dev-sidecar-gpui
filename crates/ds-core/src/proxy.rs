@@ -1835,16 +1835,35 @@ where
         let body_prefix = &response_prefix[head_end..];
         let relay = match reuse {
             ForwardedResponseReuse::FixedLength(body_len) => {
-                write_fixed_response_body(stream, &mut upstream, &head, body_prefix, body_len).await
+                write_fixed_response_body(
+                    stream,
+                    &mut upstream,
+                    &head,
+                    body_prefix,
+                    body_len,
+                    timeout_duration,
+                )
+                .await
             }
             ForwardedResponseReuse::Chunked => {
-                write_chunked_response_body(stream, &mut upstream, &head, body_prefix).await
+                write_chunked_response_body(
+                    stream,
+                    &mut upstream,
+                    &head,
+                    body_prefix,
+                    timeout_duration,
+                )
+                .await
             }
-            ForwardedResponseReuse::CloseDelimited => {
-                write_reframed_chunked_response_body(stream, &mut upstream, &head, body_prefix)
-                    .await
-                    .map(|written| (written, false))
-            }
+            ForwardedResponseReuse::CloseDelimited => write_reframed_chunked_response_body(
+                stream,
+                &mut upstream,
+                &head,
+                body_prefix,
+                timeout_duration,
+            )
+            .await
+            .map(|written| (written, false)),
         };
         match relay {
             Ok((written_bytes, upstream_clean)) => {
@@ -1933,11 +1952,19 @@ where
                     &client_head,
                     body_prefix,
                     body_len,
+                    timeout_duration,
                 )
                 .await
             }
             UpstreamPoolResponseMode::Chunked => {
-                write_chunked_response_body(stream, &mut upstream, &client_head, body_prefix).await
+                write_chunked_response_body(
+                    stream,
+                    &mut upstream,
+                    &client_head,
+                    body_prefix,
+                    timeout_duration,
+                )
+                .await
             }
             UpstreamPoolResponseMode::HeadNoBody => {
                 let clean = body_prefix.is_empty();
@@ -2016,6 +2043,7 @@ where
             upstream_status,
             websocket_upgrade,
             already_written,
+            timeout_duration,
             state.options.websocket_idle_timeout_secs,
         )
         .await
@@ -2104,6 +2132,7 @@ where
             upstream_status,
             websocket_upgrade,
             already_written,
+            timeout_duration,
             state.options.websocket_idle_timeout_secs,
         )
         .await
@@ -2395,6 +2424,44 @@ fn rewrite_reframed_chunked_response_head(
 const MAX_RESPONSE_CHUNK_LINE_BYTES: usize = 8 * 1024;
 const MAX_RESPONSE_TRAILER_BYTES: usize = 64 * 1024;
 
+async fn response_read_with_timeout<U>(
+    upstream: &mut U,
+    buffer: &mut [u8],
+    timeout_duration: Duration,
+    label: &str,
+) -> std::result::Result<usize, String>
+where
+    U: AsyncRead + Unpin,
+{
+    match timeout(timeout_duration, upstream.read(buffer)).await {
+        Ok(Ok(read)) => Ok(read),
+        Ok(Err(error)) => Err(format!("{label}失败: {error}")),
+        Err(_) => Err(format!(
+            "{label}超时（{} ms 内无进展）",
+            timeout_duration.as_millis()
+        )),
+    }
+}
+
+async fn response_write_with_timeout<W>(
+    writer: &mut W,
+    bytes: &[u8],
+    timeout_duration: Duration,
+    label: &str,
+) -> std::result::Result<(), String>
+where
+    W: AsyncWrite + Unpin,
+{
+    match timeout(timeout_duration, writer.write_all(bytes)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(format!("{label}失败: {error}")),
+        Err(_) => Err(format!(
+            "{label}超时（{} ms 内无进展）",
+            timeout_duration.as_millis()
+        )),
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ChunkedRelayState {
     SizeLine,
@@ -2409,14 +2476,17 @@ async fn write_chunked_response_body<C, U>(
     upstream: &mut U,
     head: &[u8],
     body_prefix: &[u8],
+    timeout_duration: Duration,
 ) -> std::result::Result<(u64, bool), (u64, String)>
 where
     C: AsyncWrite + Unpin,
     U: AsyncRead + Unpin,
 {
     let mut written = 0u64;
-    if let Err(error) = client.write_all(head).await {
-        return Err((written, format!("向客户端写入响应头失败: {error}")));
+    if let Err(error) =
+        response_write_with_timeout(client, head, timeout_duration, "向客户端写入响应头").await
+    {
+        return Err((written, error));
     }
     written = written.saturating_add(head.len() as u64);
 
@@ -2544,8 +2614,15 @@ where
             }
         }
         if consumed > 0 {
-            if let Err(error) = client.write_all(&pending[..consumed]).await {
-                return Err((written, format!("向客户端写入 chunked 响应体失败: {error}")));
+            if let Err(error) = response_write_with_timeout(
+                client,
+                &pending[..consumed],
+                timeout_duration,
+                "向客户端写入 chunked 响应体",
+            )
+            .await
+            {
+                return Err((written, error));
             }
             written = written.saturating_add(consumed as u64);
         }
@@ -2554,14 +2631,19 @@ where
         }
         pending.clear();
         let mut chunk = [0u8; 16 * 1024];
-        let read = match upstream.read(&mut chunk).await {
+        let read = match response_read_with_timeout(
+            upstream,
+            &mut chunk,
+            timeout_duration,
+            "读取上游 chunked 响应体",
+        )
+        .await
+        {
             Ok(0) => {
                 return Err((written, "上游 chunked 响应体在结束块前关闭".to_string()));
             }
             Ok(read) => read,
-            Err(error) => {
-                return Err((written, format!("读取上游 chunked 响应体失败: {error}")));
-            }
+            Err(error) => return Err((written, error)),
         };
         pending.extend_from_slice(&chunk[..read]);
     }
@@ -2572,44 +2654,56 @@ async fn write_reframed_chunked_response_body<C, U>(
     upstream: &mut U,
     head: &[u8],
     body_prefix: &[u8],
+    timeout_duration: Duration,
 ) -> std::result::Result<u64, (u64, String)>
 where
     C: AsyncWrite + Unpin,
     U: AsyncRead + Unpin,
 {
     let mut written = 0u64;
-    if let Err(error) = client.write_all(head).await {
-        return Err((written, format!("向客户端写入响应头失败: {error}")));
+    if let Err(error) =
+        response_write_with_timeout(client, head, timeout_duration, "向客户端写入响应头").await
+    {
+        return Err((written, error));
     }
     written = written.saturating_add(head.len() as u64);
 
     if !body_prefix.is_empty() {
-        match write_reframed_chunk(client, body_prefix).await {
+        match write_reframed_chunk(client, body_prefix, timeout_duration).await {
             Ok(bytes) => written = written.saturating_add(bytes),
-            Err(error) => {
-                return Err((written, format!("向客户端写入分块响应体失败: {error}")));
-            }
+            Err(error) => return Err((written, error)),
         }
     }
     let mut buffer = [0u8; 16 * 1024];
     loop {
-        match upstream.read(&mut buffer).await {
+        match response_read_with_timeout(
+            upstream,
+            &mut buffer,
+            timeout_duration,
+            "读取上游无长度响应体",
+        )
+        .await
+        {
             Ok(0) => {
-                if let Err(error) = client.write_all(b"0\r\n\r\n").await {
-                    return Err((written, format!("向客户端写入 chunked 终止块失败: {error}")));
+                if let Err(error) = response_write_with_timeout(
+                    client,
+                    b"0\r\n\r\n",
+                    timeout_duration,
+                    "向客户端写入 chunked 终止块",
+                )
+                .await
+                {
+                    return Err((written, error));
                 }
                 written = written.saturating_add(5);
                 return Ok(written);
             }
-            Ok(read) => match write_reframed_chunk(client, &buffer[..read]).await {
+            Ok(read) => match write_reframed_chunk(client, &buffer[..read], timeout_duration).await
+            {
                 Ok(bytes) => written = written.saturating_add(bytes),
-                Err(error) => {
-                    return Err((written, format!("向客户端写入分块响应体失败: {error}")));
-                }
+                Err(error) => return Err((written, error)),
             },
-            Err(error) => {
-                return Err((written, format!("读取上游无长度响应体失败: {error}")));
-            }
+            Err(error) => return Err((written, error)),
         }
     }
 }
@@ -2617,14 +2711,22 @@ where
 async fn write_reframed_chunk<C>(
     client: &mut C,
     data: &[u8],
-) -> std::result::Result<u64, std::io::Error>
+    timeout_duration: Duration,
+) -> std::result::Result<u64, String>
 where
     C: AsyncWrite + Unpin,
 {
     let header = format!("{:x}\r\n", data.len());
-    client.write_all(header.as_bytes()).await?;
-    client.write_all(data).await?;
-    client.write_all(b"\r\n").await?;
+    response_write_with_timeout(
+        client,
+        header.as_bytes(),
+        timeout_duration,
+        "向客户端写入分块响应体",
+    )
+    .await?;
+    response_write_with_timeout(client, data, timeout_duration, "向客户端写入分块响应体").await?;
+    response_write_with_timeout(client, b"\r\n", timeout_duration, "向客户端写入分块响应体")
+        .await?;
     Ok(header.len() as u64 + data.len() as u64 + 2)
 }
 
@@ -2634,28 +2736,45 @@ async fn write_fixed_response_body<S>(
     head: &[u8],
     body_prefix: &[u8],
     body_len: u64,
+    timeout_duration: Duration,
 ) -> std::result::Result<(u64, bool), (u64, String)>
 where
     S: AsyncWrite + Unpin,
 {
     let mut written = 0u64;
     let mut clean = (body_prefix.len() as u64) <= body_len;
-    if let Err(error) = stream.write_all(head).await {
-        return Err((written, format!("向客户端写入响应头失败: {error}")));
+    if let Err(error) =
+        response_write_with_timeout(stream, head, timeout_duration, "向客户端写入响应头").await
+    {
+        return Err((written, error));
     }
     written = written.saturating_add(head.len() as u64);
     let prefix_take =
         usize::try_from(body_len.min(body_prefix.len() as u64)).unwrap_or(body_prefix.len());
     if prefix_take > 0 {
-        if let Err(error) = stream.write_all(&body_prefix[..prefix_take]).await {
-            return Err((written, format!("向客户端写入响应体失败: {error}")));
+        if let Err(error) = response_write_with_timeout(
+            stream,
+            &body_prefix[..prefix_take],
+            timeout_duration,
+            "向客户端写入响应体",
+        )
+        .await
+        {
+            return Err((written, error));
         }
         written = written.saturating_add(prefix_take as u64);
     }
     let mut remaining = body_len - prefix_take as u64;
     let mut buffer = [0u8; 16 * 1024];
     while remaining > 0 {
-        let read = match upstream.read(&mut buffer).await {
+        let read = match response_read_with_timeout(
+            upstream,
+            &mut buffer,
+            timeout_duration,
+            "读取上游定长响应体",
+        )
+        .await
+        {
             Ok(0) => {
                 return Err((
                     written,
@@ -2663,16 +2782,21 @@ where
                 ));
             }
             Ok(read) => read,
-            Err(error) => {
-                return Err((written, format!("读取上游定长响应体失败: {error}")));
-            }
+            Err(error) => return Err((written, error)),
         };
         let take = usize::try_from((read as u64).min(remaining)).unwrap_or(read);
         if take < read {
             clean = false;
         }
-        if let Err(error) = stream.write_all(&buffer[..take]).await {
-            return Err((written, format!("向客户端写入响应体失败: {error}")));
+        if let Err(error) = response_write_with_timeout(
+            stream,
+            &buffer[..take],
+            timeout_duration,
+            "向客户端写入响应体",
+        )
+        .await
+        {
+            return Err((written, error));
         }
         written = written.saturating_add(take as u64);
         remaining -= take as u64;
@@ -2763,12 +2887,42 @@ where
     }
 }
 
+async fn copy_response_body_with_timeout<U, W>(
+    upstream: &mut U,
+    client: &mut W,
+    timeout_duration: Duration,
+) -> std::result::Result<u64, String>
+where
+    U: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut copied = 0u64;
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        let read =
+            response_read_with_timeout(upstream, &mut buffer, timeout_duration, "读取上游响应体")
+                .await?;
+        if read == 0 {
+            return Ok(copied);
+        }
+        response_write_with_timeout(
+            client,
+            &buffer[..read],
+            timeout_duration,
+            "向客户端写入响应体",
+        )
+        .await?;
+        copied = copied.saturating_add(read as u64);
+    }
+}
+
 async fn relay_response_or_upgrade<S>(
     stream: &mut S,
     upstream: &mut Box<dyn IoStream>,
     upstream_status: Option<u16>,
     websocket_upgrade: bool,
     already_written: u64,
+    response_timeout: Duration,
     websocket_idle_timeout_secs: u64,
 ) -> std::result::Result<u64, String>
 where
@@ -2794,7 +2948,7 @@ where
             Err(message) => Err(message),
         }
     } else {
-        match tokio::io::copy(upstream, stream).await {
+        match copy_response_body_with_timeout(upstream, stream, response_timeout).await {
             Ok(copied) => Ok(already_written.saturating_add(copied)),
             Err(error) => Err(format!("转发响应体时中断: {error}")),
         }
@@ -6015,6 +6169,7 @@ mod tests {
                     &mut upstream_reader,
                     head,
                     b"",
+                    Duration::from_secs(2),
                 )
                 .await
                 .unwrap();
@@ -6040,10 +6195,15 @@ mod tests {
             let (upstream_writer, mut upstream_reader) = tokio::io::duplex(8);
             drop(upstream_writer);
             let (mut client_writer, mut client_reader) = tokio::io::duplex(4096);
-            let (written, clean) =
-                write_chunked_response_body(&mut client_writer, &mut upstream_reader, head, wire)
-                    .await
-                    .unwrap();
+            let (written, clean) = write_chunked_response_body(
+                &mut client_writer,
+                &mut upstream_reader,
+                head,
+                wire,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
             assert!(!clean);
             drop(client_writer);
             let mut output = Vec::new();
@@ -6095,6 +6255,7 @@ mod tests {
                     &mut upstream_reader,
                     head,
                     b"",
+                    Duration::from_secs(2),
                 )
                 .await
                 .unwrap_err();
@@ -6299,6 +6460,7 @@ mod tests {
                         &mut upstream_reader,
                         head,
                         b"",
+                        Duration::from_secs(2),
                     )
                     .await
                     .unwrap();
@@ -6352,10 +6514,15 @@ mod tests {
                 position: 0,
             };
             let (mut client_writer, mut client_reader) = tokio::io::duplex(1024);
-            let (written, message) =
-                write_reframed_chunked_response_body(&mut client_writer, &mut upstream, head, b"")
-                    .await
-                    .unwrap_err();
+            let (written, message) = write_reframed_chunked_response_body(
+                &mut client_writer,
+                &mut upstream,
+                head,
+                b"",
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
             assert!(message.contains("读取上游无长度响应体失败"), "{message}");
             drop(client_writer);
             let mut output = Vec::new();
@@ -6375,6 +6542,7 @@ mod tests {
                 &mut upstream_reader,
                 head,
                 b"",
+                Duration::from_secs(2),
             )
             .await
             .unwrap_err();
@@ -8087,5 +8255,45 @@ mod tests {
         );
         proxy.stop();
         let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn response_body_relays_time_out_when_upstream_stalls() {
+        body_test_runtime().block_on(async {
+            let head =
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
+            let (mut upstream_writer, mut upstream_reader) = tokio::io::duplex(1024);
+            upstream_writer.write_all(b"5\r\nhe").await.unwrap();
+            let (mut client_writer, _client_reader) = tokio::io::duplex(4096);
+            let (written, message) = write_chunked_response_body(
+                &mut client_writer,
+                &mut upstream_reader,
+                head,
+                b"",
+                Duration::from_millis(200),
+            )
+            .await
+            .unwrap_err();
+            assert!(message.contains("读取上游 chunked 响应体超时"), "{message}");
+            assert!(written >= head.len() as u64);
+            drop(upstream_writer);
+
+            let (mut upstream_writer, mut upstream_reader) = tokio::io::duplex(1024);
+            upstream_writer.write_all(b"partial").await.unwrap();
+            let (mut client_writer, mut client_reader) = tokio::io::duplex(4096);
+            let error = copy_response_body_with_timeout(
+                &mut upstream_reader,
+                &mut client_writer,
+                Duration::from_millis(200),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.contains("读取上游响应体超时"), "{error}");
+            drop(client_writer);
+            let mut delivered = Vec::new();
+            client_reader.read_to_end(&mut delivered).await.unwrap();
+            assert_eq!(delivered, b"partial".as_slice());
+            drop(upstream_writer);
+        });
     }
 }
