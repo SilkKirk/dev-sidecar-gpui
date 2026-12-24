@@ -1761,16 +1761,11 @@ where
                     );
                     match timeout(total_timeout, future).await {
                         Ok(result) => result,
-                        Err(_) => {
-                        Err((
-                            format!(
-                                "流式上传超过总时限（{} ms）",
-                                total_timeout.as_millis()
-                            ),
+                        Err(_) => Err((
+                            format!("流式上传超过总时限（{} ms）", total_timeout.as_millis()),
                             504,
                             "Gateway Timeout",
-                        ))
-                        }
+                        )),
                     }
                 }
                 StreamingRequestBody::Chunked => {
@@ -1788,10 +1783,7 @@ where
                     match timeout(total_timeout, future).await {
                         Ok(result) => result,
                         Err(_) => Err((
-                            format!(
-                                "流式上传超过总时限（{} ms）",
-                                total_timeout.as_millis()
-                            ),
+                            format!("流式上传超过总时限（{} ms）", total_timeout.as_millis()),
                             504,
                             "Gateway Timeout",
                         )),
@@ -6426,7 +6418,7 @@ mod tests {
                 head,
                 wire,
                 Duration::from_secs(2),
-                    Duration::from_secs(60),
+                Duration::from_secs(60),
             )
             .await
             .unwrap();
@@ -6688,7 +6680,7 @@ mod tests {
                         head,
                         b"",
                         Duration::from_secs(2),
-                    Duration::from_secs(60),
+                        Duration::from_secs(60),
                     )
                     .await
                     .unwrap();
@@ -6748,7 +6740,7 @@ mod tests {
                 head,
                 b"",
                 Duration::from_secs(2),
-                    Duration::from_secs(60),
+                Duration::from_secs(60),
             )
             .await
             .unwrap_err();
@@ -6772,7 +6764,7 @@ mod tests {
                 head,
                 b"",
                 Duration::from_secs(2),
-                    Duration::from_secs(60),
+                Duration::from_secs(60),
             )
             .await
             .unwrap_err();
