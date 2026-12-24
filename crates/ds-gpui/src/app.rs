@@ -12,16 +12,15 @@ use ds_core::{
     Action, AutostartPlan, CertificateAuthority, CheckStatus, Config, ConfigBackupPreview,
     ConfigStore, DIAGNOSTIC_PORT, DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage,
     DiagnosticStageKind, DiagnosticsOptions, DnsRouter, ExitDecision, ExitGuardState,
-    ImportFindingKind, ImportOutcome, Outcome,
-    ROUTING_TARGETS, RepairPlan, Rule, RuleAuditKind, RuleBundleMode, RuleBundlePreview, RuleSet,
-    RunningProxy, ShellFlavor, Stats, StatsSnapshot, TargetProbeReport, Tool, ToolchainManager,
-    ToolchainState, ToolchainStatus, apply_autostart, apply_decision, apply_plan,
-    autostart_registry, autostart_supported, block_after_failure, blocked_message, command_line,
-    convert_rule_text, default_home, export_config_backup, export_rule_bundle,
-    generate_pac_preview, package_source_environment_snippet, parse_config_backup,
-    parse_rule_bundle, plan_autostart, plan_from_finding, plan_rule_bundle_apply,
-    preview_config_backup, preview_rule_bundle, rule_templates, run_github_diagnostics_blocking,
-    run_routing_probes_blocking, system_proxy, undo_plan,
+    ImportFindingKind, ImportOutcome, Outcome, ROUTING_TARGETS, RepairPlan, Rule, RuleAuditKind,
+    RuleBundleMode, RuleBundlePreview, RuleSet, RunningProxy, ShellFlavor, Stats, StatsSnapshot,
+    TargetProbeReport, Tool, ToolchainManager, ToolchainState, ToolchainStatus, apply_autostart,
+    apply_decision, apply_plan, autostart_registry, autostart_supported, block_after_failure,
+    blocked_message, command_line, convert_rule_text, default_home, export_config_backup,
+    export_rule_bundle, generate_pac_preview, package_source_environment_snippet,
+    parse_config_backup, parse_rule_bundle, plan_autostart, plan_from_finding,
+    plan_rule_bundle_apply, preview_config_backup, preview_rule_bundle, rule_templates,
+    run_github_diagnostics_blocking, run_routing_probes_blocking, system_proxy, undo_plan,
 };
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement, PathPromptOptions, Render,
@@ -1416,9 +1415,7 @@ impl DevSidecarApp {
                 ));
             }
             Err(error) => {
-                self.notice = Some(Notice::error(format!(
-                    "无法导出完整配置备份：{error:#}"
-                )));
+                self.notice = Some(Notice::error(format!("无法导出完整配置备份：{error:#}")));
             }
         }
         cx.notify();
@@ -3930,11 +3927,7 @@ impl DevSidecarApp {
             );
         }
         if let Some(preview) = &self.config_backup_preview {
-            let short_checksum = preview
-                .checksum_sha256
-                .chars()
-                .take(16)
-                .collect::<String>();
+            let short_checksum = preview.checksum_sha256.chars().take(16).collect::<String>();
             backup_panel = backup_panel
                 .child(
                     div()

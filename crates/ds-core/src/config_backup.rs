@@ -189,10 +189,8 @@ mod tests {
                 .contains("版本")
         );
 
-        let mut invalid_value: Value = serde_json::from_str(
-            &export_config_backup(&config, 42).unwrap(),
-        )
-        .unwrap();
+        let mut invalid_value: Value =
+            serde_json::from_str(&export_config_backup(&config, 42).unwrap()).unwrap();
         invalid_value["config"]["server"]["port"] = Value::from(0);
         let mut wire: ConfigBackupWire = serde_json::from_value(invalid_value).unwrap();
         wire.checksum_sha256 = checksum_hex(&wire.config).unwrap();
