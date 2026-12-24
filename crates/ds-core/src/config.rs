@@ -105,6 +105,9 @@ impl Config {
         if !(100..=86_400_000).contains(&self.server.transfer_total_timeout_ms) {
             bail!("server.transfer_total_timeout_ms 必须在 100..=86400000 之间");
         }
+        if self.server.max_requests_per_second > 100_000 {
+            bail!("server.max_requests_per_second 不能大于 100000（0 表示不启用速率限制）");
+        }
         if self.server.websocket_idle_timeout_secs > 3600 {
             bail!("server.websocket_idle_timeout_secs 必须为 0（关闭）或 1..=3600");
         }
@@ -157,6 +160,9 @@ pub struct ServerConfig {
     /// Total wall-clock budget for one forwarded response-body relay or one
     /// streaming request-body upload. Separate from per-I/O idle timeouts.
     pub transfer_total_timeout_ms: u64,
+    /// Global token-bucket request rate; burst capacity equals the same number,
+    /// 0 disables rate limiting. CONNECT counts as one request.
+    pub max_requests_per_second: u32,
     /// Opt-in streaming for fixed-length forwarded request bodies. Defaults off.
     pub stream_request_body: bool,
     /// Opt-in idle timeout for confirmed WebSocket 101 tunnels. Zero disables it.
@@ -176,6 +182,7 @@ impl Default for ServerConfig {
             max_connections: 512,
             max_concurrent_stream_uploads: 4,
             transfer_total_timeout_ms: 300_000,
+            max_requests_per_second: 1_000,
             stream_request_body: false,
             websocket_idle_timeout_secs: 0,
         }
@@ -465,6 +472,32 @@ mod tests {
             let config = Config {
                 server: ServerConfig {
                     transfer_total_timeout_ms: valid,
+                    ..ServerConfig::default()
+                },
+                ..Config::default()
+            };
+            config.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn request_rate_limit_is_bounded_and_legacy_compatible() {
+        assert_eq!(Config::default().server.max_requests_per_second, 1_000);
+        let legacy =
+            parse_config_text(r#"{"version":1,"server":{"port":31200},"rules":[]}"#).unwrap();
+        assert_eq!(legacy.server.max_requests_per_second, 1_000);
+        let invalid = Config {
+            server: ServerConfig {
+                max_requests_per_second: 100_001,
+                ..ServerConfig::default()
+            },
+            ..Config::default()
+        };
+        assert!(invalid.validate().is_err());
+        for valid in [0, 1, 100_000] {
+            let config = Config {
+                server: ServerConfig {
+                    max_requests_per_second: valid,
                     ..ServerConfig::default()
                 },
                 ..Config::default()

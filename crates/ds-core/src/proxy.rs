@@ -80,6 +80,7 @@ struct ProxyOptions {
     max_connections: usize,
     max_concurrent_stream_uploads: usize,
     transfer_total_timeout_ms: u64,
+    max_requests_per_second: u32,
     stream_request_body: bool,
     websocket_idle_timeout_secs: u64,
 }
@@ -144,6 +145,40 @@ impl UpstreamPool {
     }
 }
 
+struct RequestRateLimit {
+    rate_per_second: u32,
+    state: Mutex<(f64, Instant)>,
+}
+
+impl RequestRateLimit {
+    fn new(rate_per_second: u32) -> Self {
+        Self {
+            rate_per_second,
+            state: Mutex::new((rate_per_second as f64, Instant::now())),
+        }
+    }
+
+    fn try_acquire(&self, now: Instant) -> bool {
+        if self.rate_per_second == 0 {
+            return true;
+        }
+        let capacity = self.rate_per_second as f64;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let elapsed = now.saturating_duration_since(state.1).as_secs_f64();
+        state.0 = (state.0 + elapsed * capacity).min(capacity);
+        state.1 = now;
+        if state.0 >= 1.0 {
+            state.0 -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 struct ProxyRuntime {
     rules: Arc<RwLock<Arc<RuleSet>>>,
     stats: Arc<Stats>,
@@ -153,6 +188,7 @@ struct ProxyRuntime {
     insecure_client: TlsConnector,
     upstream_pool: UpstreamPool,
     stream_upload_limit: Arc<Semaphore>,
+    request_rate: RequestRateLimit,
     dns_router: Arc<DnsRouter>,
 }
 
@@ -204,6 +240,7 @@ impl RunningProxy {
             max_connections: config.server.max_connections,
             max_concurrent_stream_uploads: config.server.max_concurrent_stream_uploads,
             transfer_total_timeout_ms: config.server.transfer_total_timeout_ms,
+            max_requests_per_second: config.server.max_requests_per_second,
             stream_request_body: config.server.stream_request_body,
             websocket_idle_timeout_secs: config.server.websocket_idle_timeout_secs,
         };
@@ -219,6 +256,7 @@ impl RunningProxy {
             stream_upload_limit: Arc::new(Semaphore::new(
                 config.server.max_concurrent_stream_uploads,
             )),
+            request_rate: RequestRateLimit::new(config.server.max_requests_per_second),
             dns_router: dns_router.clone(),
         });
 
@@ -387,6 +425,35 @@ async fn handle_connect(
     // can carry query parameters and credentials that must stay out of JSONL.
     let (host, port) = split_host_port(&head.target, 443).context("无效的 CONNECT 目标")?;
     let host = normalize_host(&host);
+    if !state.request_rate.try_acquire(Instant::now()) {
+        let message = format!(
+            "请求速率超过上限（{} 次/秒），请稍后重试",
+            state.options.max_requests_per_second
+        );
+        let _ = write_simple_response_with_timeout(
+            &mut client,
+            429,
+            "Too Many Requests",
+            &text_headers(),
+            message.as_bytes(),
+            Duration::from_millis(state.options.timeout_ms),
+        )
+        .await;
+        record_traffic(
+            &state.stats,
+            "CONNECT",
+            &host,
+            "/",
+            "CONNECT 速率限制",
+            Outcome::Failed,
+            None,
+            Some(429),
+            started,
+            message.len() as u64,
+            Some(message),
+        );
+        return Ok(());
+    }
     let should_intercept = state.options.intercept
         && state
             .rules
@@ -1337,6 +1404,35 @@ where
         .match_request(&target.host, &target.path)
         .cloned();
     let log_path = target.path.split('?').next().unwrap_or("/").to_string();
+    if !state.request_rate.try_acquire(Instant::now()) {
+        let message = format!(
+            "请求速率超过上限（{} 次/秒），请稍后重试",
+            state.options.max_requests_per_second
+        );
+        let _ = write_simple_response_with_timeout(
+            stream,
+            429,
+            "Too Many Requests",
+            &text_headers(),
+            message.as_bytes(),
+            Duration::from_millis(state.options.timeout_ms),
+        )
+        .await;
+        record_traffic(
+            &state.stats,
+            &method,
+            &target.host,
+            &log_path,
+            "请求速率限制",
+            Outcome::Failed,
+            None,
+            Some(429),
+            started,
+            message.len() as u64,
+            Some(message),
+        );
+        return Ok(());
+    }
     let mut rule_id = None;
     let mut action_label = "直连转发".to_string();
     let mut upstream_host = target.host.clone();
@@ -8766,5 +8862,24 @@ mod tests {
                 "{error:#}"
             );
         });
+    }
+
+    #[test]
+    fn request_rate_limit_token_bucket_caps_burst_and_refills() {
+        let limiter = RequestRateLimit::new(2);
+        let start = Instant::now();
+        assert!(limiter.try_acquire(start));
+        assert!(limiter.try_acquire(start));
+        assert!(!limiter.try_acquire(start));
+        assert!(!limiter.try_acquire(start + Duration::from_millis(499)));
+        assert!(limiter.try_acquire(start + Duration::from_millis(600)));
+        assert!(!limiter.try_acquire(start + Duration::from_millis(600)));
+        assert!(limiter.try_acquire(start + Duration::from_secs(10)));
+        assert!(limiter.try_acquire(start + Duration::from_secs(10)));
+        assert!(!limiter.try_acquire(start + Duration::from_secs(10)));
+        let disabled = RequestRateLimit::new(0);
+        for _ in 0..10 {
+            assert!(disabled.try_acquire(start));
+        }
     }
 }
