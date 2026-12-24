@@ -199,12 +199,8 @@ impl ToolchainManager {
     }
 
     fn acquire_operation_lock(&self) -> Result<OperationLock> {
-        fs::create_dir_all(&self.state_dir).with_context(|| {
-            format!(
-                "无法创建工具配置快照目录 {}",
-                self.state_dir.display()
-            )
-        })?;
+        fs::create_dir_all(&self.state_dir)
+            .with_context(|| format!("无法创建工具配置快照目录 {}", self.state_dir.display()))?;
         let path = self.state_dir.join(".operations.lock");
         let file = OpenOptions::new()
             .create(true)
@@ -1029,10 +1025,7 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    let temp = parent.join(format!(
-        ".{file_name}.tmp-{}-{nonce}",
-        std::process::id()
-    ));
+    let temp = parent.join(format!(".{file_name}.tmp-{}-{nonce}", std::process::id()));
     let result = (|| -> Result<()> {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
