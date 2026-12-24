@@ -96,6 +96,9 @@ impl Config {
         if self.server.default_timeout_ms < 100 {
             bail!("server.default_timeout_ms 不能小于 100");
         }
+        if !(1..=4096).contains(&self.server.max_connections) {
+            bail!("server.max_connections 必须在 1..=4096 之间");
+        }
         if self.server.websocket_idle_timeout_secs > 3600 {
             bail!("server.websocket_idle_timeout_secs 必须为 0（关闭）或 1..=3600");
         }
@@ -138,6 +141,9 @@ pub struct ServerConfig {
     pub default_timeout_ms: u64,
     pub max_request_body_bytes: usize,
     pub max_header_bytes: usize,
+    /// Total accepted client connections allowed at once; excess connections
+    /// receive 503 before any request bytes are processed.
+    pub max_connections: usize,
     /// Opt-in streaming for fixed-length forwarded request bodies. Defaults off.
     pub stream_request_body: bool,
     /// Opt-in idle timeout for confirmed WebSocket 101 tunnels. Zero disables it.
@@ -154,6 +160,7 @@ impl Default for ServerConfig {
             default_timeout_ms: 20_000,
             max_request_body_bytes: 32 * 1024 * 1024,
             max_header_bytes: 64 * 1024,
+            max_connections: 512,
             stream_request_body: false,
             websocket_idle_timeout_secs: 0,
         }
@@ -365,6 +372,34 @@ mod tests {
         let mut config = Config::default();
         config.server.port = 0;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn max_connections_is_bounded_and_legacy_compatible() {
+        assert_eq!(Config::default().server.max_connections, 512);
+        let legacy =
+            parse_config_text(r#"{"version":1,"server":{"port":31200},"rules":[]}"#).unwrap();
+        assert_eq!(legacy.server.max_connections, 512);
+        for invalid in [0, 4097] {
+            let config = Config {
+                server: ServerConfig {
+                    max_connections: invalid,
+                    ..ServerConfig::default()
+                },
+                ..Config::default()
+            };
+            assert!(config.validate().is_err());
+        }
+        for valid in [1, 512, 4096] {
+            let config = Config {
+                server: ServerConfig {
+                    max_connections: valid,
+                    ..ServerConfig::default()
+                },
+                ..Config::default()
+            };
+            config.validate().unwrap();
+        }
     }
 
     #[test]

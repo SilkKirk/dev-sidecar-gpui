@@ -17,7 +17,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     runtime::{Builder, Runtime},
-    sync::{Notify, oneshot},
+    sync::{Notify, Semaphore, oneshot},
     time::timeout,
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -77,6 +77,7 @@ struct ProxyOptions {
     timeout_ms: u64,
     max_request_body_bytes: usize,
     max_header_bytes: usize,
+    max_connections: usize,
     stream_request_body: bool,
     websocket_idle_timeout_secs: u64,
 }
@@ -197,9 +198,11 @@ impl RunningProxy {
             timeout_ms: config.server.default_timeout_ms,
             max_request_body_bytes: config.server.max_request_body_bytes,
             max_header_bytes: config.server.max_header_bytes,
+            max_connections: config.server.max_connections,
             stream_request_body: config.server.stream_request_body,
             websocket_idle_timeout_secs: config.server.websocket_idle_timeout_secs,
         };
+        let max_connections = options.max_connections;
         let runtime_state = Arc::new(ProxyRuntime {
             rules: rules.clone(),
             stats: stats.clone(),
@@ -222,6 +225,7 @@ impl RunningProxy {
             .context("无法把监听套接字交给 Tokio")?;
         let addr = listener.local_addr()?;
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let connection_limit = Arc::new(Semaphore::new(max_connections));
 
         runtime.spawn(async move {
             loop {
@@ -229,14 +233,25 @@ impl RunningProxy {
                     _ = &mut shutdown_rx => break,
                     accepted = listener.accept() => {
                         match accepted {
-                            Ok((stream, _peer)) => {
-                                let state = runtime_state.clone();
-                                tokio::spawn(async move {
-                                    if let Err(error) = handle_connection(stream, state).await {
-                                        eprintln!("[ds-proxy] 连接处理失败: {error:#}");
-                                    }
-                                });
-                            }
+                            Ok((mut stream, _peer)) => match connection_limit.clone().try_acquire_owned() {
+                                Ok(permit) => {
+                                    let state = runtime_state.clone();
+                                    tokio::spawn(async move {
+                                        let _permit = permit;
+                                        if let Err(error) = handle_connection(stream, state).await {
+                                            eprintln!("[ds-proxy] 连接处理失败: {error:#}");
+                                        }
+                                    });
+                                }
+                                Err(_) => {
+                                    // No extra task is spawned for rejected sockets, so a
+                                    // connection flood cannot bypass the cap through an
+                                    // unbounded rejection path.
+                                    let _ = stream.try_write(
+                                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    );
+                                }
+                            },
                             Err(error) => {
                                 eprintln!("[ds-proxy] 接受连接失败: {error}");
                                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -296,7 +311,12 @@ impl Drop for RunningProxy {
 
 async fn handle_connection(mut stream: TcpStream, state: Arc<ProxyRuntime>) -> Result<()> {
     let started = Instant::now();
-    let (head, rest) = read_head(&mut stream, state.options.max_header_bytes).await?;
+    let (head, rest) = timeout(
+        Duration::from_millis(state.options.timeout_ms),
+        read_head(&mut stream, state.options.max_header_bytes),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("等待客户端请求头超时"))??;
     if head.method.eq_ignore_ascii_case("CONNECT") {
         return handle_connect(stream, &head, state, started).await;
     }
@@ -7994,6 +8014,75 @@ mod tests {
         assert!(
             request.starts_with("GET /rewrite HTTP/1.1\r\n"),
             "{request}"
+        );
+        proxy.stop();
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn connection_limit_rejects_excess_then_recovers_after_disconnect() {
+        let home = temp_home();
+        let mut config = test_config(vec![rule(
+            "blocked",
+            "blocked.test",
+            ".*",
+            Action::Block {
+                status: 403,
+                body: None,
+                headers: BTreeMap::new(),
+            },
+        )]);
+        config.server.max_connections = 1;
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats).unwrap();
+        let addr = proxy.local_addr();
+        let mut held = std::net::TcpStream::connect(addr).unwrap();
+        held.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        held.write_all(b"G").unwrap();
+        held.flush().unwrap();
+        thread::sleep(Duration::from_millis(150));
+
+        let request = b"GET http://blocked.test/ HTTP/1.1\r\nHost: blocked.test\r\nConnection: close\r\n\r\n";
+        let mut rejected = String::new();
+        for _ in 0..20 {
+            let mut probe = std::net::TcpStream::connect(addr).unwrap();
+            probe
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            let _ = probe.write_all(request);
+            let mut chunk = [0u8; 256];
+            if let Ok(read) = probe.read(&mut chunk) {
+                rejected.push_str(&String::from_utf8_lossy(&chunk[..read]));
+                if rejected.contains("503 Service Unavailable") {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            rejected.contains("503 Service Unavailable"),
+            "expected 503 while the only connection slot is held: {rejected}"
+        );
+
+        drop(held);
+        let mut recovered = false;
+        for _ in 0..40 {
+            let mut probe = std::net::TcpStream::connect(addr).unwrap();
+            probe
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            probe.write_all(request).unwrap();
+            let mut response = String::new();
+            let _ = probe.read_to_string(&mut response);
+            if response.starts_with("HTTP/1.1 403") {
+                recovered = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            recovered,
+            "connection slot was not released after the held client disconnected"
         );
         proxy.stop();
         let _ = fs::remove_dir_all(home);

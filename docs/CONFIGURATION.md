@@ -61,6 +61,7 @@
 | `default_timeout_ms` | `20000` | 上游 TCP 连接、TLS 握手、首次读取上游响应头、响应头跨首读聚合阶段后续读取的完成截止时间，以及 `stream_request_body` 开启时请求体每次读取/写入/flush 的时限（毫秒）。 |
 | `max_request_body_bytes` | `33554432` | 单请求体上限（32 MiB）。 |
 | `max_header_bytes` | `65536` | 请求头上限，以及需完整收集的转发响应头上限（64 KiB）。 |
+| `max_connections` | `512` | 同时接受的客户端连接总数上限，允许 1–4096；包含握手、普通请求、keep-alive 与不透明 CONNECT 隧道。超限连接不进入处理任务，立即尝试返回 `503 Service Unavailable` 并关闭。尚无每目标连接/上传并发或速率/总墙钟配额。 |
 | `stream_request_body` | `false` | 是否对将被转发的正数固定 `Content-Length` 或唯一精确 `Transfer-Encoding: chunked` 请求体启用有界流式上传。默认关闭；开启后仍受 `max_request_body_bytes` 与 `default_timeout_ms` 限制，不进入上游池、不重试。chunked 流式路径保留分块 framing（trailer 不转发），零长度与无体请求仍走原有缓冲/无体路径。需要重启代理生效。 |
 | `websocket_idle_timeout_secs` | `0` | 已确认 WebSocket `101` 隧道的可选空闲超时（秒）。`0` 关闭并保持既有无限长原始双向复制；`1..=3600` 开启，双向均无原始字节活动达到该秒数后关闭隧道并记 Failed/101。不解析帧、不按总寿命截断、不合成 Close 帧；仅配置文件设置，重启生效。 |
 
