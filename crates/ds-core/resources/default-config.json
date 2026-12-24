@@ -11,6 +11,7 @@
     "max_connections": 512,
     "max_concurrent_stream_uploads": 4,
     "transfer_total_timeout_ms": 300000,
+    "max_requests_per_second": 1000,
     "stream_request_body": false,
     "websocket_idle_timeout_secs": 0
   },
