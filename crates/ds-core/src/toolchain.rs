@@ -6,11 +6,13 @@
 //! before. If a managed file is edited after apply, restore refuses to overwrite it.
 
 use std::{
-    env, fs,
-    io::ErrorKind,
+    env,
+    fs::{self, OpenOptions},
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Mutex, OnceLock},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -161,6 +163,12 @@ pub struct ToolchainManager {
     paths: ToolchainPaths,
 }
 
+/// Held for the full read-check-write transaction; dropping it releases both
+/// the in-process mutex and the cross-process file lock.
+struct OperationLock {
+    _file: fs::File,
+}
+
 impl ToolchainManager {
     /// Create a manager whose snapshots live under `<app_home>/toolchain`.
     pub fn new(app_home: impl Into<PathBuf>) -> Self {
@@ -188,6 +196,23 @@ impl ToolchainManager {
 
     fn state_path(&self, tool: Tool) -> PathBuf {
         self.state_dir.join(format!("{}.json", tool.key()))
+    }
+
+    fn acquire_operation_lock(&self) -> Result<OperationLock> {
+        fs::create_dir_all(&self.state_dir)
+            .with_context(|| format!("无法创建工具配置快照目录 {}", self.state_dir.display()))?;
+        let path = self.state_dir.join(".operations.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("无法打开工具配置操作锁 {}", path.display()))?;
+        file.lock()
+            .with_context(|| format!("无法获取工具配置操作锁 {}", path.display()))?;
+        restrict_private_permissions(&path);
+        Ok(OperationLock { _file: file })
     }
 
     pub fn inspect_all(&self) -> Vec<ToolchainStatus> {
@@ -268,6 +293,7 @@ impl ToolchainManager {
 
     fn apply_setting(&self, tool: Tool, setting: SettingValue) -> Result<()> {
         let _guard = lock_operations();
+        let _file_guard = self.acquire_operation_lock()?;
         let path = self.config_path(tool).to_path_buf();
         let before = read_config(&path)?;
         let existing = self.load_state(tool)?;
@@ -335,6 +361,7 @@ impl ToolchainManager {
     /// configuration that was changed outside this app after apply.
     pub fn restore(&self, tool: Tool) -> Result<()> {
         let _guard = lock_operations();
+        let _file_guard = self.acquire_operation_lock()?;
         let Some(saved) = self.load_state(tool)? else {
             bail!("没有找到可恢复的工具配置快照，无需恢复");
         };
@@ -369,6 +396,7 @@ impl ToolchainManager {
     /// a later [`Self::restore`] still returns the whole file to its first baseline.
     pub fn clear_proxy(&self, tool: Tool) -> Result<bool> {
         let _guard = lock_operations();
+        let _file_guard = self.acquire_operation_lock()?;
         let Some(mut saved) = self.load_state(tool)? else {
             return Ok(false);
         };
@@ -524,10 +552,8 @@ impl ToolchainManager {
         let path = self.state_path(tool);
         let mut text = serde_json::to_string_pretty(saved).context("无法序列化工具配置快照")?;
         text.push('\n');
-        fs::write(&path, text)
-            .with_context(|| format!("无法写入工具配置快照 {}", path.display()))?;
-        restrict_private_permissions(&path);
-        Ok(())
+        write_private_atomic(&path, text.as_bytes())
+            .with_context(|| format!("无法原子写入工具配置快照 {}", path.display()))
     }
 
     fn remove_state(&self, tool: Tool) -> Result<()> {
@@ -987,6 +1013,43 @@ fn set_pip_global_value(original: &str, managed_key: &str, value: &str) -> Strin
         output.push_str(eol);
     }
     output
+}
+
+fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().context("工具配置快照路径没有父目录")?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("snapshot");
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temp = parent.join(format!(".{file_name}.tmp-{}-{nonce}", std::process::id()));
+    let result = (|| -> Result<()> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&temp)
+            .with_context(|| format!("无法创建临时快照文件 {}", temp.display()))?;
+        file.write_all(bytes)
+            .with_context(|| format!("无法写入临时快照文件 {}", temp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("无法同步临时快照文件 {}", temp.display()))?;
+        restrict_private_permissions(&temp);
+        fs::rename(&temp, path)
+            .with_context(|| format!("无法替换工具配置快照 {}", path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 #[cfg(unix)]
@@ -1657,5 +1720,52 @@ mod tests {
                 "unsafe URL unexpectedly produced a cmd snippet: {unsafe_url:?}"
             );
         }
+    }
+
+    #[test]
+    fn operation_lock_serializes_a_second_manager_until_release() {
+        let root = temp_root();
+        let home = root.join("home");
+        let manager = ToolchainManager::new(home.clone());
+        let guard = manager.acquire_operation_lock().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let other_home = home.clone();
+        let handle = std::thread::spawn(move || {
+            let other = ToolchainManager::new(other_home);
+            let _lock = other.acquire_operation_lock().unwrap();
+            sender.send(()).unwrap();
+        });
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err()
+        );
+        drop(guard);
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_ok()
+        );
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn private_snapshot_write_is_atomic_and_leaves_no_temp_files() {
+        let root = temp_root();
+        let state_dir = root.join("toolchain");
+        fs::create_dir_all(&state_dir).unwrap();
+        let target = state_dir.join("npm.json");
+        write_private_atomic(&target, b"first").unwrap();
+        write_private_atomic(&target, b"second").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"second".as_slice());
+        assert!(fs::read_dir(&state_dir).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".tmp-")
+        }));
+        let _ = fs::remove_dir_all(root);
     }
 }
