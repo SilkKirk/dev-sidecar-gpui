@@ -25,7 +25,7 @@ pub use autostart::{
     command_line, is_supported as autostart_supported, plan as plan_autostart,
     registry as autostart_registry, state as autostart_state,
 };
-pub use ca::{CaPaths, CertificateAuthority};
+pub use ca::{CaPaths, CertificateAuthority, MAX_LEAF_CACHE_ENTRIES};
 pub use config::{
     CONFIG_VERSION, Config, ConfigStore, DnsRoutingConfig, ServerConfig, SystemProxyConfig,
     default_home,

@@ -19,7 +19,7 @@ dev-sidecar-gpui 是一个**本地开发者代理**，不是面向不可信网�
 %USERPROFILE%\.dev-sidecar\ca\root-ca.key   # 私钥，绝不能分享
 ```
 
-算法为 ECDSA P-256，有效期 10 年，主题 Common Name 为 `DevSidecar Rust Local Root CA`。叶证书只会在某主机实际进入 MITM 时签发，内存缓存，有效期 365 天；不会为纯隧道主机签发证书。
+算法为 ECDSA P-256，有效期 10 年，主题 Common Name 为 `DevSidecar Rust Local Root CA`。叶证书只会在某主机实际进入 MITM 时签发，只存在内存缓存，有效期 365 天；进入到期前 1 天的续签窗口后会重新签发。缓存最多保留 256 个主机条目，超出时淘汰最久未使用项，已建立连接持有的 `ServerConfig` 不受影响；不会为纯隧道主机签发证书。Windows 安装按钮只启动 `certutil` 流程，本应用不会等待或核验其是否成功写入当前用户受信任根，也不会自动移除旧根；其他平台只给出中性手动信任指引。重新生成根证书后，界面会警告先移除系统信任存储中的旧根。
 
 ### Windows 安装
 

@@ -89,7 +89,15 @@ impl Page {
 
 struct Notice {
     text: String,
-    error: bool,
+    kind: NoticeKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoticeKind {
+    Ok,
+    Info,
+    Warning,
+    Error,
 }
 
 type DnsProbeSlot = Arc<Mutex<Option<Result<Vec<TargetProbeReport>, String>>>>;
@@ -98,14 +106,28 @@ impl Notice {
     fn ok(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
-            error: false,
+            kind: NoticeKind::Ok,
+        }
+    }
+
+    fn info(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            kind: NoticeKind::Info,
+        }
+    }
+
+    fn warning(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            kind: NoticeKind::Warning,
         }
     }
 
     fn error(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
-            error: true,
+            kind: NoticeKind::Error,
         }
     }
 }
@@ -193,7 +215,7 @@ impl DevSidecarApp {
         };
         if let Some(recovery_message) = system_proxy_recovery {
             notice = Some(match notice {
-                Some(existing) if existing.error => {
+                Some(existing) if existing.kind == NoticeKind::Error => {
                     Notice::error(format!("{}；{recovery_message}", existing.text))
                 }
                 _ => Notice::error(recovery_message),
@@ -1441,8 +1463,8 @@ impl DevSidecarApp {
             Ok(ca) => {
                 self.ca_fingerprint = Some(ca.fingerprint());
                 self.ca_error = None;
-                self.notice = Some(Notice::ok(
-                    "已生成新的本地根证书；如曾安装旧证书，请重新安装并信任新证书",
+                self.notice = Some(Notice::warning(
+                    "已生成新的本地根证书。旧根证书仍可能被系统信任：请先在系统证书管理器中移除旧的 DevSidecar Rust Local Root CA，再安装并信任新证书。",
                 ));
             }
             Err(error) => {
@@ -1473,8 +1495,8 @@ impl DevSidecarApp {
                 .spawn()
             {
                 Ok(_) => {
-                    self.notice = Some(Notice::ok(
-                        "已打开 Windows 证书安装提示，请在系统窗口中确认；安装完成后重启浏览器",
+                    self.notice = Some(Notice::info(
+                        "已启动 certutil 安装流程，请在系统窗口中确认。本应用尚未核验证书是否已进入当前用户受信任根；请在系统证书管理器中确认“DevSidecar Rust Local Root CA”后再重启浏览器。",
                     ));
                 }
                 Err(error) => {
@@ -1487,8 +1509,8 @@ impl DevSidecarApp {
         }
         #[cfg(not(windows))]
         {
-            self.notice = Some(Notice::ok(format!(
-                "当前平台不会自动安装证书。请手动信任 {}（证书中心提供路径与说明）",
+            self.notice = Some(Notice::info(format!(
+                "当前平台不会自动安装证书。请按系统指引手动信任 {}（证书中心提供路径与说明）",
                 cert_path.display()
             )));
         }
@@ -1748,16 +1770,18 @@ impl DevSidecarApp {
 
     fn render_notice(&self) -> Option<AnyElement> {
         self.notice.as_ref().map(|notice| {
+            let (foreground, background) = match notice.kind {
+                NoticeKind::Ok => (ACCENT, ACCENT_SOFT),
+                NoticeKind::Info => (BLUE, BLUE_SOFT),
+                NoticeKind::Warning => (WARN, WARN_SOFT),
+                NoticeKind::Error => (DANGER, DANGER_SOFT),
+            };
             div()
                 .w_full()
                 .p_3()
                 .rounded_lg()
-                .bg(rgb(if notice.error {
-                    DANGER_SOFT
-                } else {
-                    ACCENT_SOFT
-                }))
-                .text_color(rgb(if notice.error { DANGER } else { ACCENT }))
+                .bg(rgb(background))
+                .text_color(rgb(foreground))
                 .text_sm()
                 .child(notice.text.clone())
                 .into_any_element()
@@ -3127,6 +3151,12 @@ impl DevSidecarApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_path(ca_dir.clone(), "证书目录", cx);
                             })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(WARN))
+                            .child("重新生成不会移除系统信任存储中的旧根证书；请先移除旧证书，再安装并信任新证书。"),
                     ),
             );
         if let Some(error) = &self.ca_error {
