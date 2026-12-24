@@ -215,7 +215,7 @@ impl DevSidecarApp {
         };
         if let Some(recovery_message) = system_proxy_recovery {
             notice = Some(match notice {
-                Some(existing) if existing.error => {
+                Some(existing) if existing.kind == NoticeKind::Error => {
                     Notice::error(format!("{}；{recovery_message}", existing.text))
                 }
                 _ => Notice::error(recovery_message),
