@@ -64,8 +64,9 @@ fn run_command_with_timeout(
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
+                // A descendant can inherit the pipes and keep them open after
+                // the direct child is gone. Do not let timeout reporting wait
+                // for those detached readers; they finish once handles close.
                 bail!(
                     "命令 {program} 在 {} ms 内未完成，已终止",
                     timeout.as_millis()
@@ -75,8 +76,6 @@ fn run_command_with_timeout(
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
                 return Err(error).with_context(|| format!("无法等待命令 {program} 完成"));
             }
         }
@@ -834,7 +833,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn bounded_runner_kills_a_command_that_exceeds_its_timeout() {
+    fn bounded_runner_returns_after_timeout_without_waiting_for_inherited_pipes() {
         let started = Instant::now();
         let error = run_command_with_timeout(
             "cmd",
