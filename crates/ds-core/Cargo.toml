@@ -8,7 +8,11 @@ description = "Proxy, rules and certificate core for the Rust + GPUI rewrite of 
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# Preserve object insertion order so config backups can verify the exact
+# compact `config` member they carried, including older schemas missing new
+# defaulted fields. Without this, Value re-serialization sorts keys and cannot
+# reproduce checksums written by the original struct field order.
+serde_json = { workspace = true, features = ["preserve_order"] }
 json5.workspace = true
 # json5 0.4 uses pest. pest 2.9.1+ added a native stack guard that falsely
 # reports "stack limit reached" on Windows debug test threads, so keep the
