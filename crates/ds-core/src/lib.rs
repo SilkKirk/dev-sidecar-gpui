@@ -27,8 +27,8 @@ pub use autostart::{
 };
 pub use ca::{CaPaths, CertificateAuthority, MAX_LEAF_CACHE_ENTRIES};
 pub use config::{
-    CONFIG_VERSION, Config, ConfigStore, DnsRoutingConfig, ServerConfig, SystemProxyConfig,
-    default_home,
+    CONFIG_VERSION, Config, ConfigStore, DnsRoutingConfig, MAX_CONFIG_RULES, ServerConfig,
+    SystemProxyConfig, default_home,
 };
 pub use diagnostics::{
     CandidateCheck, CheckStatus, DIAGNOSTIC_PORT, DIAGNOSTIC_TARGET, DiagnosticReport,
@@ -49,7 +49,8 @@ pub use pac::{PacPreview, generate_pac_preview};
 pub use proxy::RunningProxy;
 pub use rule_bundle::{
     RULE_BUNDLE_FORMAT, RULE_BUNDLE_MAX_BYTES, RULE_BUNDLE_MAX_RULES, RULE_BUNDLE_VERSION,
-    RuleBundlePreview, export_rule_bundle, preview_rule_bundle,
+    RuleBundleMode, RuleBundlePreview, export_rule_bundle, parse_rule_bundle,
+    plan_rule_bundle_apply, preview_rule_bundle,
 };
 pub use rule_import::{
     ImportFinding, ImportFindingKind, ImportOutcome, MAX_IMPORT_BYTES, MAX_IMPORT_RULES,

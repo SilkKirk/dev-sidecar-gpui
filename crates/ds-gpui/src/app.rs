@@ -12,12 +12,14 @@ use ds_core::{
     Action, AutostartPlan, CertificateAuthority, CheckStatus, Config, ConfigStore, DIAGNOSTIC_PORT,
     DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage, DiagnosticStageKind, DiagnosticsOptions,
     DnsRouter, ExitDecision, ExitGuardState, ImportFindingKind, ImportOutcome, Outcome,
-    ROUTING_TARGETS, RepairPlan, Rule, RuleAuditKind, RuleBundlePreview, RuleSet, RunningProxy,
+    ROUTING_TARGETS, RepairPlan, Rule, RuleAuditKind, RuleBundleMode, RuleBundlePreview, RuleSet,
+    RunningProxy,
     ShellFlavor, Stats, StatsSnapshot, TargetProbeReport, Tool, ToolchainManager, ToolchainState,
     ToolchainStatus, apply_autostart, apply_decision, apply_plan, autostart_registry,
     autostart_supported, block_after_failure, blocked_message, command_line, convert_rule_text,
     default_home, export_rule_bundle, generate_pac_preview, package_source_environment_snippet,
-    plan_autostart, plan_from_finding, preview_rule_bundle, rule_templates,
+    parse_rule_bundle, plan_autostart, plan_from_finding, plan_rule_bundle_apply,
+    preview_rule_bundle, rule_templates,
     run_github_diagnostics_blocking, run_routing_probes_blocking, system_proxy, undo_plan,
 };
 use gpui::{
@@ -157,6 +159,10 @@ pub struct DevSidecarApp {
     import_error: Option<String>,
     bundle_report: Option<RuleBundlePreview>,
     bundle_error: Option<String>,
+    /// Parsed package rules captured at preview time; apply only after explicit
+    /// confirmation and never reads clipboard again.
+    bundle_candidate: Option<Vec<Rule>>,
+    pending_bundle_apply: Option<RuleBundleMode>,
     /// Repair awaiting explicit user confirmation. Nothing is written before
     /// the user clicks the confirm button.
     pending_repair: Option<RepairPlan>,
@@ -317,6 +323,8 @@ impl DevSidecarApp {
             import_error: None,
             bundle_report: None,
             bundle_error: None,
+            bundle_candidate: None,
+            pending_bundle_apply: None,
             pending_repair: None,
             exit_guard: ExitGuardState::Idle,
             guard_context: GuardContext::Stop,
@@ -1227,6 +1235,8 @@ impl DevSidecarApp {
             .unwrap_or_default();
         if text.is_empty() {
             self.bundle_report = None;
+            self.bundle_candidate = None;
+            self.pending_bundle_apply = None;
             self.bundle_error = Some("剪贴板为空或没有可读文本".to_string());
             self.notice = Some(Notice::error("剪贴板为空或没有可读文本"));
             cx.notify();
@@ -1251,13 +1261,133 @@ impl DevSidecarApp {
                     }
                 )));
                 self.bundle_report = Some(preview);
+                match parse_rule_bundle(&text) {
+                    Ok(rules) => {
+                        self.bundle_candidate = Some(rules);
+                        self.pending_bundle_apply = None;
+                    }
+                    Err(error) => {
+                        self.bundle_report = None;
+                        self.bundle_candidate = None;
+                        self.bundle_error = Some(format!("{error:#}"));
+                        self.notice = Some(Notice::error(format!("规则包校验失败：{error:#}")));
+                    }
+                }
             }
             Err(error) => {
                 self.bundle_report = None;
+                self.bundle_candidate = None;
+                self.pending_bundle_apply = None;
                 self.bundle_error = Some(format!("{error:#}"));
                 self.notice = Some(Notice::error(format!("规则包校验失败：{error:#}")));
             }
         }
+        cx.notify();
+    }
+
+    /// Build a pending apply preview from the already validated clipboard
+    /// candidate. Nothing is written until the user confirms.
+    fn request_bundle_apply(&mut self, mode: RuleBundleMode, cx: &mut Context<Self>) {
+        let (Some(report), Some(_)) = (&self.bundle_report, &self.bundle_candidate) else {
+            self.notice = Some(Notice::error("请先校验剪贴板规则包并查看差异预览"));
+            cx.notify();
+            return;
+        };
+        self.pending_bundle_apply = Some(mode);
+        self.notice = Some(Notice::warning(format!(
+            "待确认：将按“{}”方式应用规则包（包内 {} 条）。新增规则 ID 会强制停用；替换模式会移除包中不存在的当前规则（{} 条）。点击“确认应用”前不会修改配置。",
+            mode.label(),
+            report.rule_count,
+            report.removed_ids.len()
+        )));
+        cx.notify();
+    }
+
+    fn cancel_bundle_apply(&mut self, cx: &mut Context<Self>) {
+        self.pending_bundle_apply = None;
+        self.notice = Some(Notice::ok("已取消应用规则包，配置未修改"));
+        cx.notify();
+    }
+
+    /// Apply the confirmed merge/replace candidate transactionally: compile,
+    /// hot-reload when running, then atomically save. Any failure restores the
+    /// previous in-memory and live rule set.
+    fn confirm_bundle_apply(&mut self, cx: &mut Context<Self>) {
+        let Some(mode) = self.pending_bundle_apply else {
+            self.notice = Some(Notice::error("没有待确认的规则包应用"));
+            cx.notify();
+            return;
+        };
+        let Some(incoming) = self.bundle_candidate.clone() else {
+            self.pending_bundle_apply = None;
+            self.notice = Some(Notice::error("规则包候选已失效，请重新校验"));
+            cx.notify();
+            return;
+        };
+        let previous_rules = self.config.rules.clone();
+        let planned = match plan_rule_bundle_apply(&previous_rules, &incoming, mode) {
+            Ok(planned) => planned,
+            Err(error) => {
+                self.pending_bundle_apply = None;
+                self.notice = Some(Notice::error(format!(
+                    "无法应用规则包，未修改配置：{error:#}"
+                )));
+                cx.notify();
+                return;
+            }
+        };
+        let added = planned
+            .iter()
+            .filter(|rule| !previous_rules.iter().any(|old| old.id == rule.id))
+            .count();
+        let removed = previous_rules
+            .iter()
+            .filter(|old| !planned.iter().any(|rule| rule.id == old.id))
+            .count();
+        self.config.rules = planned;
+        if let Err(error) = RuleSet::compile(&self.config.rules) {
+            self.config.rules = previous_rules;
+            self.notice = Some(Notice::error(format!(
+                "规则包应用后编译失败，已回滚：{error:#}"
+            )));
+            cx.notify();
+            return;
+        }
+        if let Some(proxy) = &self.running
+            && let Err(error) = proxy.reload_rules(&self.config)
+        {
+            self.config.rules = previous_rules;
+            let _ = proxy.reload_rules(&self.config);
+            self.notice = Some(Notice::error(format!(
+                "规则包热更新失败，已回滚：{error:#}"
+            )));
+            cx.notify();
+            return;
+        }
+        if let Err(error) = self.store.save(&self.config) {
+            self.config.rules = previous_rules;
+            if let Some(proxy) = &self.running {
+                let _ = proxy.reload_rules(&self.config);
+            }
+            self.notice = Some(Notice::error(format!(
+                "规则包保存失败，已回滚内存与运行中规则：{error:#}"
+            )));
+            cx.notify();
+            return;
+        }
+        self.pending_bundle_apply = None;
+        self.bundle_report = None;
+        self.bundle_candidate = None;
+        self.bundle_error = None;
+        self.notice = Some(Notice::ok(format!(
+            "已按“{}”方式应用规则包：新增 {added} 条（均停用），移除 {removed} 条；应用前配置已备份为 config.json5.bak{}",
+            mode.label(),
+            if self.running.is_some() {
+                "，运行中规则已热更新"
+            } else {
+                ""
+            }
+        )));
         cx.notify();
     }
 
@@ -2372,15 +2502,15 @@ impl DevSidecarApp {
                             .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(TEXT))
-                            .child("本地规则包（校验预览）"),
+                            .child("本地规则包（预览后显式确认）"),
                     )
-                    .child(pill("只读 · 不自动应用", BLUE, BLUE_SOFT)),
+                    .child(pill("需确认 · 失败回滚", BLUE, BLUE_SOFT)),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(rgb(MUTED))
-                    .child("将当前全部规则导出为严格 JSON 规则包并写入剪贴板；包内保留完整静态配置，可能包含自定义敏感请求头、私有镜像或带令牌 URL，请仅在可信环境使用。从剪贴板读取规则包时只做格式/编译校验与差异预览：列出完全相同、同 ID 不同、新 ID，以及新 ID 中与已有规则 host/path/动作 相同的条目。最多 256 条、512 KiB，未知字段/版本、重复或空 ID、非法正则/动作均拒绝。本增量不会添加、启用、修改或自动应用任何规则，也不访问网络。"),
+                    .child("将当前全部规则导出为严格 JSON 规则包并写入剪贴板；包内保留完整静态配置，可能包含自定义敏感请求头、私有镜像或带令牌 URL，请仅在可信环境使用。从剪贴板读取规则包时先做格式/编译校验与差异预览：列出完全相同、同 ID 不同、新 ID、包中不存在的当前 ID，以及新 ID 中与已有规则 host/path/动作 相同的条目。最多 256 条、512 KiB，未知字段/版本、重复或空 ID、非法正则/动作均拒绝。预览不会修改规则；只有用户显式选择“合并”或“替换”并再次确认后才应用：新增规则一律停用，替换会移除包中不存在的规则；应用前自动备份 config.json5.bak，编译/热更新/保存失败回滚。不访问网络。"),
             )
             .child(
                 div()
@@ -2445,7 +2575,78 @@ impl DevSidecarApp {
                         "新 ID 中与已有规则 host/path/动作相同：{}",
                         ids(&report.same_semantics_ids)
                     ))
-                    .child("提示：这里只是只读差异预览，不会修改当前规则。"),
+                    .child(format!(
+                        "包中不存在的当前规则 ID（仅替换模式移除）：{}",
+                        ids(&report.removed_ids)
+                    ))
+                    .child("提示：当前只是只读差异预览，尚未修改当前规则。"),
+            );
+            if self.bundle_candidate.is_some() {
+                bundle_panel = bundle_panel.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            button("按合并方式应用…", ButtonKind::Secondary)
+                                .id("rule-bundle-merge")
+                                .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.request_bundle_apply(RuleBundleMode::Merge, cx);
+                                })),
+                        )
+                        .child(
+                            button("按替换方式应用…", ButtonKind::Secondary)
+                                .id("rule-bundle-replace")
+                                .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.request_bundle_apply(RuleBundleMode::Replace, cx);
+                                })),
+                        ),
+                );
+            }
+        }
+        if let Some(mode) = self.pending_bundle_apply {
+            bundle_panel = bundle_panel.child(
+                div()
+                    .w_full()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(rgb(WARN_SOFT))
+                    .border_1()
+                    .border_color(rgb(0x5b4625))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(rgb(WARN))
+                    .child(format!(
+                        "待确认：将按“{}”方式应用规则包。新增规则 ID 强制停用；替换模式移除包中不存在的当前规则。点击“确认应用”前不会修改配置。",
+                        mode.label()
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                button("确认应用规则包", ButtonKind::Primary)
+                                    .id("rule-bundle-confirm")
+                                    .hover(|style| style.bg(rgb(ACCENT_HOVER)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_bundle_apply(cx);
+                                    })),
+                            )
+                            .child(
+                                button("取消", ButtonKind::Secondary)
+                                    .id("rule-bundle-cancel")
+                                    .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_bundle_apply(cx);
+                                    })),
+                            ),
+                    ),
             );
         }
         root = root.child(bundle_panel);

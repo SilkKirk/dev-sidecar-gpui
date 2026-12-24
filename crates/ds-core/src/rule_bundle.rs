@@ -1,6 +1,6 @@
-//! Local, offline rule-package export and read-only validation/diff preview.
-//!
-//! This first increment never applies a package and never performs network I/O.
+//! Local, offline rule-package export, validation/diff preview and explicit
+//! transactional merge/replace planning. This module performs no network I/O;
+//! callers own the preview/confirmation UI and backup/rollback around apply.
 //! Exported text contains complete static rules (possibly including custom
 //! headers or mirror URLs), so callers must treat it as sensitive clipboard data.
 
@@ -39,6 +39,27 @@ pub struct RuleBundlePreview {
     pub added_ids: Vec<String>,
     /// Added IDs whose host+path+action duplicate an existing rule under another ID.
     pub same_semantics_ids: Vec<String>,
+    /// Current rule IDs absent from the package. Only the replace mode removes
+    /// these; merge keeps them unchanged.
+    pub removed_ids: Vec<String>,
+}
+
+/// Explicit apply strategy chosen by the user after reviewing the preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleBundleMode {
+    /// Update matching IDs, append new IDs disabled, keep absent current rules.
+    Merge,
+    /// Use only package rules; newly added IDs are appended disabled.
+    Replace,
+}
+
+impl RuleBundleMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Merge => "合并",
+            Self::Replace => "替换",
+        }
+    }
 }
 
 fn validate_rule_ids(rules: &[Rule]) -> Result<()> {
@@ -139,6 +160,12 @@ pub fn preview_rule_bundle(current: &[Rule], text: &str) -> Result<RuleBundlePre
         rule_count: incoming.len(),
         ..Default::default()
     };
+    let incoming_ids: HashSet<String> = incoming.iter().map(|rule| rule.id.clone()).collect();
+    for existing in current {
+        if !incoming_ids.contains(&existing.id) {
+            preview.removed_ids.push(existing.id.clone());
+        }
+    }
     let mut seen_added = BTreeSet::new();
     for rule in incoming {
         if let Some(existing) = current_by_id.get(rule.id.as_str()) {
@@ -160,6 +187,67 @@ pub fn preview_rule_bundle(current: &[Rule], text: &str) -> Result<RuleBundlePre
         preview.added_ids.push(rule.id);
     }
     Ok(preview)
+}
+
+/// Parse a local rule package into a validated candidate rule list. The result
+/// is still only a candidate: callers must not mutate configuration until the
+/// user explicitly confirms an apply strategy.
+pub fn parse_rule_bundle(text: &str) -> Result<Vec<Rule>> {
+    parse_and_validate(text)
+}
+
+/// Plan a merge or replace in memory. No I/O is performed. Existing IDs take
+/// the package rule; newly added IDs are always disabled and appended in
+/// package order. The final list must satisfy the normal config rule limit and
+/// compile as a RuleSet, otherwise no plan is returned.
+pub fn plan_rule_bundle_apply(
+    current: &[Rule],
+    incoming: &[Rule],
+    mode: RuleBundleMode,
+) -> Result<Vec<Rule>> {
+    validate_rules(incoming)?;
+    let current_ids: HashSet<&str> = current.iter().map(|rule| rule.id.as_str()).collect();
+    let incoming_by_id: HashMap<&str, &Rule> = incoming
+        .iter()
+        .map(|rule| (rule.id.as_str(), rule))
+        .collect();
+    let mut planned = Vec::new();
+    match mode {
+        RuleBundleMode::Merge => {
+            for existing in current {
+                if let Some(updated) = incoming_by_id.get(existing.id.as_str()) {
+                    planned.push((*updated).clone());
+                } else {
+                    planned.push(existing.clone());
+                }
+            }
+            for rule in incoming {
+                if !current_ids.contains(rule.id.as_str()) {
+                    let mut added = rule.clone();
+                    added.enabled = false;
+                    planned.push(added);
+                }
+            }
+        }
+        RuleBundleMode::Replace => {
+            for rule in incoming {
+                let mut replacement = rule.clone();
+                if !current_ids.contains(rule.id.as_str()) {
+                    replacement.enabled = false;
+                }
+                planned.push(replacement);
+            }
+        }
+    }
+    if planned.len() > crate::config::MAX_CONFIG_RULES {
+        bail!(
+            "应用后的规则数量 {} 超过配置上限 {}",
+            planned.len(),
+            crate::config::MAX_CONFIG_RULES
+        );
+    }
+    validate_rules(&planned).context("合并或替换后的规则未通过校验")?;
+    Ok(planned)
 }
 
 #[cfg(test)]
@@ -324,5 +412,66 @@ mod tests {
             assert!(preview_rule_bundle(&[], invalid).is_err());
         }
         assert!(preview_rule_bundle(&[], &valid).is_ok());
+    }
+
+    #[test]
+    fn bundle_preview_reports_removed_ids_absent_from_package() {
+        let current = vec![
+            rule("keep", "keep.example", ".*", Action::Pass),
+            rule("remove", "remove.example", ".*", Action::Pass),
+        ];
+        let text = export_rule_bundle(&current[..1]).unwrap();
+        let preview = preview_rule_bundle(&current, &text).unwrap();
+        assert_eq!(preview.removed_ids, vec!["remove"]);
+    }
+
+    #[test]
+    fn bundle_apply_merge_and_replace_keep_explicit_semantics_and_disable_new_ids() {
+        let current = vec![
+            rule("a", "a.example", ".*", Action::Pass),
+            rule("b", "b.example", ".*", Action::Pass),
+        ];
+        let mut changed = current[0].clone();
+        changed.name = "updated-a".into();
+        changed.enabled = true;
+        let mut new_rule = rule("c", "c.example", ".*", Action::Pass);
+        new_rule.enabled = true;
+        let incoming = vec![changed.clone(), new_rule.clone()];
+
+        let merged = plan_rule_bundle_apply(&current, &incoming, RuleBundleMode::Merge).unwrap();
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0], changed);
+        assert_eq!(merged[1], current[1]);
+        assert_eq!(merged[2].id, "c");
+        assert!(!merged[2].enabled);
+
+        let replaced =
+            plan_rule_bundle_apply(&current, &incoming, RuleBundleMode::Replace).unwrap();
+        assert_eq!(replaced.len(), 2);
+        assert_eq!(replaced[0], changed);
+        assert_eq!(replaced[1].id, "c");
+        assert!(!replaced[1].enabled);
+        assert!(replaced.iter().all(|rule| rule.id != "b"));
+    }
+
+    #[test]
+    fn bundle_apply_rejects_result_over_config_rule_limit() {
+        let current = (0..crate::config::MAX_CONFIG_RULES)
+            .map(|index| {
+                rule(
+                    &format!("existing-{index}"),
+                    &format!("existing-{index}.example"),
+                    ".*",
+                    Action::Pass,
+                )
+            })
+            .collect::<Vec<_>>();
+        let incoming = vec![rule("new", "new.example", ".*", Action::Pass)];
+        let error = plan_rule_bundle_apply(&current, &incoming, RuleBundleMode::Merge).unwrap_err();
+        assert!(error.to_string().contains("超过配置上限"));
+        let replaced =
+            plan_rule_bundle_apply(&current, &incoming, RuleBundleMode::Replace).unwrap();
+        assert_eq!(replaced.len(), 1);
+        assert!(!replaced[0].enabled);
     }
 }
