@@ -5,6 +5,7 @@
 //! Other Unix targets report unsupported and the UI explains manual setup.
 
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 
 mod ownership;
 #[cfg(any(test, target_os = "macos", target_os = "linux"))]
@@ -22,6 +23,17 @@ pub struct SystemProxyStatus {
     pub server: Option<String>,
 }
 
+/// Original current-user proxy values captured before this application changes
+/// them. `None` fields mean the registry value was absent. On non-Windows
+/// backends no snapshot is captured yet.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OriginalSystemProxy {
+    pub proxy_enable: Option<u32>,
+    pub proxy_server: Option<String>,
+    pub proxy_override: Option<String>,
+}
+
 pub fn is_supported() -> bool {
     cfg!(windows) || cfg!(target_os = "macos") || cfg!(target_os = "linux")
 }
@@ -34,7 +46,7 @@ mod platform {
         enums::{HKEY_CURRENT_USER, KEY_READ},
     };
 
-    use super::SystemProxyStatus;
+    use super::{OriginalSystemProxy, SystemProxyStatus};
 
     const INTERNET_SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
@@ -67,12 +79,83 @@ mod platform {
             .context("无法启用系统代理")?;
         key.set_value("ProxyServer", &address.to_string())
             .context("无法写入系统代理地址")?;
-        if !bypass.is_empty() {
+        if bypass.is_empty() {
+            delete_optional(&key, "ProxyOverride")?;
+        } else {
             key.set_value("ProxyOverride", &bypass.join(";"))
                 .context("无法写入系统代理绕过列表")?;
         }
         notify_change();
         Ok(())
+    }
+
+    pub(super) fn capture_original() -> Result<Option<OriginalSystemProxy>> {
+        let key = match RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(INTERNET_SETTINGS, KEY_READ)
+        {
+            Ok(key) => key,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Some(OriginalSystemProxy::default()));
+            }
+            Err(error) => {
+                return Err(error)
+                    .context("无法读取当前用户 Internet Settings 以保存系统代理原配置");
+            }
+        };
+        let proxy_enable = match key.get_value::<u32, _>("ProxyEnable") {
+            Ok(value) => Some(value),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).context("无法读取系统代理原 ProxyEnable"),
+        };
+        let proxy_server = match key.get_value::<String, _>("ProxyServer") {
+            Ok(value) => Some(value),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).context("无法读取系统代理原 ProxyServer"),
+        };
+        let proxy_override = match key.get_value::<String, _>("ProxyOverride") {
+            Ok(value) => Some(value),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).context("无法读取系统代理原 ProxyOverride"),
+        };
+        Ok(Some(OriginalSystemProxy {
+            proxy_enable,
+            proxy_server,
+            proxy_override,
+        }))
+    }
+
+    pub(super) fn restore_original(original: &OriginalSystemProxy) -> Result<()> {
+        let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
+            .create_subkey(INTERNET_SETTINGS)
+            .context("无法打开当前用户的 Internet Settings 注册表项以恢复原配置")?;
+        match original.proxy_enable {
+            Some(value) => key
+                .set_value("ProxyEnable", &value)
+                .context("无法恢复系统代理原 ProxyEnable")?,
+            None => delete_optional(&key, "ProxyEnable")?,
+        }
+        match &original.proxy_server {
+            Some(value) => key
+                .set_value("ProxyServer", value)
+                .context("无法恢复系统代理原 ProxyServer")?,
+            None => delete_optional(&key, "ProxyServer")?,
+        }
+        match &original.proxy_override {
+            Some(value) => key
+                .set_value("ProxyOverride", value)
+                .context("无法恢复系统代理原 ProxyOverride")?,
+            None => delete_optional(&key, "ProxyOverride")?,
+        }
+        notify_change();
+        Ok(())
+    }
+
+    fn delete_optional(key: &RegKey, name: &str) -> Result<()> {
+        match key.delete_value(name) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("无法删除系统代理注册表值 {name}")),
+        }
     }
 
     pub fn disable() -> Result<()> {
@@ -113,7 +196,15 @@ mod platform {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     use anyhow::bail;
 
-    use super::SystemProxyStatus;
+    use super::{OriginalSystemProxy, SystemProxyStatus};
+
+    pub(super) fn capture_original() -> Result<Option<OriginalSystemProxy>> {
+        Ok(None)
+    }
+
+    pub(super) fn restore_original(_original: &OriginalSystemProxy) -> Result<()> {
+        anyhow::bail!("当前平台暂不支持恢复系统代理原配置，请手动检查系统代理设置")
+    }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn status() -> SystemProxyStatus {
