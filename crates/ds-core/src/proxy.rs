@@ -1649,45 +1649,43 @@ where
     } else {
         None
     };
-    let buffered_body_permit = if !websocket_upgrade
-        && streaming_plan.is_none()
-        && request_declares_body(head)
-    {
-        match state.buffered_body_limit.clone().try_acquire_owned() {
-            Ok(permit) => Some(permit),
-            Err(_) => {
-                let message = format!(
-                    "并发非流式请求体缓冲数已达上限（{}），请稍后重试",
-                    state.options.max_concurrent_buffered_request_bodies
-                );
-                let _ = write_simple_response_with_timeout(
-                    stream,
-                    503,
-                    "Service Unavailable",
-                    &text_headers(),
-                    message.as_bytes(),
-                    Duration::from_millis(state.options.timeout_ms),
-                )
-                .await;
-                record_traffic(
-                    &state.stats,
-                    &method,
-                    &target.host,
-                    &log_path,
-                    &action_label,
-                    Outcome::Failed,
-                    rule_id,
-                    Some(503),
-                    started,
-                    message.len() as u64,
-                    Some(message),
-                );
-                return Ok(());
+    let buffered_body_permit =
+        if !websocket_upgrade && streaming_plan.is_none() && request_declares_body(head) {
+            match state.buffered_body_limit.clone().try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    let message = format!(
+                        "并发非流式请求体缓冲数已达上限（{}），请稍后重试",
+                        state.options.max_concurrent_buffered_request_bodies
+                    );
+                    let _ = write_simple_response_with_timeout(
+                        stream,
+                        503,
+                        "Service Unavailable",
+                        &text_headers(),
+                        message.as_bytes(),
+                        Duration::from_millis(state.options.timeout_ms),
+                    )
+                    .await;
+                    record_traffic(
+                        &state.stats,
+                        &method,
+                        &target.host,
+                        &log_path,
+                        &action_label,
+                        Outcome::Failed,
+                        rule_id,
+                        Some(503),
+                        started,
+                        message.len() as u64,
+                        Some(message),
+                    );
+                    return Ok(());
+                }
             }
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
     let mut streaming_upload: Option<(StreamingRequestBody, Vec<u8>)> = None;
     let (body, pending_upgrade_bytes) = if websocket_upgrade {
         (
@@ -3356,7 +3354,8 @@ fn request_allows_local_keep_alive(head: &ParsedHead) -> bool {
 
 fn request_declares_body(head: &ParsedHead) -> bool {
     head.headers.iter().any(|(name, _)| {
-        name.eq_ignore_ascii_case("content-length") || name.eq_ignore_ascii_case("transfer-encoding")
+        name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("transfer-encoding")
     })
 }
 
@@ -8963,7 +8962,9 @@ mod tests {
                     body.extend_from_slice(&buffer[..read]);
                 }
                 socket
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
                     .unwrap();
                 socket.flush().unwrap();
                 bodies.push(String::from_utf8(body[..10].to_vec()).unwrap());
