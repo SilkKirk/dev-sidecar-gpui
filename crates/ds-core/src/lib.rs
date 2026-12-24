@@ -6,6 +6,7 @@
 pub mod autostart;
 pub mod ca;
 pub mod config;
+pub mod config_backup;
 pub mod diagnostics;
 pub mod dns_routing;
 pub mod exit_guard;
@@ -29,6 +30,10 @@ pub use ca::{CaPaths, CertificateAuthority, MAX_LEAF_CACHE_ENTRIES};
 pub use config::{
     CONFIG_VERSION, Config, ConfigStore, DnsRoutingConfig, MAX_CONFIG_RULES, ServerConfig,
     SystemProxyConfig, default_home,
+};
+pub use config_backup::{
+    CONFIG_BACKUP_FORMAT, CONFIG_BACKUP_MAX_BYTES, CONFIG_BACKUP_VERSION, ConfigBackupPreview,
+    ParsedConfigBackup, export_config_backup, parse_config_backup, preview_config_backup,
 };
 pub use diagnostics::{
     CandidateCheck, CheckStatus, DIAGNOSTIC_PORT, DIAGNOSTIC_TARGET, DiagnosticReport,
