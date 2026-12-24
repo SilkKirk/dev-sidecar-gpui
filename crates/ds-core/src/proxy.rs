@@ -3934,14 +3934,7 @@ where
 {
     match timeout(
         timeout_duration,
-        write_simple_response_with_connection(
-            stream,
-            status,
-            reason,
-            headers,
-            body,
-            keep_alive,
-        ),
+        write_simple_response_with_connection(stream, status, reason, headers, body, keep_alive),
     )
     .await
     {
