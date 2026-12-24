@@ -210,6 +210,7 @@ impl ToolchainManager {
             .create(true)
             .read(true)
             .write(true)
+            .truncate(false)
             .open(&path)
             .with_context(|| format!("无法打开工具配置操作锁 {}", path.display()))?;
         file.lock()
