@@ -233,7 +233,7 @@ impl RunningProxy {
                     _ = &mut shutdown_rx => break,
                     accepted = listener.accept() => {
                         match accepted {
-                            Ok((mut stream, _peer)) => match connection_limit.clone().try_acquire_owned() {
+                            Ok((stream, _peer)) => match connection_limit.clone().try_acquire_owned() {
                                 Ok(permit) => {
                                     let state = runtime_state.clone();
                                     tokio::spawn(async move {
