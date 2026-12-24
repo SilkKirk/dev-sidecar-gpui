@@ -8,6 +8,7 @@
     "default_timeout_ms": 20000,
     "max_request_body_bytes": 33554432,
     "max_header_bytes": 65536,
+    "max_connections": 512,
     "stream_request_body": false,
     "websocket_idle_timeout_secs": 0
   },
