@@ -103,6 +103,7 @@ enum NoticeKind {
 }
 
 type DnsProbeSlot = Arc<Mutex<Option<Result<Vec<TargetProbeReport>, String>>>>;
+type CertInstallSlot = Arc<Mutex<Option<Result<(), String>>>>;
 
 impl Notice {
     fn ok(text: impl Into<String>) -> Self {
@@ -155,6 +156,8 @@ pub struct DevSidecarApp {
     dns_router: Arc<DnsRouter>,
     dns_probe_slot: DnsProbeSlot,
     dns_probe_running: bool,
+    cert_install_slot: CertInstallSlot,
+    cert_install_running: bool,
     import_report: Option<ImportOutcome>,
     import_error: Option<String>,
     bundle_report: Option<RuleBundlePreview>,
@@ -235,12 +238,14 @@ impl DevSidecarApp {
         let toolchain_statuses = toolchain.inspect_all();
         let diagnostics_slot: Arc<Mutex<Option<DiagnosticReport>>> = Arc::new(Mutex::new(None));
         let dns_probe_slot: DnsProbeSlot = Arc::new(Mutex::new(None));
+        let cert_install_slot: CertInstallSlot = Arc::new(Mutex::new(None));
         let dns_router = Arc::new(DnsRouter::new());
         dns_router.configure(&config.dns_routing);
 
         let stats_for_tick = stats.clone();
         let diagnostics_for_tick = diagnostics_slot.clone();
         let dns_probe_for_tick = dns_probe_slot.clone();
+        let cert_install_for_tick = cert_install_slot.clone();
         let dns_router_for_tick = dns_router.clone();
         cx.spawn(async move |this, cx| {
             loop {
@@ -253,6 +258,10 @@ impl DevSidecarApp {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .take();
                 let finished_dns_probe = dns_probe_for_tick
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                let finished_cert_install = cert_install_for_tick
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .take();
@@ -284,6 +293,17 @@ impl DevSidecarApp {
                                     }
                                 }
                                 Err(error) => Notice::error(format!("DNS 测速失败：{error}")),
+                            });
+                        }
+                        if let Some(result) = finished_cert_install {
+                            this.cert_install_running = false;
+                            this.notice = Some(match result {
+                                Ok(()) => Notice::info(
+                                    "certutil 已退出，但本应用仍未核验证书是否实际进入当前用户受信任根；请在系统证书管理器中核对“DevSidecar Rust Local Root CA”后再重启浏览器。",
+                                ),
+                                Err(error) => Notice::error(format!(
+                                    "证书安装流程未确认成功：{error}。请在系统证书管理器中检查或手动导入证书"
+                                )),
                             });
                         }
                         if let Some(last) = fallback_events.last() {
@@ -323,6 +343,8 @@ impl DevSidecarApp {
             dns_router,
             dns_probe_slot,
             dns_probe_running: false,
+            cert_install_slot,
+            cert_install_running: false,
             import_report: None,
             import_error: None,
             bundle_report: None,
@@ -1758,6 +1780,13 @@ impl DevSidecarApp {
     }
 
     fn install_ca(&mut self, cx: &mut Context<Self>) {
+        if self.cert_install_running {
+            self.notice = Some(Notice::info(
+                "certutil 安装流程仍在等待系统窗口确认，请先完成或取消该窗口",
+            ));
+            cx.notify();
+            return;
+        }
         let ca = match CertificateAuthority::ensure(&self.home) {
             Ok(ca) => ca,
             Err(error) => {
@@ -1769,6 +1798,10 @@ impl DevSidecarApp {
         let cert_path = ca.paths().cert.clone();
         #[cfg(windows)]
         {
+            *self
+                .cert_install_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             match Command::new("certutil")
                 .arg("-user")
                 .arg("-addstore")
@@ -1776,10 +1809,51 @@ impl DevSidecarApp {
                 .arg(&cert_path)
                 .spawn()
             {
-                Ok(_) => {
-                    self.notice = Some(Notice::info(
-                        "已启动 certutil 安装流程，请在系统窗口中确认。本应用尚未核验证书是否已进入当前用户受信任根；请在系统证书管理器中确认“DevSidecar Rust Local Root CA”后再重启浏览器。",
-                    ));
+                Ok(mut child) => {
+                    let slot = self.cert_install_slot.clone();
+                    let waited = std::thread::Builder::new()
+                        .name("ds-certutil".to_string())
+                        .spawn(move || {
+                            let deadline = Instant::now() + Duration::from_secs(300);
+                            let result = loop {
+                                match child.try_wait() {
+                                    Ok(Some(status)) if status.success() => break Ok(()),
+                                    Ok(Some(status)) => {
+                                        break Err(format!(
+                                            "certutil 退出码为 {:?}",
+                                            status.code()
+                                        ));
+                                    }
+                                    Ok(None) if Instant::now() >= deadline => {
+                                        let _ = child.kill();
+                                        let _ = child.wait();
+                                        break Err(
+                                            "等待 certutil 超过 300 秒，已结束该进程".to_string()
+                                        );
+                                    }
+                                    Ok(None) => {
+                                        std::thread::sleep(Duration::from_millis(100));
+                                    }
+                                    Err(error) => {
+                                        break Err(format!("等待 certutil 失败：{error}"));
+                                    }
+                                }
+                            };
+                            if let Ok(mut slot) = slot.lock() {
+                                *slot = Some(result);
+                            }
+                        });
+                    if let Err(error) = waited {
+                        self.notice = Some(Notice::error(format!(
+                            "无法启动证书安装等待线程：{error}。请在系统证书管理器中确认或手动导入 {}",
+                            cert_path.display()
+                        )));
+                    } else {
+                        self.cert_install_running = true;
+                        self.notice = Some(Notice::info(
+                            "已启动 certutil 安装流程，请在系统窗口确认；本应用会等待进程退出并报告退出状态，但仍不会核验证书是否实际进入当前用户受信任根。",
+                        ));
+                    }
                 }
                 Err(error) => {
                     self.notice = Some(Notice::error(format!(

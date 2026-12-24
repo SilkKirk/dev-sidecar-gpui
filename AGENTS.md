@@ -240,7 +240,7 @@ cargo build --release -p ds-gpui
   私钥写到 `ca/root-ca.key`（Unix 设 0600），证书为 `ca/root-ca.crt`，主题为
   `DevSidecar Rust Local Root CA`。
 - CA 材料只在数据目录和内存缓存中存在；缓存键为归一化小写主机名；相同主机在续签窗口前复用同一 rustls `ServerConfig`。叶证书缓存必须有 365 天有效期、到期前 1 天续签（可注入时钟测试）、最多 256 个主机条目并按最久未使用淘汰；淘汰不得影响已持有 `ServerConfig` 的活跃连接。
-- `CertificateAuthority::reset` 仅允许在代理停止时由 UI 调用；重新生成后界面必须警告先移除系统信任存储中的旧根。Windows 安装只可启动 `certutil` 流程，当前未等待/核验结果，提示必须中性并说明未核验；其他平台只显示中性手动指引，不得用成功样式。跨平台自动安装/移除与 store 核验仍需独立设计门。
+- `CertificateAuthority::reset` 仅允许在代理停止时由 UI 调用；重新生成后界面必须警告先移除系统信任存储中的旧根。Windows 安装只可启动 `certutil` 流程，UI 必须后台等待其退出（最多 300 秒，超时结束子进程），只向用户报告退出码/超时；退出码 0 仍不得声称已核验或已信任，提示必须中性并说明未核验证书是否实际进入 store；其他平台只显示中性手动指引，不得用成功样式。跨平台自动安装/移除与 store 实际核验仍需独立设计门。
 - 证书 PEM 的 SHA-256 前缀仅用于界面人工核对；它不是完整证书指纹替代品，不要用于安全决策。
 - rustls 使用与 rcgen 共用的 `ring` provider；相关 `#[allow(deprecated)]` 是对 ring 后量子提示的
   有意限定，升级密码库时重新评估，不要随意扩散 allow。
