@@ -397,12 +397,13 @@ async fn handle_connect(
             Ok(config) => config,
             Err(error) => {
                 let message = format!("无法为 {host} 签发证书: {error:#}");
-                let _ = write_simple_response(
+                let _ = write_simple_response_with_timeout(
                     &mut client,
                     502,
                     "Bad Gateway",
                     &text_headers(),
                     message.as_bytes(),
+                    Duration::from_millis(state.options.timeout_ms),
                 )
                 .await;
                 record_traffic(
@@ -487,12 +488,13 @@ async fn handle_connect(
     let mut upstream = match connect_tcp_with_route(&state, &host, port, timeout_duration).await {
         Ok(stream) => stream,
         Err((message, status, reason)) => {
-            let _ = write_simple_response(
+            let _ = write_simple_response_with_timeout(
                 &mut client,
                 status,
                 reason,
                 &text_headers(),
                 message.as_bytes(),
+                timeout_duration,
             )
             .await;
             record_traffic(
@@ -1300,12 +1302,13 @@ where
         Ok(target) => target,
         Err(error) => {
             let message = format!("{error:#}");
-            let _ = write_simple_response(
+            let _ = write_simple_response_with_timeout(
                 stream,
                 400,
                 "Bad Request",
                 &text_headers(),
                 message.as_bytes(),
+                Duration::from_millis(state.options.timeout_ms),
             )
             .await;
             record_traffic(
@@ -1364,13 +1367,14 @@ where
                 for (name, value) in headers {
                     response_headers.push((name.as_str(), value.clone()));
                 }
-                let written = write_simple_response_with_connection(
+                let written = write_local_response_with_timeout(
                     stream,
                     *status,
                     reason_phrase(*status),
                     &response_headers,
                     body.as_bytes(),
                     allow_local_keep_alive,
+                    Duration::from_millis(state.options.timeout_ms),
                 )
                 .await
                 .is_ok();
@@ -1404,13 +1408,14 @@ where
                 for (name, value) in headers {
                     response_headers.push((name.as_str(), value.clone()));
                 }
-                let written = write_simple_response_with_connection(
+                let written = write_local_response_with_timeout(
                     stream,
                     *status,
                     reason_phrase(*status),
                     &response_headers,
                     body.as_bytes(),
                     allow_local_keep_alive,
+                    Duration::from_millis(state.options.timeout_ms),
                 )
                 .await
                 .is_ok();
@@ -1442,13 +1447,14 @@ where
                 for (name, value) in headers {
                     response_headers.push((name.as_str(), value.clone()));
                 }
-                let written = write_simple_response_with_connection(
+                let written = write_local_response_with_timeout(
                     stream,
                     *status,
                     reason_phrase(*status),
                     &response_headers,
                     body.as_bytes(),
                     allow_local_keep_alive,
+                    Duration::from_millis(state.options.timeout_ms),
                 )
                 .await
                 .is_ok();
@@ -1509,12 +1515,13 @@ where
                     "并发流式上传数已达上限（{}），请稍后重试",
                     state.options.max_concurrent_stream_uploads
                 );
-                let _ = write_simple_response(
+                let _ = write_simple_response_with_timeout(
                     stream,
                     503,
                     "Service Unavailable",
                     &text_headers(),
                     message.as_bytes(),
+                    Duration::from_millis(state.options.timeout_ms),
                 )
                 .await;
                 record_traffic(
@@ -1547,22 +1554,31 @@ where
         )
     } else if let Some(kind) = streaming_plan {
         if request_expects_continue(head) {
-            let sent = async {
+            let timeout_duration = Duration::from_millis(state.options.timeout_ms);
+            let sent = match timeout(timeout_duration, async {
                 stream
                     .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
                     .await
                     .context("向客户端发送 100 Continue 失败")?;
                 stream.flush().await.context("刷新 100 Continue 失败")
-            }
-            .await;
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(anyhow::anyhow!(
+                    "向客户端发送 100 Continue 超时（{} ms 内未完成）",
+                    timeout_duration.as_millis()
+                )),
+            };
             if let Err(error) = sent {
                 let message = format!("{error:#}");
-                let _ = write_simple_response(
+                let _ = write_simple_response_with_timeout(
                     stream,
                     400,
                     "Bad Request",
                     &text_headers(),
                     message.as_bytes(),
+                    Duration::from_millis(state.options.timeout_ms),
                 )
                 .await;
                 record_traffic(
@@ -1596,12 +1612,13 @@ where
             Ok(body) => body,
             Err(error) => {
                 let message = format!("{error:#}");
-                let _ = write_simple_response(
+                let _ = write_simple_response_with_timeout(
                     stream,
                     400,
                     "Bad Request",
                     &text_headers(),
                     message.as_bytes(),
+                    Duration::from_millis(state.options.timeout_ms),
                 )
                 .await;
                 record_traffic(
@@ -3035,8 +3052,15 @@ async fn upstream_failure<S>(
 where
     S: AsyncWrite + Unpin,
 {
-    let _ =
-        write_simple_response(stream, status, reason, &text_headers(), message.as_bytes()).await;
+    let _ = write_simple_response_with_timeout(
+        stream,
+        status,
+        reason,
+        &text_headers(),
+        message.as_bytes(),
+        Duration::from_millis(state.options.timeout_ms),
+    )
+    .await;
     record_traffic(
         &state.stats,
         method,
@@ -3869,6 +3893,57 @@ where
     S: AsyncWrite + Unpin,
 {
     write_simple_response_with_connection(stream, status, reason, headers, body, false).await
+}
+
+async fn write_simple_response_with_timeout<S>(
+    stream: &mut S,
+    status: u16,
+    reason: &str,
+    headers: &[(&str, String)],
+    body: &[u8],
+    timeout_duration: Duration,
+) -> Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    match timeout(
+        timeout_duration,
+        write_simple_response(stream, status, reason, headers, body),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::anyhow!(
+            "向客户端写入本地响应超时（{} ms 内未完成）",
+            timeout_duration.as_millis()
+        )),
+    }
+}
+
+async fn write_local_response_with_timeout<S>(
+    stream: &mut S,
+    status: u16,
+    reason: &str,
+    headers: &[(&str, String)],
+    body: &[u8],
+    keep_alive: bool,
+    timeout_duration: Duration,
+) -> Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    match timeout(
+        timeout_duration,
+        write_simple_response_with_connection(stream, status, reason, headers, body, keep_alive),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::anyhow!(
+            "向客户端写入本地响应超时（{} ms 内未完成）",
+            timeout_duration.as_millis()
+        )),
+    }
 }
 
 async fn write_simple_response_with_connection<S>(
@@ -8500,6 +8575,22 @@ mod tests {
             .await
             .unwrap_err();
             assert!(error.contains("向客户端写入响应头超时"), "{error}");
+
+            let (mut blocked_client, _unread_peer) = tokio::io::duplex(8);
+            let error = write_simple_response_with_timeout(
+                &mut blocked_client,
+                503,
+                "Service Unavailable",
+                &text_headers(),
+                &payload,
+                Duration::from_millis(60),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("向客户端写入本地响应超时"),
+                "{error:#}"
+            );
         });
     }
 }

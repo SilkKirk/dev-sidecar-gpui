@@ -58,7 +58,7 @@
 | `port` | `31181` | 与上游一致的默认端口，范围 1024–65535（界面限制；配置校验只要求非 0）。 |
 | `intercept` | `true` | 是否对命中启用非 `pass` 规则的 HTTPS 主机做 MITM。关闭后 HTTPS 只做隧道转发，HTTPS 上的规则动作不生效。 |
 | `verify_upstream_tls` | `true` | 校验上游 TLS 证书。关闭会接受任意上游证书，仅建议排障时使用。 |
-| `default_timeout_ms` | `20000` | 上游 TCP 连接、TLS 握手、首次读取上游响应头、响应头跨首读聚合阶段后续读取的完成截止时间，以及 `stream_request_body` 开启时请求体每次读取/写入/flush 的时限（毫秒）。普通转发响应的客户端响应头/已读正文前缀写入与正文流式中继（定长、chunked、close-delimited 重分帧及未改写响应）同样对每次客户端写入/上游读取应用该无进展时限；超时在已写部分后只记 Failed 并关闭连接，不伪造新状态或终止块。不透明 CONNECT、WebSocket 升级隧道与不缓存正文的整体响应仍不等同于总下载寿命上限。 |
+| `default_timeout_ms` | `20000` | 上游 TCP 连接、TLS 握手、首次读取上游响应头、响应头跨首读聚合阶段后续读取的完成截止时间，以及 `stream_request_body` 开启时请求体每次读取/写入/flush 的时限（毫秒）。普通转发响应的客户端响应头/已读正文前缀写入与正文流式中继（定长、chunked、close-delimited 重分帧及未改写响应）同样对每次客户端写入/上游读取应用该无进展时限；超时在已写部分后只记 Failed 并关闭连接，不伪造新状态或终止块。本地 Redirect/Block/Mock 响应、本地错误响应及 `100 Continue` 的整次写入也受该毫秒数上限（整次完成时限，非分段无进展重置）；超时按写失败处理，不进入本地 keep-alive。不透明 CONNECT、WebSocket 升级隧道与不缓存正文的整体响应仍不等同于总下载寿命上限。 |
 | `max_request_body_bytes` | `33554432` | 单请求体上限（32 MiB）。 |
 | `max_header_bytes` | `65536` | 请求头上限，以及需完整收集的转发响应头上限（64 KiB）。 |
 | `max_connections` | `512` | 同时接受的客户端连接总数上限，允许 1–4096；包含握手、普通请求、keep-alive 与不透明 CONNECT 隧道。超限连接不进入处理任务，立即尝试返回 `503 Service Unavailable` 并关闭。尚无每目标连接或速率/总墙钟配额；流式上传另受 `max_concurrent_stream_uploads` 限制。 |
