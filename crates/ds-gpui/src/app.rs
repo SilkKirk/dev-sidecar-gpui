@@ -22,6 +22,8 @@ use ds_core::{
     plan_rule_bundle_apply, preview_config_backup, preview_rule_bundle, rule_templates,
     run_github_diagnostics_blocking, run_routing_probes_blocking, system_proxy, undo_plan,
 };
+#[cfg(windows)]
+use ds_core::{certutil_store_contains_sha1, parse_certutil_sha1};
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement, PathPromptOptions, Render,
     SharedString, Styled, Window, div, prelude::*, px, rgb,
@@ -103,7 +105,7 @@ enum NoticeKind {
 }
 
 type DnsProbeSlot = Arc<Mutex<Option<Result<Vec<TargetProbeReport>, String>>>>;
-type CertInstallSlot = Arc<Mutex<Option<Result<(), String>>>>;
+type CertInstallSlot = Arc<Mutex<Option<Result<bool, String>>>>;
 
 impl Notice {
     fn ok(text: impl Into<String>) -> Self {
@@ -133,6 +135,39 @@ impl Notice {
             kind: NoticeKind::Error,
         }
     }
+}
+
+#[cfg(windows)]
+fn verify_certutil_install(cert_path: &Path) -> Result<bool, String> {
+    let hash_output = Command::new("certutil")
+        .arg("-hashfile")
+        .arg(cert_path)
+        .arg("SHA1")
+        .output()
+        .map_err(|error| format!("无法运行 certutil -hashfile：{error}"))?;
+    if !hash_output.status.success() {
+        return Err(format!(
+            "certutil -hashfile 退出码为 {:?}",
+            hash_output.status.code()
+        ));
+    }
+    let hash_text = String::from_utf8_lossy(&hash_output.stdout);
+    let sha1 = parse_certutil_sha1(hash_text.as_ref())
+        .ok_or_else(|| "无法从 certutil -hashfile 输出解析证书 SHA-1 指纹".to_string())?;
+    let store_output = Command::new("certutil")
+        .arg("-user")
+        .arg("-store")
+        .arg("Root")
+        .output()
+        .map_err(|error| format!("无法运行 certutil -user -store Root：{error}"))?;
+    if !store_output.status.success() {
+        return Err(format!(
+            "certutil -user -store Root 退出码为 {:?}",
+            store_output.status.code()
+        ));
+    }
+    let store_text = String::from_utf8_lossy(&store_output.stdout);
+    Ok(certutil_store_contains_sha1(store_text.as_ref(), &sha1))
 }
 
 pub struct DevSidecarApp {
@@ -298,11 +333,14 @@ impl DevSidecarApp {
                         if let Some(result) = finished_cert_install {
                             this.cert_install_running = false;
                             this.notice = Some(match result {
-                                Ok(()) => Notice::info(
-                                    "certutil 已退出，但本应用仍未核验证书是否实际进入当前用户受信任根；请在系统证书管理器中核对“DevSidecar Rust Local Root CA”后再重启浏览器。",
+                                Ok(true) => Notice::ok(
+                                    "certutil 已正常退出，且已通过 SHA-1 指纹在当前用户 Root 证书存储列表中核验到该根证书。请重启浏览器后使用；如系统策略仍不信任，请在系统证书管理器中复查。",
+                                ),
+                                Ok(false) => Notice::warning(
+                                    "certutil 已退出，但未在当前用户 Root 证书存储列表中核验到该证书指纹，安装可能未生效。请在系统证书管理器中检查或手动导入证书。",
                                 ),
                                 Err(error) => Notice::error(format!(
-                                    "证书安装流程未确认成功：{error}。请在系统证书管理器中检查或手动导入证书"
+                                    "证书安装流程或 store 核验失败：{error}。请在系统证书管理器中检查或手动导入证书"
                                 )),
                             });
                         }
@@ -1811,6 +1849,7 @@ impl DevSidecarApp {
             {
                 Ok(mut child) => {
                     let slot = self.cert_install_slot.clone();
+                    let verify_path = cert_path.clone();
                     let waited = std::thread::Builder::new()
                         .name("ds-certutil".to_string())
                         .spawn(move || {
@@ -1839,6 +1878,10 @@ impl DevSidecarApp {
                                     }
                                 }
                             };
+                            let result = match result {
+                                Ok(()) => verify_certutil_install(&verify_path),
+                                Err(error) => Err(error),
+                            };
                             if let Ok(mut slot) = slot.lock() {
                                 *slot = Some(result);
                             }
@@ -1851,7 +1894,7 @@ impl DevSidecarApp {
                     } else {
                         self.cert_install_running = true;
                         self.notice = Some(Notice::info(
-                            "已启动 certutil 安装流程，请在系统窗口确认；本应用会等待进程退出并报告退出状态，但仍不会核验证书是否实际进入当前用户受信任根。",
+                            "已启动 certutil 安装流程，请在系统窗口确认；本应用会等待进程退出，并尝试用 SHA-1 指纹核对当前用户 Root 证书存储列表。",
                         ));
                     }
                 }

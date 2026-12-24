@@ -33,7 +33,7 @@
 - **`rewrite_host` 请求/响应头改写**：可选静态映射设置新值或删除已有头值，支持覆盖用户代理、补充自定义头或移除敏感请求头；头名/值经过 token 与 CR/LF 注入校验，Host、Content-Length、Transfer-Encoding、Connection 等帧/逐跳头不可修改，响应正文继续流式转发。
 - **WebSocket 升级穿透**：对转发路径以及按需解密的 HTTPS 请求，标准 `GET` + `Connection: Upgrade` + `Upgrade: websocket` 握手会以受控升级头发往上游；收到 `101 Switching Protocols` 后切为双向原始字节隧道，透传 WebSocket 帧、扩展协商与长连接通信。非 101 仍按普通一次性 HTTP 响应返回。可选 `server.websocket_idle_timeout_secs`（默认 `0` 关闭；`1..=3600` 秒开启）只在双向均无任何原始字节活动达到该秒数后关闭确认的 101 隧道，不解析帧、不按总寿命截断、不合成 Close 帧；开启空闲超时记 Failed/101。
 - **按需 HTTPS MITM**：只对存在启用拦截规则的主机终止 TLS，其余 `CONNECT` 保持不透明隧道，不签发叶证书。
-- **证书中心**：首次启动生成 ECDSA P-256 本地根证书；按主机签发并缓存叶证书（365 天有效，到期前 1 天续签，最多 256 个主机条目按 LRU 淘汰）；显示指纹与路径；Windows 调用 `certutil` 安装流程但不核验系统信任存储结果，其他平台只提供手动信任指引；重新生成后提示先移除旧根。
+- **证书中心**：首次启动生成 ECDSA P-256 本地根证书；按主机签发并缓存叶证书（365 天有效，到期前 1 天续签，最多 256 个主机条目按 LRU 淘汰）；显示指纹与路径；Windows 调用 `certutil` 安装流程，并在退出后用 SHA-1 指纹核对当前用户 Root 存储列表（仅列表命中，不代表系统策略或浏览器已信任），其他平台只提供手动信任指引；重新生成后提示先移除旧根。
 - **拦截动作**：`redirect`（302 镜像前缀）、`rewrite_host`（改写上游主机，可覆盖端口、SNI、是否校验上游证书）、`block`、`mock`、`pass`。
 - **本地动作静态响应头**：`redirect`、`block`、`mock` 的 `headers` 可补充经校验的 CORS/Cache-Control/Retry-After 等响应头；头名/值/重复校验严格，禁止覆盖 Content-Type、Location 及帧/逐跳/编码/升级/WebSocket 握手头，正文长度与连接头仍由响应生成器决定。
 - **静态 PAC 预览（只读）**：代理规则页可从当前启用规则生成静态 PAC JavaScript 文本并复制。PAC 按启用规则（含 `pass`）的精确 host 或 `*`/`?` 通配做 host 级保守匹配，忽略 path 粒度（可能多路由但不会漏路由）；命中返回单个 `PROXY`、未命中 `DIRECT`，无启用规则时全部 `DIRECT`；任一启用 host 为正则/无法安全转换时整个 PAC 回退为全部走 `PROXY` 并列出规则 ID。只写剪贴板，不写 Windows `AutoConfigURL`/注册表/文件、不执行脚本；系统 PAC 写入与 Overwall 未实现。
