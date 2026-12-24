@@ -179,6 +179,7 @@ cargo build --release -p ds-gpui
 - 新增配置字段必须有默认值、校验、文档（`docs/CONFIGURATION.md`）和至少一个测试。
 - 只接受当前 `CONFIG_VERSION`（1）；未知版本明确拒绝，不得静默按旧 schema 加载。
 - `ConfigStore::save` 必须先校验、备份当前完整文件到 `config.json5.bak`、写同目录临时文件并同步后重命名替换；失败不得截断原文件。UI 修改保存失败必须回滚对应内存开关/端口/规则并重载旧规则；写入失败必须返回错误，不能只更新内存状态假装保存成功。
+- 完整配置备份（`config_backup.rs`）是显式剪贴板功能：严格 JSON `dev-sidecar-gpui.config-backup` v1，含 `created_unix`、`checksum_sha256` 与完整 `Config`，≤4 MiB；必须拒绝未知嵌套字段、格式/版本/校验和/配置校验失败。不得包含 CA 私钥/证书、toolchain 快照、ownership 或流量日志。UI `config-backup-copy`/`config-backup-inspect` 只导出/预览；`config-backup-restore` 只进入待确认，须代理停止再点 `config-backup-confirm` 才内存覆盖并原子保存（已有 `.bak` 逻辑），失败回滚；`config-backup-cancel` 不改配置。恢复只写配置，不得执行系统代理/DNS/工具链/CA/开机自启副作用；`autostart` 必须保留当前值以免与真实注册表不一致，预览要提示差异。
 
 ### 6.2 规则（`rules.rs`）
 

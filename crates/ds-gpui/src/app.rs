@@ -9,17 +9,18 @@ use std::{
 };
 
 use ds_core::{
-    Action, AutostartPlan, CertificateAuthority, CheckStatus, Config, ConfigStore, DIAGNOSTIC_PORT,
-    DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage, DiagnosticStageKind, DiagnosticsOptions,
-    DnsRouter, ExitDecision, ExitGuardState, ImportFindingKind, ImportOutcome, Outcome,
-    ROUTING_TARGETS, RepairPlan, Rule, RuleAuditKind, RuleBundleMode, RuleBundlePreview, RuleSet,
-    RunningProxy, ShellFlavor, Stats, StatsSnapshot, TargetProbeReport, Tool, ToolchainManager,
-    ToolchainState, ToolchainStatus, apply_autostart, apply_decision, apply_plan,
-    autostart_registry, autostart_supported, block_after_failure, blocked_message, command_line,
-    convert_rule_text, default_home, export_rule_bundle, generate_pac_preview,
-    package_source_environment_snippet, parse_rule_bundle, plan_autostart, plan_from_finding,
-    plan_rule_bundle_apply, preview_rule_bundle, rule_templates, run_github_diagnostics_blocking,
-    run_routing_probes_blocking, system_proxy, undo_plan,
+    Action, AutostartPlan, CertificateAuthority, CheckStatus, Config, ConfigBackupPreview,
+    ConfigStore, DIAGNOSTIC_PORT, DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage,
+    DiagnosticStageKind, DiagnosticsOptions, DnsRouter, ExitDecision, ExitGuardState,
+    ImportFindingKind, ImportOutcome, Outcome, ROUTING_TARGETS, RepairPlan, Rule, RuleAuditKind,
+    RuleBundleMode, RuleBundlePreview, RuleSet, RunningProxy, ShellFlavor, Stats, StatsSnapshot,
+    TargetProbeReport, Tool, ToolchainManager, ToolchainState, ToolchainStatus, apply_autostart,
+    apply_decision, apply_plan, autostart_registry, autostart_supported, block_after_failure,
+    blocked_message, command_line, convert_rule_text, default_home, export_config_backup,
+    export_rule_bundle, generate_pac_preview, package_source_environment_snippet,
+    parse_config_backup, parse_rule_bundle, plan_autostart, plan_from_finding,
+    plan_rule_bundle_apply, preview_config_backup, preview_rule_bundle, rule_templates,
+    run_github_diagnostics_blocking, run_routing_probes_blocking, system_proxy, undo_plan,
 };
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement, PathPromptOptions, Render,
@@ -162,6 +163,10 @@ pub struct DevSidecarApp {
     /// confirmation and never reads clipboard again.
     bundle_candidate: Option<Vec<Rule>>,
     pending_bundle_apply: Option<RuleBundleMode>,
+    config_backup_preview: Option<ConfigBackupPreview>,
+    config_backup_candidate: Option<String>,
+    config_backup_error: Option<String>,
+    pending_config_restore: bool,
     /// Repair awaiting explicit user confirmation. Nothing is written before
     /// the user clicks the confirm button.
     pending_repair: Option<RepairPlan>,
@@ -324,6 +329,10 @@ impl DevSidecarApp {
             bundle_error: None,
             bundle_candidate: None,
             pending_bundle_apply: None,
+            config_backup_preview: None,
+            config_backup_candidate: None,
+            config_backup_error: None,
+            pending_config_restore: false,
             pending_repair: None,
             exit_guard: ExitGuardState::Idle,
             guard_context: GuardContext::Stop,
@@ -1386,6 +1395,150 @@ impl DevSidecarApp {
             } else {
                 ""
             }
+        )));
+        cx.notify();
+    }
+
+    /// Export the full validated config to the clipboard as checksummed JSON.
+    /// No file is written; CA keys, toolchain snapshots and ownership markers
+    /// are never included because they are not part of Config.
+    fn copy_config_backup(&mut self, cx: &mut Context<Self>) {
+        let created_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        match export_config_backup(&self.config, created_unix) {
+            Ok(text) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                self.notice = Some(Notice::warning(
+                    "完整配置备份已复制到剪贴板（含规则静态头/镜像 URL，可能敏感，请勿公开分享）。不包含 CA 私钥、工具链快照或系统代理归属记录。",
+                ));
+            }
+            Err(error) => {
+                self.notice = Some(Notice::error(format!("无法导出完整配置备份：{error:#}")));
+            }
+        }
+        cx.notify();
+    }
+
+    fn inspect_config_backup(&mut self, cx: &mut Context<Self>) {
+        let text = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        if text.is_empty() {
+            self.config_backup_preview = None;
+            self.config_backup_candidate = None;
+            self.pending_config_restore = false;
+            self.config_backup_error = Some("剪贴板为空或没有可读文本".to_string());
+            self.notice = Some(Notice::error("剪贴板为空或没有可读文本"));
+            cx.notify();
+            return;
+        }
+        match preview_config_backup(&self.config, &text) {
+            Ok(preview) => {
+                self.config_backup_error = None;
+                self.pending_config_restore = false;
+                self.notice = Some(Notice::ok(if preview.identical_to_current {
+                    "配置备份校验通过，内容与当前规则/设置一致；尚未修改配置"
+                } else {
+                    "配置备份校验通过；请查看预览后点击“恢复配置…”再确认，当前尚未修改"
+                }));
+                self.config_backup_candidate = Some(text);
+                self.config_backup_preview = Some(preview);
+            }
+            Err(error) => {
+                self.config_backup_preview = None;
+                self.config_backup_candidate = None;
+                self.pending_config_restore = false;
+                self.config_backup_error = Some(format!("{error:#}"));
+                self.notice = Some(Notice::error(format!("配置备份校验失败：{error:#}")));
+            }
+        }
+        cx.notify();
+    }
+
+    fn request_config_restore(&mut self, cx: &mut Context<Self>) {
+        if self.running.is_some() {
+            self.notice = Some(Notice::error("请先停止代理，再恢复完整配置备份"));
+            cx.notify();
+            return;
+        }
+        let Some(preview) = &self.config_backup_preview else {
+            self.notice = Some(Notice::error("请先校验剪贴板中的完整配置备份"));
+            cx.notify();
+            return;
+        };
+        self.pending_config_restore = true;
+        let autostart_note = if preview.autostart_differs {
+            "备份中的开机自启值与当前系统注册表状态不同，恢复时会保留当前值，不写注册表。"
+        } else {
+            ""
+        };
+        self.notice = Some(Notice::warning(format!(
+            "待确认恢复完整配置：将覆盖当前全部规则与 server/system_proxy/dns_routing 等设置（备份含 {} 条规则）。点击“确认恢复”前不会修改配置。只写配置，不会修改系统代理、DNS、工具链或 CA；{autostart_note}",
+            preview.rule_count
+        )));
+        cx.notify();
+    }
+
+    fn cancel_config_restore(&mut self, cx: &mut Context<Self>) {
+        self.pending_config_restore = false;
+        self.notice = Some(Notice::ok("已取消恢复完整配置，配置未修改"));
+        cx.notify();
+    }
+
+    fn confirm_config_restore(&mut self, cx: &mut Context<Self>) {
+        if self.running.is_some() {
+            self.pending_config_restore = false;
+            self.notice = Some(Notice::error("代理正在运行，已取消恢复；请先停止代理"));
+            cx.notify();
+            return;
+        }
+        let Some(text) = self.config_backup_candidate.clone() else {
+            self.pending_config_restore = false;
+            self.notice = Some(Notice::error("配置备份候选已失效，请重新校验"));
+            cx.notify();
+            return;
+        };
+        let backup = match parse_config_backup(&text) {
+            Ok(backup) => backup,
+            Err(error) => {
+                self.pending_config_restore = false;
+                self.notice = Some(Notice::error(format!(
+                    "无法恢复配置备份，未修改配置：{error:#}"
+                )));
+                cx.notify();
+                return;
+            }
+        };
+        let previous = self.config.clone();
+        // autostart mirrors the real OS Run value; this restore never writes
+        // the registry, so keep the current value rather than introducing a
+        // config/registry mismatch.
+        let mut restored = backup.config;
+        restored.autostart = previous.autostart;
+        self.config = restored;
+        if let Err(error) = self.store.save(&self.config) {
+            self.config = previous;
+            self.notice = Some(Notice::error(format!(
+                "保存恢复的配置失败，已回滚内存配置：{error:#}"
+            )));
+            cx.notify();
+            return;
+        }
+        self.dns_router.configure(&self.config.dns_routing);
+        self.pending_config_restore = false;
+        self.config_backup_preview = None;
+        self.config_backup_candidate = None;
+        self.config_backup_error = None;
+        self.bundle_report = None;
+        self.bundle_candidate = None;
+        self.pending_bundle_apply = None;
+        self.bundle_error = None;
+        self.notice = Some(Notice::ok(format!(
+            "完整配置备份已恢复（{} 条规则）；覆盖前配置已备份为 config.json5.bak。仅配置文件生效：系统代理/DNS/工具链/CA/开机自启均未改写；监听等设置下次启动生效。",
+            self.config.rules.len()
         )));
         cx.notify();
     }
@@ -3713,6 +3866,142 @@ impl DevSidecarApp {
                         }),
                     )),
             );
+        let mut backup_panel = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_5()
+            .rounded_xl()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("完整配置备份（本地剪贴板）"),
+                    )
+                    .child(pill("校验和 · 显式确认", BLUE, BLUE_SOFT)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("导出当前全部配置（规则、server、system_proxy、dns_routing、autostart 等）为带格式/版本/SHA-256 校验的严格 JSON 并复制到剪贴板。备份可能包含规则中的静态敏感头或镜像 URL，不含 CA 私钥、工具链原文快照或系统代理归属记录。恢复前先校验并预览；只有再次确认且代理已停止时才原子保存，覆盖前自动保留 config.json5.bak。恢复只写配置，不修改系统代理、DNS、工具链、CA 或注册表；备份中的 autostart 值会被忽略并保留当前系统状态。"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        button("复制完整配置备份", ButtonKind::Secondary)
+                            .id("config-backup-copy")
+                            .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| this.copy_config_backup(cx))),
+                    )
+                    .child(
+                        button("校验剪贴板配置备份", ButtonKind::Secondary)
+                            .id("config-backup-inspect")
+                            .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| this.inspect_config_backup(cx))),
+                    ),
+            );
+        if let Some(error) = &self.config_backup_error {
+            backup_panel = backup_panel.child(
+                div()
+                    .w_full()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(rgb(DANGER_SOFT))
+                    .text_xs()
+                    .text_color(rgb(DANGER))
+                    .child(format!("配置备份校验失败：{error}")),
+            );
+        }
+        if let Some(preview) = &self.config_backup_preview {
+            let short_checksum = preview.checksum_sha256.chars().take(16).collect::<String>();
+            backup_panel = backup_panel
+                .child(
+                    div()
+                        .w_full()
+                        .p_3()
+                        .rounded_lg()
+                        .bg(rgb(PANEL_ALT))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .text_xs()
+                        .text_color(rgb(TEXT_SOFT))
+                        .child(format!(
+                            "备份创建时间（Unix 秒）：{}；规则 {} 条；校验和前 16 位：{}",
+                            preview.created_unix, preview.rule_count, short_checksum
+                        ))
+                        .child(if preview.identical_to_current {
+                            "与当前规则/设置完全一致；没有必要恢复。"
+                        } else {
+                            "与当前规则/设置存在差异；请确认恢复会影响全部配置。"
+                        })
+                        .child(if preview.autostart_differs {
+                            "备份的 autostart 与当前不同：恢复时保留当前值，不写系统 Run 注册表。"
+                        } else {
+                            "autostart 保持一致或无需改写。"
+                        }),
+                )
+                .child(
+                    button("恢复配置…", ButtonKind::Secondary)
+                        .id("config-backup-restore")
+                        .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                        .on_click(cx.listener(|this, _, _, cx| this.request_config_restore(cx))),
+                );
+        }
+        if self.pending_config_restore {
+            backup_panel = backup_panel.child(
+                div()
+                    .w_full()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(rgb(WARN_SOFT))
+                    .border_1()
+                    .border_color(rgb(0x5b4625))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(rgb(WARN))
+                    .child("待确认：覆盖当前全部规则与设置（保留当前 autostart）。只写配置文件，不修改系统侧状态；覆盖前备份为 config.json5.bak。点击“确认恢复”前不会修改配置。")
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                button("确认恢复配置", ButtonKind::Primary)
+                                    .id("config-backup-confirm")
+                                    .hover(|style| style.bg(rgb(ACCENT_HOVER)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_config_restore(cx);
+                                    })),
+                            )
+                            .child(
+                                button("取消", ButtonKind::Secondary)
+                                    .id("config-backup-cancel")
+                                    .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_config_restore(cx);
+                                    })),
+                            ),
+                    ),
+            );
+        }
+        root = root.child(backup_panel);
         root.into_any_element()
     }
 
