@@ -31,6 +31,7 @@ pub struct SystemProxyOwnership {
 }
 
 impl SystemProxyOwnership {
+    #[cfg(test)]
     fn current(endpoint: &str) -> Result<Self> {
         Self::with_original(endpoint, None)
     }
@@ -175,6 +176,7 @@ fn original_for_enable(
     }
 }
 
+#[cfg(test)]
 fn enable_with_backend(
     home: &Path,
     address: &str,
