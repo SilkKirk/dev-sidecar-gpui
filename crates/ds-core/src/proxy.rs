@@ -7838,7 +7838,9 @@ mod tests {
                     body.extend_from_slice(&buffer[..read]);
                 }
                 socket
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
                     .unwrap();
                 socket.flush().unwrap();
                 bodies.push(String::from_utf8(body[..10].to_vec()).unwrap());
