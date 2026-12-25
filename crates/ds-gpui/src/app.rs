@@ -106,6 +106,12 @@ enum NoticeKind {
 
 type DnsProbeSlot = Arc<Mutex<Option<Result<Vec<TargetProbeReport>, String>>>>;
 type CertInstallSlot = Arc<Mutex<Option<Result<bool, String>>>>;
+#[derive(Debug, Clone)]
+enum CertRemovalOutcome {
+    Preview { sha1: String, present: bool },
+    Removed { verified_absent: bool },
+}
+type CertRemovalSlot = Arc<Mutex<Option<Result<CertRemovalOutcome, String>>>>;
 
 impl Notice {
     fn ok(text: impl Into<String>) -> Self {
@@ -138,7 +144,7 @@ impl Notice {
 }
 
 #[cfg(windows)]
-fn verify_certutil_install(cert_path: &Path) -> Result<bool, String> {
+fn certutil_sha1(cert_path: &Path) -> Result<String, String> {
     let hash_output = Command::new("certutil")
         .arg("-hashfile")
         .arg(cert_path)
@@ -154,6 +160,11 @@ fn verify_certutil_install(cert_path: &Path) -> Result<bool, String> {
     let hash_text = String::from_utf8_lossy(&hash_output.stdout);
     let sha1 = parse_certutil_sha1(hash_text.as_ref())
         .ok_or_else(|| "无法从 certutil -hashfile 输出解析证书 SHA-1 指纹".to_string())?;
+    Ok(sha1)
+}
+
+#[cfg(windows)]
+fn certutil_root_contains(sha1: &str) -> Result<bool, String> {
     let store_output = Command::new("certutil")
         .arg("-user")
         .arg("-store")
@@ -167,7 +178,55 @@ fn verify_certutil_install(cert_path: &Path) -> Result<bool, String> {
         ));
     }
     let store_text = String::from_utf8_lossy(&store_output.stdout);
-    Ok(certutil_store_contains_sha1(store_text.as_ref(), &sha1))
+    Ok(certutil_store_contains_sha1(store_text.as_ref(), sha1))
+}
+
+#[cfg(windows)]
+fn verify_certutil_install(cert_path: &Path) -> Result<bool, String> {
+    let sha1 = certutil_sha1(cert_path)?;
+    certutil_root_contains(&sha1)
+}
+
+#[cfg(windows)]
+fn remove_certutil_root(sha1: &str, cert_path: &Path) -> Result<bool, String> {
+    let current_sha1 = certutil_sha1(cert_path)?;
+    if current_sha1 != sha1 {
+        return Err("当前根证书指纹已变化，未执行移除；请重新准备移除".to_string());
+    }
+    if !certutil_root_contains(sha1)? {
+        return Ok(true);
+    }
+    let mut child = Command::new("certutil")
+        .arg("-user")
+        .arg("-delstore")
+        .arg("Root")
+        .arg(sha1)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|error| format!("无法启动 certutil 移除证书：{error}"))?;
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("等待 certutil 移除证书超过 300 秒，已结束该进程".to_string());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("等待 certutil 移除证书失败：{error}"));
+            }
+        }
+    };
+    if !status.success() {
+        return Err(format!("certutil 移除证书退出码为 {:?}", status.code()));
+    }
+    Ok(!certutil_root_contains(sha1)?)
 }
 
 pub struct DevSidecarApp {
@@ -193,6 +252,9 @@ pub struct DevSidecarApp {
     dns_probe_running: bool,
     cert_install_slot: CertInstallSlot,
     cert_install_running: bool,
+    cert_removal_slot: CertRemovalSlot,
+    cert_removal_running: bool,
+    pending_cert_removal: Option<String>,
     import_report: Option<ImportOutcome>,
     import_error: Option<String>,
     bundle_report: Option<RuleBundlePreview>,
@@ -274,6 +336,7 @@ impl DevSidecarApp {
         let diagnostics_slot: Arc<Mutex<Option<DiagnosticReport>>> = Arc::new(Mutex::new(None));
         let dns_probe_slot: DnsProbeSlot = Arc::new(Mutex::new(None));
         let cert_install_slot: CertInstallSlot = Arc::new(Mutex::new(None));
+        let cert_removal_slot: CertRemovalSlot = Arc::new(Mutex::new(None));
         let dns_router = Arc::new(DnsRouter::new());
         dns_router.configure(&config.dns_routing);
 
@@ -281,6 +344,7 @@ impl DevSidecarApp {
         let diagnostics_for_tick = diagnostics_slot.clone();
         let dns_probe_for_tick = dns_probe_slot.clone();
         let cert_install_for_tick = cert_install_slot.clone();
+        let cert_removal_for_tick = cert_removal_slot.clone();
         let dns_router_for_tick = dns_router.clone();
         cx.spawn(async move |this, cx| {
             loop {
@@ -297,6 +361,10 @@ impl DevSidecarApp {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .take();
                 let finished_cert_install = cert_install_for_tick
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                let finished_cert_removal = cert_removal_for_tick
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .take();
@@ -344,6 +412,45 @@ impl DevSidecarApp {
                                 )),
                             });
                         }
+                        if let Some(result) = finished_cert_removal {
+                            this.cert_removal_running = false;
+                            match result {
+                                Ok(CertRemovalOutcome::Preview { sha1, present: true }) => {
+                                    this.pending_cert_removal = Some(sha1.clone());
+                                    this.notice = Some(Notice::warning(format!(
+                                        "当前用户 Root 存储包含当前根证书指纹 {sha1}。确认移除前不会执行删除；该操作只移除当前用户信任，不删除本地证书文件。"
+                                    )));
+                                }
+                                Ok(CertRemovalOutcome::Preview { sha1, present: false }) => {
+                                    this.pending_cert_removal = None;
+                                    this.notice = Some(Notice::info(format!(
+                                        "未在当前用户 Root 存储中核验到当前根证书指纹 {sha1}，无需移除；未执行任何删除。"
+                                    )));
+                                }
+                                Ok(CertRemovalOutcome::Removed {
+                                    verified_absent: true,
+                                }) => {
+                                    this.pending_cert_removal = None;
+                                    this.notice = Some(Notice::ok(
+                                        "certutil 已退出，且当前用户 Root 存储列表已不再包含该 SHA-1 指纹。浏览器可能仍需重启或手动清除会话缓存；本地证书文件未删除。",
+                                    ));
+                                }
+                                Ok(CertRemovalOutcome::Removed {
+                                    verified_absent: false,
+                                }) => {
+                                    this.pending_cert_removal = None;
+                                    this.notice = Some(Notice::warning(
+                                        "certutil 已退出，但当前用户 Root 存储列表仍包含该指纹，移除可能未生效。请在系统证书管理器中检查或手动删除；本地证书文件未删除。",
+                                    ));
+                                }
+                                Err(error) => {
+                                    this.pending_cert_removal = None;
+                                    this.notice = Some(Notice::error(format!(
+                                        "根证书移除或核验失败：{error}。请在系统证书管理器中检查当前用户受信任根；本地证书文件未删除。"
+                                    )));
+                                }
+                            }
+                        }
                         if let Some(last) = fallback_events.last() {
                             this.notice = Some(Notice::error(format!(
                                 "优选 IP {} 连接失败，已淘汰并回退系统 DNS（{}）：{}",
@@ -383,6 +490,9 @@ impl DevSidecarApp {
             dns_probe_running: false,
             cert_install_slot,
             cert_install_running: false,
+            cert_removal_slot,
+            cert_removal_running: false,
+            pending_cert_removal: None,
             import_report: None,
             import_error: None,
             bundle_report: None,
@@ -1801,6 +1911,16 @@ impl DevSidecarApp {
             cx.notify();
             return;
         }
+        if self.cert_install_running
+            || self.cert_removal_running
+            || self.pending_cert_removal.is_some()
+        {
+            self.notice = Some(Notice::error(
+                "证书安装、移除预览或移除确认尚未结束；请先完成或取消，再重新生成根证书",
+            ));
+            cx.notify();
+            return;
+        }
         match CertificateAuthority::reset(&self.home) {
             Ok(ca) => {
                 self.ca_fingerprint = Some(ca.fingerprint());
@@ -1818,9 +1938,12 @@ impl DevSidecarApp {
     }
 
     fn install_ca(&mut self, cx: &mut Context<Self>) {
-        if self.cert_install_running {
+        if self.cert_install_running
+            || self.cert_removal_running
+            || self.pending_cert_removal.is_some()
+        {
             self.notice = Some(Notice::info(
-                "certutil 安装流程仍在等待系统窗口确认，请先完成或取消该窗口",
+                "已有证书安装或移除流程未结束（含待确认移除）；请先完成或取消该操作",
             ));
             cx.notify();
             return;
@@ -1915,6 +2038,147 @@ impl DevSidecarApp {
         }
         self.ca_fingerprint = Some(ca.fingerprint());
         self.ca_error = None;
+        cx.notify();
+    }
+
+    fn prepare_remove_ca(&mut self, cx: &mut Context<Self>) {
+        if self.cert_install_running
+            || self.cert_removal_running
+            || self.pending_cert_removal.is_some()
+        {
+            self.notice = Some(Notice::info(
+                "已有证书安装或移除流程未结束（含待确认移除）；请先完成或取消该操作",
+            ));
+            cx.notify();
+            return;
+        }
+        #[cfg(not(windows))]
+        {
+            self.notice = Some(Notice::info(
+                "自动移除信任当前仅在 Windows 当前用户 Root 存储提供；其他平台不会执行删除，请使用系统证书管理器手动处理。",
+            ));
+            cx.notify();
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let ca = match CertificateAuthority::ensure(&self.home) {
+                Ok(ca) => ca,
+                Err(error) => {
+                    self.notice = Some(Notice::error(format!("无法准备当前根证书：{error:#}")));
+                    cx.notify();
+                    return;
+                }
+            };
+            let cert_path = ca.paths().cert.clone();
+            self.ca_fingerprint = Some(ca.fingerprint());
+            let slot = self.cert_removal_slot.clone();
+            let spawned = std::thread::Builder::new()
+                .name("ds-certutil-remove-check".to_string())
+                .spawn(move || {
+                    let result: Result<CertRemovalOutcome, String> = (|| {
+                        let sha1 = certutil_sha1(&cert_path)?;
+                        let present = certutil_root_contains(&sha1)?;
+                        Ok(CertRemovalOutcome::Preview { sha1, present })
+                    })();
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(result);
+                    }
+                });
+            match spawned {
+                Ok(_) => {
+                    self.cert_removal_running = true;
+                    self.notice = Some(Notice::info(
+                        "正在计算当前根证书 SHA-1 指纹并只读检查当前用户 Root 存储列表；尚未删除任何证书。",
+                    ));
+                }
+                Err(error) => {
+                    self.notice = Some(Notice::error(format!(
+                        "无法启动根证书移除预览线程：{error}。未删除任何证书"
+                    )));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn cancel_remove_ca(&mut self, cx: &mut Context<Self>) {
+        if self.cert_removal_running {
+            self.notice = Some(Notice::info(
+                "证书移除检查或 certutil 调用正在后台等待，当前不能取消已启动的进程；请等待结果。",
+            ));
+            cx.notify();
+            return;
+        }
+        if self.pending_cert_removal.take().is_some() {
+            self.notice = Some(Notice::info("已取消根证书移除；未执行删除。"));
+        } else {
+            self.notice = Some(Notice::info("当前没有待确认的根证书移除。"));
+        }
+        cx.notify();
+    }
+
+    fn confirm_remove_ca(&mut self, cx: &mut Context<Self>) {
+        if self.cert_install_running || self.cert_removal_running {
+            self.notice = Some(Notice::info(
+                "已有证书安装或移除流程正在运行，请等待完成后再确认。",
+            ));
+            cx.notify();
+            return;
+        }
+        let Some(sha1) = self.pending_cert_removal.clone() else {
+            self.notice = Some(Notice::info(
+                "没有待确认的根证书移除；请先准备移除并核对指纹。",
+            ));
+            cx.notify();
+            return;
+        };
+        #[cfg(windows)]
+        {
+            let ca = match CertificateAuthority::ensure(&self.home) {
+                Ok(ca) => ca,
+                Err(error) => {
+                    self.notice = Some(Notice::error(format!(
+                        "无法读取当前根证书，未执行移除：{error:#}"
+                    )));
+                    cx.notify();
+                    return;
+                }
+            };
+            let cert_path = ca.paths().cert.clone();
+            let slot = self.cert_removal_slot.clone();
+            let sha1_for_thread = sha1.clone();
+            let spawned = std::thread::Builder::new()
+                .name("ds-certutil-remove".to_string())
+                .spawn(move || {
+                    let result = remove_certutil_root(&sha1_for_thread, &cert_path)
+                        .map(|verified_absent| CertRemovalOutcome::Removed { verified_absent });
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(result);
+                    }
+                });
+            match spawned {
+                Ok(_) => {
+                    self.pending_cert_removal = None;
+                    self.cert_removal_running = true;
+                    self.notice = Some(Notice::info(format!(
+                        "已确认移除指纹 {sha1}：正在后台调用 certutil 删除当前用户 Root 存储中的此证书，完成后会再次只读检查 store 列表；本地证书文件不删除。"
+                    )));
+                }
+                Err(error) => {
+                    self.notice = Some(Notice::error(format!(
+                        "无法启动根证书移除线程：{error}；待确认状态保留，未执行删除。"
+                    )));
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = sha1;
+            self.notice = Some(Notice::info(
+                "当前平台不提供自动移除信任，未执行删除；请在系统证书管理器手动处理。",
+            ));
+        }
         cx.notify();
     }
 
@@ -3609,6 +3873,12 @@ impl DevSidecarApp {
                             .on_click(cx.listener(|this, _, _, cx| this.install_ca(cx))),
                     )
                     .child(
+                        button("准备移除当前根证书信任…", ButtonKind::Secondary)
+                            .id("cert-remove-prepare")
+                            .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| this.prepare_remove_ca(cx))),
+                    )
+                    .child(
                         button("重新生成根证书", ButtonKind::Secondary)
                             .id("cert-regenerate")
                             .hover(|style| style.bg(rgb(PANEL_HOVER)))
@@ -3629,6 +3899,54 @@ impl DevSidecarApp {
                             .child("重新生成不会移除系统信任存储中的旧根证书；请先移除旧证书，再安装并信任新证书。"),
                     ),
             );
+        if let Some(sha1) = self.pending_cert_removal.clone() {
+            let mut confirm = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .p_3()
+                .rounded_lg()
+                .bg(rgb(DANGER_SOFT))
+                .border_1()
+                .border_color(rgb(DANGER))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(DANGER))
+                        .child(format!(
+                            "待确认：从当前用户 Root 存储移除指纹 {sha1}？该操作只影响当前用户信任，不删除本地证书文件。"
+                        )),
+                )
+                .child(
+                    button("确认移除当前根证书信任", ButtonKind::Danger)
+                        .id("cert-remove-confirm")
+                        .hover(|style| style.bg(rgb(0x552831)))
+                        .on_click(cx.listener(|this, _, _, cx| this.confirm_remove_ca(cx))),
+                )
+                .child(
+                    button("取消移除", ButtonKind::Secondary)
+                        .id("cert-remove-cancel")
+                        .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_remove_ca(cx))),
+                );
+            if self.cert_removal_running {
+                confirm = confirm.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child("后台 certutil 调用正在运行；等待结果后才能继续。"),
+                );
+            }
+            status_card = status_card.child(confirm);
+        } else if self.cert_removal_running {
+            status_card = status_card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("正在后台只读检查当前用户 Root 存储列表或等待 certutil 移除结果；尚未确认时会先显示待确认提示。"),
+            );
+        }
         if let Some(error) = &self.ca_error {
             status_card = status_card.child(
                 div()
