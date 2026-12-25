@@ -333,6 +333,8 @@ CI 日志是测试结果的权威来源。
 - 根目录 `Cargo.lock` 来自同一成功构建的 `cargo-lock` 产物，175,917 字节，SHA-256：`be3676e9a0a94278017c76508147636e3e633ee021cfa73ffa65965bbf67ced5`。
 - 可执行文件未做代码签名，且未在本机启动；本地下载后的运行与功能测试由用户自行完成。
 
+- **2026-12-25 · W01–W03 可信基线首轮（未发布，PR #67）**：提交 `1dfb200e4b35d1579d0f9cde660e26e60dc2c818` 的 GitHub Actions run [`51739844347`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51739844347) **全绿**：Windows job 的 fmt、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`ds-core` **219 passed / 0 failed**，其他目标 0 项）、release 构建、PE GUI 子系统/图标/版本资源校验与产物上传均成功；Ubuntu `core-portability` 的 `ds-core` clippy 与测试 **218 passed / 0 failed**（一项 Windows 条件测试不计入，Linux 只走 fake/回环）。同轮 `formatted-source`（Artifact ID `17830991463`）规范化换行后与本地 `.rs` 逐文件一致，`cargo-lock`（`17830946955`）与仓库 `Cargo.lock` 一致，无锁文件变更；Windows 可执行文件为未签名 CI 产物，未在本机运行。本轮修复跨平台断言/hash map 顺序假设，新增共享私有原子状态写入器并接入系统代理归属、CA 证书/私钥、配置/备份与工具链快照（Unix 创建即 0600；Windows 受保护 DACL；失败保留旧版），并同步当前文档/CI 说明。`macos-latest` 连续多次只排队未开始，已从必需 matrix 移除并单独记录为阻塞；真实注册表/certutil/网络服务/GUI 实机项仍未验证。
+
 ## 许可证与致谢
 
 - 本项目沿用上游 dev-sidecar 的 **MPL-2.0** 许可证，见 [LICENSE](LICENSE)。
