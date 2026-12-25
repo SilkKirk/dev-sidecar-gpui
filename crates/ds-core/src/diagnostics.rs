@@ -191,6 +191,8 @@ const DOH_PROVIDERS: [DohProvider; 5] = [
     },
 ];
 
+pub(crate) const DOH_PROVIDER_COUNT: usize = DOH_PROVIDERS.len();
+
 pub(crate) struct DohOutcome {
     pub(crate) stage: DiagnosticStage,
     pub(crate) addresses: Vec<IpAddr>,
@@ -357,49 +359,74 @@ pub(crate) async fn probe_system_dns_for(
     }
 }
 
+/// Query one fixed DoH provider by its position in [`DOH_PROVIDERS`].
+///
+/// Routing uses this to try the next provider only when the candidates from
+/// earlier providers all failed verification. Diagnostics keeps its
+/// first-success behavior through [`probe_doh_for`].
+pub(crate) async fn probe_doh_provider(
+    index: usize,
+    target: &str,
+    timeout_duration: Duration,
+) -> std::result::Result<(DiagnosticStage, Vec<IpAddr>), String> {
+    let Some(provider) = DOH_PROVIDERS.get(index) else {
+        return Err(format!("DoH 解析器索引 {index} 不在内置列表中"));
+    };
+    let started = Instant::now();
+    match timeout(timeout_duration, fetch_doh(provider, target)).await {
+        Ok(Ok(addresses)) => {
+            let detail = format!(
+                "解析器：{}（{}） · {}",
+                provider.name,
+                provider.host,
+                addresses
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            );
+            Ok((
+                DiagnosticStage::passed(
+                    DiagnosticStageKind::Doh,
+                    format!("{} 解析到 {} 个 A 记录", provider.name, addresses.len()),
+                    Some(detail),
+                    elapsed_ms(started),
+                ),
+                addresses,
+            ))
+        }
+        Ok(Err(error)) => Err(format!("{}：{error:#}", provider.name)),
+        Err(_) => Err(format!(
+            "{}：超时（{} ms）",
+            provider.name,
+            timeout_duration.as_millis()
+        )),
+    }
+}
+
+pub(crate) fn failed_doh_stage(errors: &[String], latency_ms: u64) -> DiagnosticStage {
+    DiagnosticStage::failed(
+        DiagnosticStageKind::Doh,
+        "DoH 解析失败，已尝试全部内置解析器",
+        Some(errors.join("；")),
+        Some(latency_ms),
+    )
+}
+
 pub(crate) async fn probe_doh_for(target: &str, timeout_duration: Duration) -> DohOutcome {
     let overall_started = Instant::now();
     let mut errors = Vec::new();
-    for provider in &DOH_PROVIDERS {
-        match timeout(timeout_duration, fetch_doh(provider, target)).await {
-            Ok(Ok(addresses)) => {
-                let detail = format!(
-                    "解析器：{}（{}） · {}",
-                    provider.name,
-                    provider.host,
-                    addresses
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(" · ")
-                );
-                return DohOutcome {
-                    stage: DiagnosticStage::passed(
-                        DiagnosticStageKind::Doh,
-                        format!("{} 解析到 {} 个 A 记录", provider.name, addresses.len()),
-                        Some(detail),
-                        elapsed_ms(overall_started),
-                    ),
-                    addresses,
-                };
+    for index in 0..DOH_PROVIDER_COUNT {
+        match probe_doh_provider(index, target, timeout_duration).await {
+            Ok((mut stage, addresses)) => {
+                stage.latency_ms = Some(elapsed_ms(overall_started));
+                return DohOutcome { stage, addresses };
             }
-            Ok(Err(error)) => {
-                errors.push(format!("{}：{error:#}", provider.name));
-            }
-            Err(_) => errors.push(format!(
-                "{}：超时（{} ms）",
-                provider.name,
-                timeout_duration.as_millis()
-            )),
+            Err(error) => errors.push(error),
         }
     }
     DohOutcome {
-        stage: DiagnosticStage::failed(
-            DiagnosticStageKind::Doh,
-            "DoH 解析失败，已尝试全部内置解析器",
-            Some(errors.join("；")),
-            Some(elapsed_ms(overall_started)),
-        ),
+        stage: failed_doh_stage(&errors, elapsed_ms(overall_started)),
         addresses: Vec::new(),
     }
 }

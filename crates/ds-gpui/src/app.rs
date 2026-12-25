@@ -478,8 +478,8 @@ impl DevSidecarApp {
                         }
                         if let Some(last) = fallback_events.last() {
                             this.notice = Some(Notice::error(format!(
-                                "优选 IP {} 连接失败，已淘汰并回退系统 DNS（{}）：{}",
-                                last.ip, last.target, last.reason
+                                "优选路由已回退系统 DNS（{} → {}）：{}",
+                                last.target, last.ip, last.reason
                             )));
                         }
                         cx.notify();
@@ -1028,7 +1028,9 @@ impl DevSidecarApp {
                 self.notice = Some(Notice::ok(if !enabled {
                     "自动刷新已关闭；等待中的刷新已取消".to_string()
                 } else if active {
-                    format!("自动刷新已开启：将立即测速，并每 {interval} 秒刷新缓存与已应用路由")
+                    format!(
+                        "自动刷新已开启：将立即测速，并每 {interval} 秒刷新；已应用目标被淘汰或撤下后，找到通过校验的候选会自动恢复"
+                    )
                 } else {
                     format!("自动刷新已开启；仅在启用 DNS 路由且代理运行时每 {interval} 秒执行")
                 }));
@@ -5217,7 +5219,7 @@ impl DevSidecarApp {
             ))
             .child(setting_toggle_row(
                 "自动刷新",
-                "默认关闭。仅在已启用 DNS 路由且本地代理运行时，按配置间隔刷新缓存与已应用路由；不会自动应用尚未点击过的目标，关闭开关或停止代理即取消任务。",
+                "默认关闭。仅在已启用 DNS 路由且本地代理运行时，按配置间隔刷新；对已手动应用过的目标，即使因连接失败被淘汰或测速无结果被撤下，后续找到通过 TLS 与 HTTP 校验的候选也会自动恢复。不会自动应用从未点击过的目标；关闭开关或停止代理即取消任务。",
                 snapshot.auto_refresh,
                 false,
                 "toggle-dns-auto-refresh",
@@ -5263,6 +5265,7 @@ impl DevSidecarApp {
         panel = panel.child(actions);
 
         if let Some(last) = &snapshot.last_fallback {
+            let pending_restore = self.dns_router.pending_auto_restore(&last.target);
             panel = panel.child(
                 div()
                     .p_3()
@@ -5273,8 +5276,15 @@ impl DevSidecarApp {
                     .text_xs()
                     .text_color(rgb(WARN))
                     .child(format!(
-                        "最近回退：{} 的优选 IP {} 已淘汰，后续连接使用系统 DNS。原因：{}",
-                        last.target, last.ip, last.reason
+                        "最近回退：{} 的优选 IP {} 已被淘汰，后续连接{}。原因：{}",
+                        last.target,
+                        last.ip,
+                        if pending_restore {
+                            "暂时使用系统 DNS；自动刷新找到同时通过 TLS 与 HTTP 校验的候选后会自动恢复"
+                        } else {
+                            "使用系统 DNS"
+                        },
+                        last.reason
                     )),
             );
         }
@@ -5290,6 +5300,7 @@ impl DevSidecarApp {
                 .routes
                 .iter()
                 .find(|route| route.target.as_str() == *target);
+            let pending_restore = self.dns_router.pending_auto_restore(target);
             let mut row = div()
                 .flex()
                 .flex_col()
@@ -5322,7 +5333,17 @@ impl DevSidecarApp {
                             .as_ref()
                             .is_some_and(|fallback| fallback.target.as_str() == *target)
                         {
-                            pill("已回退系统 DNS", WARN, WARN_SOFT)
+                            pill(
+                                if pending_restore {
+                                    "已回退系统 DNS · 等待自动恢复"
+                                } else {
+                                    "已回退系统 DNS"
+                                },
+                                WARN,
+                                WARN_SOFT,
+                            )
+                        } else if pending_restore {
+                            pill("等待自动刷新恢复", WARN, WARN_SOFT)
                         } else {
                             pill("系统 DNS", MUTED, PANEL_ALT)
                         }),

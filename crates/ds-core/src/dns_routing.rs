@@ -6,7 +6,7 @@
 //! applies an unexpired candidate whose TLS certificate and HTTP response were verified.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     net::{IpAddr, SocketAddr},
     sync::{Arc, RwLock},
     time::{Duration, Instant},
@@ -20,8 +20,9 @@ use tokio_rustls::TlsConnector;
 use crate::{
     config::DnsRoutingConfig,
     diagnostics::{
-        DiagnosticStage, DohOutcome, TcpCandidate, elapsed_ms, probe_doh_for, probe_system_dns_for,
-        read_http_response, select_candidates, tls_connector,
+        DOH_PROVIDER_COUNT, DiagnosticStage, TcpCandidate, elapsed_ms, failed_doh_stage,
+        probe_doh_provider, probe_system_dns_for, read_http_response, select_candidates,
+        tls_connector,
     },
 };
 
@@ -265,22 +266,112 @@ async fn verify_http_on_tls(
     }
 }
 
+/// Candidate budget shared by all DNS sources for one routing probe.
+///
+/// The first successful DoH provider keeps priority, followed by system DNS.
+/// When every candidate from those sources fails verification, leftover slots
+/// let later DoH providers contribute different addresses without ever
+/// exceeding [`MAX_ROUTING_CANDIDATES`] probes for the target.
+#[derive(Default)]
+struct CandidateBudget {
+    attempted: Vec<IpAddr>,
+}
+
+impl CandidateBudget {
+    fn is_full(&self) -> bool {
+        self.attempted.len() >= MAX_ROUTING_CANDIDATES
+    }
+
+    fn probe_next(&mut self, primary: &[IpAddr], fallback: &[IpAddr]) -> Vec<IpAddr> {
+        let remaining = MAX_ROUTING_CANDIDATES.saturating_sub(self.attempted.len());
+        if remaining == 0 {
+            return Vec::new();
+        }
+        let fresh_primary = primary
+            .iter()
+            .copied()
+            .filter(|address| !self.attempted.contains(address))
+            .collect::<Vec<_>>();
+        let fresh_fallback = fallback
+            .iter()
+            .copied()
+            .filter(|address| !self.attempted.contains(address))
+            .collect::<Vec<_>>();
+        let batch = select_candidates(&fresh_primary, &fresh_fallback, remaining);
+        self.attempted.extend(batch.iter().copied());
+        batch
+    }
+}
+
+fn merge_doh_stage(slot: &mut Option<DiagnosticStage>, stage: DiagnosticStage) {
+    let Some(existing) = slot.as_mut() else {
+        *slot = Some(stage);
+        return;
+    };
+    existing.summary.push('；');
+    existing.summary.push_str(&stage.summary);
+    existing.detail = match (existing.detail.take(), stage.detail) {
+        (Some(left), Some(right)) => Some(format!("{left}；{right}")),
+        (Some(left), None) => Some(left),
+        (None, right) => right,
+    };
+    existing.latency_ms = existing
+        .latency_ms
+        .zip(stage.latency_ms)
+        .map(|(left, right)| left.saturating_add(right));
+}
+
 /// Probe one whitelist target. The target must be one of [`ROUTING_TARGETS`].
+///
+/// Providers are consulted in the fixed regional-first order. The first
+/// successful provider plus system DNS normally settles the probe. Only when
+/// none of those candidates passes both TLS and HTTP verification, and the
+/// four-candidate budget still has room, are later DoH providers asked for
+/// different addresses. A verified candidate always stops further queries.
 pub async fn probe_target(target: &str, timeout_duration: Duration) -> Result<TargetProbeReport> {
     let canonical = canonical_routing_target(target)
         .with_context(|| format!("目标 `{target}` 不在 DNS 路由白名单内"))?;
     let started = Instant::now();
     let (system_dns, system_addresses) = probe_system_dns_for(canonical, timeout_duration).await;
-    let DohOutcome {
-        stage: doh,
-        addresses: doh_addresses,
-    } = probe_doh_for(canonical, timeout_duration).await;
-    let selected = select_candidates(&doh_addresses, &system_addresses, MAX_ROUTING_CANDIDATES);
     let connector = tls_connector().context("无法初始化 DNS 路由探测的 TLS 客户端")?;
-    let mut candidates = Vec::with_capacity(selected.len());
-    for address in selected {
-        candidates.push(probe_candidate(address, canonical, timeout_duration, &connector).await);
+    let mut budget = CandidateBudget::default();
+    let mut candidates = Vec::new();
+    let mut doh_stage = None;
+    let mut doh_errors = Vec::new();
+    let doh_started = Instant::now();
+    let mut system_considered = false;
+    for index in 0..DOH_PROVIDER_COUNT {
+        if budget.is_full() {
+            break;
+        }
+        match probe_doh_provider(index, canonical, timeout_duration).await {
+            Ok((stage, addresses)) => {
+                merge_doh_stage(&mut doh_stage, stage);
+                let system_fallback: &[IpAddr] = if system_considered {
+                    &[]
+                } else {
+                    &system_addresses
+                };
+                system_considered = true;
+                for address in budget.probe_next(&addresses, system_fallback) {
+                    candidates.push(
+                        probe_candidate(address, canonical, timeout_duration, &connector).await,
+                    );
+                }
+                if best_verified_candidate(&candidates).is_some() {
+                    break;
+                }
+            }
+            Err(error) => doh_errors.push(error),
+        }
     }
+    if !system_considered && !budget.is_full() {
+        for address in budget.probe_next(&[], &system_addresses) {
+            candidates
+                .push(probe_candidate(address, canonical, timeout_duration, &connector).await);
+        }
+    }
+    let doh = doh_stage.unwrap_or_else(|| failed_doh_stage(&doh_errors, elapsed_ms(doh_started)));
     let fastest = best_verified_candidate(&candidates)
         .map(|candidate| (candidate.address, candidate.tls_latency_ms));
     Ok(TargetProbeReport {
@@ -391,6 +482,10 @@ struct RouterState {
     config: DnsRoutingConfig,
     reports: HashMap<String, TargetProbeReport>,
     routes: HashMap<String, AppliedRoute>,
+    /// Targets the user explicitly applied and has not withdrawn. Intent
+    /// survives a single failed connection and auto-refresh withdrawals, so a
+    /// later verified candidate can restore the route without another click.
+    armed_targets: HashSet<String>,
     next_refresh: Option<Instant>,
     last_fallback: Option<RouteFallback>,
     fallback_events: VecDeque<RouteFallback>,
@@ -422,6 +517,7 @@ impl DnsRouter {
                 config: DnsRoutingConfig::default(),
                 reports: HashMap::new(),
                 routes: HashMap::new(),
+                armed_targets: HashSet::new(),
                 next_refresh: None,
                 last_fallback: None,
                 fallback_events: VecDeque::new(),
@@ -443,6 +539,8 @@ impl DnsRouter {
             state.config = config.clone();
             if !config.enabled {
                 state.routes.clear();
+                state.armed_targets.clear();
+                state.last_fallback = None;
                 state.next_refresh = None;
             } else if !config.auto_refresh {
                 state.next_refresh = None;
@@ -522,14 +620,18 @@ impl DnsRouter {
             outcome.applied.push(route);
         }
         state.routes = new_routes;
+        state.armed_targets = state.routes.keys().cloned().collect();
+        clear_recovered_fallback(&mut state);
         Ok(outcome)
     }
 
-    /// Remove all applied routes. This never touches the operating system's DNS.
+    /// Remove all applied routes and the user's apply intent. This never
+    /// touches the operating system's DNS.
     pub fn clear_routes(&self) -> usize {
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         let cleared = state.routes.len();
         state.routes.clear();
+        state.armed_targets.clear();
         state.last_fallback = None;
         cleared
     }
@@ -555,7 +657,8 @@ impl DnsRouter {
     }
 
     /// Evict a failed route and queue a visible fallback event. Returns the
-    /// event only when the failing IP is still the applied route.
+    /// event only when the failing IP is still the applied route. The target
+    /// stays armed so auto-refresh may restore it with a later verified IP.
     pub fn route_failed(&self, target: &str, ip: IpAddr, reason: &str) -> Option<RouteFallback> {
         let canonical = canonical_routing_target(target)?;
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
@@ -580,6 +683,24 @@ impl DnsRouter {
             state.fallback_events.pop_front();
         }
         Some(event)
+    }
+
+    /// Whether auto-refresh is currently expected to restore this target's
+    /// route after eviction. Requires enabled routing, auto-refresh on, and a
+    /// still-armed target with no unexpired active route.
+    pub fn pending_auto_restore(&self, target: &str) -> bool {
+        let Some(canonical) = canonical_routing_target(target) else {
+            return false;
+        };
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if !state.config.enabled || !state.config.auto_refresh {
+            return false;
+        }
+        state.armed_targets.contains(canonical)
+            && !state
+                .routes
+                .get(canonical)
+                .is_some_and(|route| !route.is_expired(Instant::now()))
     }
 
     pub fn drain_fallback_events(&self) -> Vec<RouteFallback> {
@@ -636,17 +757,20 @@ impl DnsRouter {
         })
     }
 
-    /// Apply auto-refresh reports. Existing routes whose target has no fresh
-    /// report, or whose report has no TLS+HTTP verified candidate, are removed
-    /// and reported as visible fallback events instead of keeping stale IPs.
+    /// Apply auto-refresh reports. Targets the user explicitly applied are
+    /// restored when a fresh report contains a TLS+HTTP verified candidate,
+    /// even if an earlier failure evicted the active route. Armed targets with
+    /// an active route but no fresh verified candidate are withdrawn with a
+    /// visible fallback event instead of keeping a stale IP. Targets never
+    /// applied by the user are only cached, never routed.
     fn apply_auto_reports(&self, reports: Vec<TargetProbeReport>) -> usize {
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         if !state.config.enabled || !state.config.auto_refresh {
             return 0;
         }
-        let mut candidates = Vec::with_capacity(reports.len());
-        let mut refreshed = std::collections::HashSet::new();
-        for report in reports {
+        let mut updated = 0usize;
+        let mut refreshed = HashSet::new();
+        for mut report in reports {
             let Some(canonical) = canonical_routing_target(&report.target) else {
                 continue;
             };
@@ -657,37 +781,47 @@ impl DnsRouter {
                 verified_at: report.probed_at,
             });
             refreshed.insert(canonical.to_string());
-            candidates.push((canonical.to_string(), best));
-            let mut report = report;
             report.target = canonical.to_string();
             state.reports.insert(canonical.to_string(), report);
-        }
-        let mut updated = 0usize;
-        for (target, best) in candidates {
-            let Some(existing) = state.routes.get(&target).cloned() else {
+            if !state.armed_targets.contains(canonical) {
                 continue;
-            };
-            if let Some(route) = best {
-                let changed = existing.ip != route.ip;
-                state.routes.insert(target, route);
-                if changed {
-                    updated += 1;
+            }
+            match (state.routes.get(canonical).cloned(), best) {
+                (_, Some(route)) => {
+                    let changed = state
+                        .routes
+                        .get(canonical)
+                        .is_none_or(|existing| existing.ip != route.ip);
+                    state.routes.insert(canonical.to_string(), route);
+                    if changed {
+                        updated += 1;
+                    }
+                    clear_fallback_for(&mut state, canonical);
                 }
-            } else {
-                state.routes.remove(&target);
-                push_fallback(
-                    &mut state,
-                    &target,
-                    existing.ip,
-                    "自动刷新未找到同时通过 TLS 与 HTTP 校验的候选 IP",
-                );
+                (Some(existing), None) => {
+                    state.routes.remove(canonical);
+                    push_fallback(
+                        &mut state,
+                        canonical,
+                        existing.ip,
+                        "自动刷新未找到同时通过 TLS 与 HTTP 校验的候选 IP",
+                    );
+                }
+                // Already evicted and still armed: wait for a later refresh
+                // instead of emitting the same fallback event every round.
+                (None, None) => {}
             }
         }
         let missing = state
-            .routes
+            .armed_targets
             .iter()
-            .filter(|(target, _)| !refreshed.contains(target.as_str()))
-            .map(|(target, route)| (target.clone(), route.ip))
+            .filter(|target| !refreshed.contains(target.as_str()))
+            .filter_map(|target| {
+                state
+                    .routes
+                    .get(target)
+                    .map(|route| (target.clone(), route.ip))
+            })
             .collect::<Vec<_>>();
         for (target, ip) in missing {
             state.routes.remove(&target);
@@ -698,7 +832,9 @@ impl DnsRouter {
 
     /// Auto-refresh failed before producing reports. Withdraw all applied
     /// routes so no stale IP is presented as verified, and record each removal
-    /// as a visible fallback event.
+    /// as a visible fallback event. Armed targets remain armed for a later
+    /// successful refresh; an explicit restore or disabling routing withdraws
+    /// them.
     pub fn invalidate_auto_refresh(&self, reason: &str) -> usize {
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         if !state.config.enabled || !state.config.auto_refresh {
@@ -715,6 +851,28 @@ impl DnsRouter {
             push_fallback(&mut state, target, *ip, &reason);
         }
         removed.len()
+    }
+}
+
+/// Clear the "most recent fallback" banner once the affected target has a
+/// verified active route again. The bounded event history is left untouched.
+fn clear_fallback_for(state: &mut RouterState, target: &str) {
+    if state
+        .last_fallback
+        .as_ref()
+        .is_some_and(|fallback| fallback.target == target)
+    {
+        state.last_fallback = None;
+    }
+}
+
+fn clear_recovered_fallback(state: &mut RouterState) {
+    if state
+        .last_fallback
+        .as_ref()
+        .is_some_and(|fallback| state.routes.contains_key(&fallback.target))
+    {
+        state.last_fallback = None;
     }
 }
 
@@ -843,6 +1001,77 @@ mod tests {
             ..DnsRoutingConfig::default()
         });
         router
+    }
+
+    fn ipv4(address: &str) -> IpAddr {
+        address.parse().unwrap()
+    }
+
+    #[test]
+    fn candidate_budget_backfills_from_a_later_doh_provider() {
+        let mut budget = CandidateBudget::default();
+        let first = budget.probe_next(&[ipv4("57.155.223.240")], &[ipv4("57.155.223.240")]);
+        assert_eq!(first, vec![ipv4("57.155.223.240")]);
+        assert!(!budget.is_full());
+
+        let second = budget.probe_next(&[ipv4("20.205.243.166")], &[ipv4("57.155.223.240")]);
+        assert_eq!(second, vec![ipv4("20.205.243.166")]);
+        assert!(!budget.is_full());
+        let remaining = budget.probe_next(&[ipv4("20.205.243.170"), ipv4("20.205.243.171")], &[]);
+        assert_eq!(
+            remaining,
+            vec![ipv4("20.205.243.170"), ipv4("20.205.243.171")]
+        );
+        assert!(budget.is_full());
+        assert!(budget.probe_next(&[ipv4("20.205.243.172")], &[]).is_empty());
+    }
+
+    #[test]
+    fn candidate_budget_is_ipv4_first_deduplicated_and_bounded() {
+        let mut budget = CandidateBudget::default();
+        let first = budget.probe_next(
+            &[ipv4("2606:50c0:8000::153"), ipv4("140.82.112.4")],
+            &[
+                ipv4("140.82.112.4"),
+                ipv4("140.82.113.4"),
+                ipv4("2606:50c0:8001::153"),
+            ],
+        );
+        assert_eq!(
+            first,
+            vec![
+                ipv4("140.82.112.4"),
+                ipv4("140.82.113.4"),
+                ipv4("2606:50c0:8000::153"),
+                ipv4("2606:50c0:8001::153"),
+            ]
+        );
+        assert!(budget.is_full());
+    }
+
+    #[test]
+    fn merged_doh_stage_lists_every_provider_that_supplied_candidates() {
+        let mut slot = None;
+        for (name, detail, latency) in [
+            ("阿里云公共 DNS", "阿里云地址", 12),
+            ("DNSPod DoH", "DNSPod 地址", 30),
+        ] {
+            merge_doh_stage(
+                &mut slot,
+                DiagnosticStage {
+                    kind: DiagnosticStageKind::Doh,
+                    status: CheckStatus::Passed,
+                    summary: format!("{name} 解析到 1 个 A 记录"),
+                    detail: Some(detail.to_string()),
+                    latency_ms: Some(latency),
+                },
+            );
+        }
+        let merged = slot.unwrap();
+        assert!(merged.summary.contains("阿里云公共 DNS"));
+        assert!(merged.summary.contains("DNSPod DoH"));
+        assert_eq!(merged.detail.as_deref(), Some("阿里云地址；DNSPod 地址"));
+        assert_eq!(merged.latency_ms, Some(42));
     }
 
     #[test]
@@ -998,7 +1227,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_refresh_is_due_only_when_enabled_and_only_updates_existing_routes() {
+    fn auto_refresh_is_due_only_when_enabled_and_only_updates_user_applied_routes() {
         let router = enabled_router();
         let now = Instant::now();
         assert!(router.auto_refresh_wait(now).is_none());
@@ -1071,6 +1300,242 @@ mod tests {
             ..DnsRoutingConfig::default()
         });
         assert!(router.auto_refresh_wait(now).is_none());
+        assert!(router.route_for("github.com").is_some());
+    }
+
+    #[test]
+    fn auto_refresh_restores_an_evicted_applied_route_and_clears_fallback_banner() {
+        let router = enabled_router();
+        let now = Instant::now();
+        for target in ["github.com", "api.github.com"] {
+            router
+                .record_report(report(
+                    target,
+                    vec![candidate("140.82.112.4", 5, Some(60))],
+                    now,
+                ))
+                .unwrap();
+        }
+        assert_eq!(router.apply_fastest(now).unwrap().applied.len(), 2);
+        router.configure(&DnsRoutingConfig {
+            enabled: true,
+            auto_refresh: true,
+            ..DnsRoutingConfig::default()
+        });
+        let failed_ip = ipv4("140.82.112.4");
+        let event = router
+            .route_failed("github.com", failed_ip, "上游 TLS 握手被重置")
+            .unwrap();
+        assert_eq!(event.target, "github.com");
+        assert!(router.route_for("github.com").is_none());
+        assert!(router.pending_auto_restore("github.com"));
+        assert!(!router.pending_auto_restore("api.github.com"));
+
+        // A target that was never applied must not become routed just because
+        // a refreshed report now contains a verified candidate.
+        let updated = router.apply_auto_reports(vec![
+            report(
+                "github.com",
+                vec![candidate("140.82.113.4", 4, Some(55))],
+                now,
+            ),
+            report(
+                "api.github.com",
+                vec![candidate("140.82.112.4", 5, Some(60))],
+                now,
+            ),
+            report(
+                "codeload.github.com",
+                vec![candidate("140.82.114.4", 3, Some(50))],
+                now,
+            ),
+        ]);
+        assert_eq!(updated, 1);
+        assert_eq!(
+            router.route_for("github.com").unwrap().ip,
+            ipv4("140.82.113.4")
+        );
+        assert!(router.route_for("codeload.github.com").is_none());
+        assert!(router.route_for("api.github.com").is_some());
+        assert!(!router.pending_auto_restore("github.com"));
+        assert!(!router.pending_auto_restore("codeload.github.com"));
+        assert!(router.snapshot().last_fallback.is_none());
+    }
+
+    #[test]
+    fn evicted_route_intent_survives_refresh_rounds_without_a_verified_candidate() {
+        let router = enabled_router();
+        let now = Instant::now();
+        router
+            .record_report(report(
+                "github.com",
+                vec![candidate("140.82.112.4", 5, Some(60))],
+                now,
+            ))
+            .unwrap();
+        router.apply_fastest(now).unwrap();
+        router.configure(&DnsRoutingConfig {
+            enabled: true,
+            auto_refresh: true,
+            ..DnsRoutingConfig::default()
+        });
+        router
+            .route_failed("github.com", ipv4("140.82.112.4"), "远程主机重置连接")
+            .unwrap();
+        let events_after_failure = router.drain_fallback_events();
+        assert_eq!(events_after_failure.len(), 1);
+
+        let updated = router.apply_auto_reports(vec![report(
+            "github.com",
+            vec![candidate("57.155.223.240", 3000, None)],
+            now,
+        )]);
+        assert_eq!(updated, 0);
+        assert!(router.route_for("github.com").is_none());
+        assert!(router.pending_auto_restore("github.com"));
+        assert!(router.drain_fallback_events().is_empty());
+        assert_eq!(
+            router.snapshot().last_fallback.unwrap().reason,
+            "远程主机重置连接"
+        );
+
+        let updated = router.apply_auto_reports(vec![report(
+            "github.com",
+            vec![candidate("20.205.243.166", 4, Some(70))],
+            now,
+        )]);
+        assert_eq!(updated, 1);
+        assert_eq!(
+            router.route_for("github.com").unwrap().ip,
+            ipv4("20.205.243.166")
+        );
+        assert!(router.snapshot().last_fallback.is_none());
+    }
+
+    #[test]
+    fn explicit_restore_and_disable_withdraw_intent_so_auto_refresh_cannot_reapply() {
+        let router = enabled_router();
+        let now = Instant::now();
+        router
+            .record_report(report(
+                "github.com",
+                vec![candidate("140.82.112.4", 5, Some(60))],
+                now,
+            ))
+            .unwrap();
+        router.apply_fastest(now).unwrap();
+        router.configure(&DnsRoutingConfig {
+            enabled: true,
+            auto_refresh: true,
+            ..DnsRoutingConfig::default()
+        });
+        router
+            .route_failed("github.com", ipv4("140.82.112.4"), "连接超时")
+            .unwrap();
+        assert_eq!(router.clear_routes(), 0);
+        assert!(!router.pending_auto_restore("github.com"));
+        let verified = report(
+            "github.com",
+            vec![candidate("140.82.113.4", 4, Some(55))],
+            now,
+        );
+        assert_eq!(router.apply_auto_reports(vec![verified.clone()]), 0);
+        assert!(router.route_for("github.com").is_none());
+
+        router.apply_fastest(now).unwrap();
+        assert!(router.route_for("github.com").is_some());
+        router.configure(&DnsRoutingConfig {
+            enabled: false,
+            auto_refresh: true,
+            ..DnsRoutingConfig::default()
+        });
+        router.configure(&DnsRoutingConfig {
+            enabled: true,
+            auto_refresh: true,
+            ..DnsRoutingConfig::default()
+        });
+        assert!(!router.pending_auto_restore("github.com"));
+        assert_eq!(router.apply_auto_reports(vec![verified]), 0);
+        assert!(router.route_for("github.com").is_none());
+    }
+
+    #[test]
+    fn failed_auto_refresh_keeps_applied_intent_for_the_next_successful_round() {
+        let router = enabled_router();
+        let now = Instant::now();
+        router
+            .record_report(report(
+                "github.com",
+                vec![candidate("140.82.112.4", 5, Some(60))],
+                now,
+            ))
+            .unwrap();
+        router.apply_fastest(now).unwrap();
+        router.configure(&DnsRoutingConfig {
+            enabled: true,
+            auto_refresh: true,
+            ..DnsRoutingConfig::default()
+        });
+        assert_eq!(router.invalidate_auto_refresh("探测超时"), 1);
+        assert!(router.route_for("github.com").is_none());
+        assert!(router.pending_auto_restore("github.com"));
+        assert_eq!(
+            router.apply_auto_reports(vec![report(
+                "github.com",
+                vec![candidate("140.82.113.4", 4, Some(55))],
+                now,
+            )]),
+            1
+        );
+        assert_eq!(
+            router.route_for("github.com").unwrap().ip,
+            ipv4("140.82.113.4")
+        );
+    }
+
+    #[test]
+    fn manual_reapply_replaces_intent_for_targets_without_a_verified_candidate() {
+        let router = enabled_router();
+        let now = Instant::now();
+        for target in ["github.com", "api.github.com"] {
+            router
+                .record_report(report(
+                    target,
+                    vec![candidate("140.82.112.4", 5, Some(60))],
+                    now,
+                ))
+                .unwrap();
+        }
+        assert_eq!(router.apply_fastest(now).unwrap().applied.len(), 2);
+        router
+            .record_report(report(
+                "api.github.com",
+                vec![candidate("140.82.113.4", 5, None)],
+                now,
+            ))
+            .unwrap();
+        let outcome = router.apply_fastest(now).unwrap();
+        assert_eq!(outcome.applied.len(), 1);
+        assert!(router.route_for("api.github.com").is_none());
+        router.configure(&DnsRoutingConfig {
+            enabled: true,
+            auto_refresh: true,
+            ..DnsRoutingConfig::default()
+        });
+        let updated = router.apply_auto_reports(vec![
+            report(
+                "github.com",
+                vec![candidate("140.82.112.4", 5, Some(60))],
+                now,
+            ),
+            report(
+                "api.github.com",
+                vec![candidate("140.82.113.4", 4, Some(55))],
+                now,
+            ),
+        ]);
+        assert_eq!(updated, 0);
+        assert!(router.route_for("api.github.com").is_none());
         assert!(router.route_for("github.com").is_some());
     }
 
