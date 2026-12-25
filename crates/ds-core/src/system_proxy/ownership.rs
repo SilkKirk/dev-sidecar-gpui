@@ -446,9 +446,10 @@ mod tests {
         )
         .unwrap();
 
-        let error = recoverable_ownership_with(&home, || bail!("snapshot read denied"))
-            .unwrap_err()
-            .to_string();
+        let error = format!(
+            "{:#}",
+            recoverable_ownership_with(&home, || bail!("snapshot read denied")).unwrap_err()
+        );
         assert!(error.contains("无法读取当前系统代理状态"));
         assert!(error.contains("snapshot read denied"));
         assert!(load_ownership(&home).unwrap().is_some());
