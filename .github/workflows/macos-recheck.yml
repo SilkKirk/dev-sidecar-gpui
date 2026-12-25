@@ -1,0 +1,30 @@
+name: macOS core recheck
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-core:
+    name: macOS · ds-core clippy / test
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      CACHE_ON_FAILURE: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - name: Lint portable core
+        run: cargo clippy -p ds-core --all-targets -- -D warnings
+      - name: Test portable core
+        run: cargo test -p ds-core
