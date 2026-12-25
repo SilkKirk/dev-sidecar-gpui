@@ -27,6 +27,10 @@
     "probe_timeout_ms": 3000,
     "max_concurrent_targets": 2
   },
+  "logs": {
+    "max_file_bytes": 16777216,
+    "max_archived_files": 4
+  },
   "rules": [
     {
       "id": "github-release-mirror",

@@ -304,7 +304,10 @@ impl DevSidecarApp {
             notice = Some(Notice::error(format!("配置校验失败：{error:#}")));
         });
 
-        let stats = Arc::new(Stats::new(Some(store.traffic_log_path())));
+        let stats = Arc::new(Stats::with_logging(
+            Some(store.traffic_log_path()),
+            config.logs,
+        ));
         let snapshot = stats.snapshot();
         let (ca_fingerprint, ca_error) = match CertificateAuthority::ensure(&home) {
             Ok(ca) => (Some(ca.fingerprint()), None),
@@ -3582,7 +3585,7 @@ impl DevSidecarApp {
                     .gap_4()
             .child(page_header(
                 "流量日志",
-                "最近请求来自内存环形缓冲区（最多 300 条，本页展示最近 80 条）；完整记录写入 logs/traffic.jsonl，不包含查询串、请求头与请求体。".into(),
+                "最近请求来自内存环形缓冲区（最多 300 条，本页展示最近 80 条）；完整记录写入 logs/traffic.jsonl，超过阈值自动轮转并只保留配置份数，不包含查询串、请求头与请求体。".into(),
             ))
                     .child(
                         div()
@@ -3608,6 +3611,23 @@ impl DevSidecarApp {
             );
         if let Some(notice) = self.render_notice() {
             root = root.child(notice);
+        }
+        if let Some(error) = &self.snapshot.last_log_error {
+            root = root.child(
+                div()
+                    .w_full()
+                    .p_4()
+                    .rounded_xl()
+                    .bg(rgb(WARN_SOFT))
+                    .border_1()
+                    .border_color(rgb(0x5b4625))
+                    .text_xs()
+                    .text_color(rgb(WARN))
+                    .child(format!(
+                        "流量日志写入异常（累计 {} 次失败）：{error}。代理仍继续运行，但文件持久化可能不完整；请检查日志目录权限、可用空间及轮转文件。",
+                        self.snapshot.log_write_failures
+                    )),
+            );
         }
         root = root.child(
             div()
