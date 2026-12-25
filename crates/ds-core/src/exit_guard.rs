@@ -63,8 +63,8 @@ pub fn blocked_message(reasons: &[String]) -> String {
 }
 
 /// Combine a set of owned resources and their restore results into a single
-/// recovery outcome. `restore_results` is keyed by the same resource; a
-/// missing entry means the resource was not owned and needs no action.
+/// recovery outcome. `restore_results` must contain an explicit result for
+/// every owned resource; a missing result is an unknown outcome, not success.
 pub fn evaluate_recovery(
     owned: &[OwnedResource],
     restore_results: &[(OwnedResource, Result<(), String>)],
@@ -74,13 +74,19 @@ pub fn evaluate_recovery(
     }
     let mut reasons = Vec::new();
     for resource in owned {
-        let result = restore_results
+        let Some(result) = restore_results
             .iter()
             .find(|(candidate, _)| candidate == resource)
-            .map(|(_, result)| result);
+            .map(|(_, result)| result)
+        else {
+            reasons.push(format!(
+                "{resource:?}: 恢复操作未返回结果，无法确认已恢复"
+            ));
+            continue;
+        };
         match result {
-            None | Some(Ok(())) => {}
-            Some(Err(error)) => reasons.push(format!("{:?}: {}", resource, error)),
+            Ok(()) => {}
+            Err(error) => reasons.push(format!("{resource:?}: {error}")),
         }
     }
     if reasons.is_empty() {
@@ -161,9 +167,16 @@ mod tests {
     }
 
     #[test]
-    fn missing_restore_result_is_not_a_failure() {
+    fn missing_restore_result_is_unknown_and_blocks_success() {
         let owned = [OwnedResource::SystemProxy];
-        assert_eq!(evaluate_recovery(&owned, &[]), RecoveryOutcome::Restored);
+        match evaluate_recovery(&owned, &[]) {
+            RecoveryOutcome::Failed(reasons) => {
+                assert_eq!(reasons.len(), 1);
+                assert!(reasons[0].contains("SystemProxy"));
+                assert!(reasons[0].contains("未返回结果"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]
