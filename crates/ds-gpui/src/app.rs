@@ -5618,7 +5618,7 @@ impl DevSidecarApp {
         let implemented = [
             (
                 "JSON5 配置与校验",
-                "~/.dev-sidecar/config.json5，首次启动生成默认配置，非法文件保留备份。",
+                "~/.dev-sidecar-gpui/config.json5（独立数据目录），首次启动生成默认配置，非法文件保留备份。",
             ),
             (
                 "规则引擎与安全规则",

@@ -16,7 +16,7 @@
 |---|---|---|
 | 桌面界面 | Electron + Vue | GPUI 0.3.0，原生 GPU 渲染 |
 | 代理内核 | Node.js + 第三方 MITM 库 | Rust：Tokio + rustls + rcgen + httparse |
-| 配置 | JSON5 | JSON5（沿用 `~/.dev-sidecar/config.json5`） |
+| 配置 | JSON5 | JSON5（独立 `~/.dev-sidecar-gpui/config.json5`，不读写上游目录） |
 | 默认端口 | 31181 | 31181 |
 | 运行形态 | Node/Electron 多进程 | 单个原生可执行文件 |
 | 构建 | 本地/CI 的 Node 工具链 | **只在 GitHub Actions 编译，本地不安装 Rust 工具链** |
@@ -118,7 +118,7 @@
 1. 打开 [Actions · CI](https://github.com/SilkKirk/dev-sidecar-gpui/actions/workflows/ci.yml)。
 2. 选择最近一次 `main` 分支的成功运行。
 3. 在 Artifacts 中下载 `dev-sidecar-gpui-windows-x64`，解压得到 `dev-sidecar-gpui.exe`。
-4. 运行可执行文件。首次启动会在 `%USERPROFILE%\.dev-sidecar\` 生成 `config.json5` 与 `ca/`。
+4. 运行可执行文件。首次启动会在 `%USERPROFILE%\.dev-sidecar-gpui\` 生成 `config.json5` 与 `ca/`。
 
 也可以点击 Actions 页面的 **Run workflow** 手动触发构建。仓库根目录的 `Cargo.lock` 来自成功构建上传的 `cargo-lock` 产物，已回写到源码仓库，后续 CI 使用它进行可复现的依赖解析。
 
@@ -134,7 +134,7 @@
 
 ## 配置
 
-配置文件：`%USERPROFILE%\.dev-sidecar\config.json5`（可用环境变量 `DEVSIDECAR_HOME` 覆盖数据目录）。首次启动从内置默认配置生成；之后界面修改会写回该文件，也可以手工编辑后重启应用。`server.host` 当前仅接受回环 IP；由于没有代理认证或来源白名单，`0.0.0.0`、`::` 或局域网/公网地址会在启动前被配置校验拒绝。
+配置文件：`%USERPROFILE%\.dev-sidecar-gpui\config.json5`（可用环境变量 `DEVSIDECAR_HOME` 覆盖数据目录）。默认数据目录独立于上游 Electron 版的 `~/.dev-sidecar`，本应用不读取也不写入旧目录；如需沿用旧配置，可手动复制 `config.json5` 与 `ca/`，或把 `DEVSIDECAR_HOME` 指向旧目录。首次启动从内置默认配置生成；之后界面修改会写回该文件，也可以手工编辑后重启应用。`server.host` 当前仅接受回环 IP；由于没有代理认证或来源白名单，`0.0.0.0`、`::` 或局域网/公网地址会在启动前被配置校验拒绝。
 
 最小结构：
 
