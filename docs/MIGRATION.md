@@ -42,7 +42,7 @@
 | 规则热更新 | ✅ 已实现 | 切换开关时原子替换规则表 |
 | 流量统计 / 最近请求 / JSONL 日志 | ✅ 已实现；可靠性待补 | 查询串与请求头不落盘；写失败静默、无轮转等限制见新方案 W08 |
 | 原生桌面 UI | ✅ 已实现 | 八个页面；无 Vue/WebView |
-| Windows 当前用户系统代理 | ✅ 已实现（老版本可恢复性仍有边界） | 启动自动/手动设置，停止/退出恢复；原值快照/恢复仅 fake 与静态核对，真实注册表重启仍待用户实机；读取错误、事务完整性见新方案 W04 |
+| Windows 当前用户系统代理 | ✅ 已实现（老版本可恢复性仍有边界） | 启动自动/手动设置，停止/退出恢复；原值快照/恢复仅 fake 与静态核对，真实注册表重启仍待用户实机；状态读取/解析失败已改为可观察错误，不再伪装未开启，完整事务见新方案 W04 |
 | Git / npm / pip 本地代理配置 | ✅ 已实现（工具链迁移第一增量） | 显式应用、状态检查与快照恢复；代理动作只写用户级代理键，不关闭 TLS 校验、不写环境变量或包源（包源有独立显式预设）；应用私有快照用原子私有写入，Windows ACL 已实现但真实工具配置/崩溃恢复仍见新方案 W10 |
 | npm / pip HTTPS 包源预设切换 | ✅ 已实现（工具链迁移第二增量） | 官方/npmmirror（npm）、官方/清华（pip）；显式按钮、HTTPS-only、与代理共用原文快照；仅管理 `registry`/`[global] index-url`，不清理其他范围或 extra 源；代理停止/退出只清除代理，显式包源持久保留至手动整体恢复；开发工具卡片只读脱敏展示当前文件实际源（区别于已应用快照） |
 | DoH 解析、候选 IP 延迟测速、GitHub 分层诊断 | ✅ 已实现（只读诊断） | 固定 `github.com:443`，手动触发；系统 DNS + DoH A 记录（AliDNS / DNSPod / 360 地区优先，Google / Cloudflare 国际回退）+ 最多 4 个候选 TCP 延迟 + TLS + HTTP；结果仅存内存 |
@@ -54,7 +54,7 @@
 | P2P / 共享节点 | ❌ 未迁移（当前不立项） | 上游已有受解锁门控的完整子系统；本地缺少鉴权、密钥库、滥用治理与合规评估 |
 | ECH / Cloudflare 优选路由 | ❌ 未迁移 | 依赖较新的 TLS 扩展与网络探测；DNS 扩展边界见新方案 W18 |
 | 增强/Overwall 模式、PAC | 🚧 部分迁移 | 仅静态 PAC host 级只读预览/复制；不读 gfwlist/ABP、不写系统设置、不驱动 Overwall，增强模式未迁移 |
-| macOS / Linux 自动系统代理 | 🚧 部分迁移（未实机验证） | 已有 networksetup/GNOME gsettings 命令后端与 fake runner 测试；GNOME 保存/恢复六字段但冲突检测只覆盖 mode 与 HTTP host/port，macOS 仍不保存/恢复原端点或绕过列表；命令同步阻塞且无整次取消，其他桌面未支持；核心 Ubuntu/macOS 测试不等同于真实命令验证 |
+| macOS / Linux 自动系统代理 | 🚧 部分迁移（未实机验证） | 已有 networksetup/GNOME gsettings 命令后端与 fake runner 测试；状态读取/解析失败返回错误并显示为未知，不回落关闭；GNOME 保存/恢复六字段但冲突检测只覆盖 mode 与 HTTP host/port，macOS 仍不保存/恢复原端点或绕过列表；命令同步阻塞且无整次取消，其他桌面未支持；核心 Ubuntu/macOS 测试不等同于真实命令验证 |
 | 开机自启 | ✅ 已实现（Windows 用户级，未实机验证） | 只管理 HKCU Run 的 `DevSidecarGPUI` 显式开关；非 Windows、托盘与登录后自动启代理未实现 |
 | 托盘、自动更新、安装包签名 | ❌ 未迁移 | 当前产物为单个未签名 `.exe`；Windows 用户级开机自启见上一行 |
 | HTTP/2、HTTP/3 | ❌ 未实现（RFC 4.5 预研完成，暂缓实现） | CONNECT 不透明 TCP 隧道可承载客户端到目标的 h2（不解析）；h3 为 QUIC/UDP，不能由当前 TCP CONNECT 承载。MITM 内层只解析 HTTP/1.1；未引入 h2/hyper/quinn，未广告 ALPN h2/h3。详见 `docs/RFC-4.5-HTTP2-HTTP3.md` |

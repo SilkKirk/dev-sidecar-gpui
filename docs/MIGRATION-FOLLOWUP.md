@@ -185,3 +185,10 @@
 - W01：修正 `is_supported` 断言和测试对 hash map 顺序的依赖，加入 Ubuntu `ds-core` 门禁；GPUI 仍只在 Windows 构建，真实系统命令仍只在用户实机执行。
 - W03：新增共享私有原子写入器，接入系统代理归属、CA 证书/私钥、配置/备份、工具链快照。Unix 创建即 0600；Windows 写入敏感内容前设置仅当前对象所有者与 LocalSystem 的受保护 DACL；临时文件同步后替换，失败保留旧文件并清理临时文件。新增失败注入、并发保存、CA 回滚与 Unix 权限测试；真实另一个本机用户访问拒绝与 CA 两文件之间的崩溃事务未实机验证，快照加密仍未实现。
 - W02：README、AGENTS、MIGRATION、SECURITY、CONFIGURATION、本台账与[剩余方案](REMAINING-MIGRATION-PLAN.md)已同步当前事实与未验证边界。该实现尚未发布，`v0.7.0` exe 不包含这些改动。
+
+## 13. 2026-12-25 W04 首步：系统代理状态可观察化
+
+- PR [#69](https://github.com/SilkKirk/dev-sidecar-gpui/pull/69)（待合并）把 `system_proxy::status()` 改为 `Result<SystemProxyStatus>`。Windows 仅把明确的 NotFound 当缺失，其余注册表读取错误上抛；GNOME host/port 解析错误上抛；macOS `networksetup` 的 Enabled/Server/Port 缺失、非法值或已启用 Port 0 返回错误。不支持平台仍为 `Ok(supported=false)`，不与支持后端读取失败混同。
+- 归属记录、启动认领、启用失败后的清理、禁用恢复均以类型化结果判断：状态未知时保留归属记录并报告“无法确认”，不再把未知当关闭/非归属。UI 显示“状态未知/归属记录待确认”及可操作提示，不显示“未开启”。
+- 分支提交 `c174cab8dccaad3064b96a6d198d20428bb857c0` 的 run [`51744488591`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51744488591) 全绿：Windows `ds-core` 223 passed（新增 4 项；其他目标 0），Ubuntu portable core 222 passed；release/PE/图标/版本/上传成功。`formatted-source`（`17832531488`）与源码一致，`cargo-lock`（`17832970440`）与仓库一致。
+- 边界：W04 尚未完成完整原字段冲突比较、持久补偿日志、macOS 逐服务原值快照、Windows 写入顺序与 GPUI 异步化/取消；本轮也不包含真实系统代理实机验证。

@@ -45,7 +45,7 @@ certutil -user -delstore Root "<证书的 SHA-1 指纹或序列号>"
 
 ## 系统代理恢复
 
-Windows 上应用通过 HKCU `Internet Settings` 写入 `ProxyEnable`、`ProxyServer`、`ProxyOverride` 并调用 WinINet 通知。`auto_enable = true` 时启动成功会自动设置；停止代理、退出窗口时会尝试恢复。只应在应用自己设置过代理时自动恢复。应用在修改前会把当前写入的 endpoint 及 Windows 原 `ProxyEnable`/`ProxyServer`/`ProxyOverride` 值记录到本机 `<数据目录>/system_proxy/ownership.json`；原值可能包含用户此前手工配置的代理地址，应按本机私密数据处理。启用中途失败会尝试恢复原值，恢复成功才清除标记；正常关闭时仅当系统代理仍启用且服务器等于记录 endpoint 才恢复原三值，当前指向其他代理或记录损坏时拒绝覆盖并保留快照。空 `bypass` 会删除 `ProxyOverride`，避免旧绕过项残留。旧版 v1 记录与 macOS 仍只关闭为直连；存在完整 v2 GNOME 快照的 Linux 按下一段恢复原六字段。归属记录使用同目录私有临时文件提交，Unix 从创建起为 0600，Windows 使用受保护 DACL；替换前先完成临时文件同步，失败不删除现有记录。
+Windows 上应用通过 HKCU `Internet Settings` 写入 `ProxyEnable`、`ProxyServer`、`ProxyOverride` 并调用 WinINet 通知。`auto_enable = true` 时启动成功会自动设置；停止代理、退出窗口时会尝试恢复。只应在应用自己设置过代理时自动恢复。应用在修改前会把当前写入的 endpoint 及 Windows 原 `ProxyEnable`/`ProxyServer`/`ProxyOverride` 值记录到本机 `<数据目录>/system_proxy/ownership.json`；原值可能包含用户此前手工配置的代理地址，应按本机私密数据处理。启用中途失败会尝试恢复原值，恢复成功才清除标记；正常关闭时仅当系统代理仍启用且服务器等于记录 endpoint 才恢复原三值，当前指向其他代理或记录损坏时拒绝覆盖并保留快照。状态读取失败属于“未知”而不是“未开启”：Windows 注册表、GNOME 键或 macOS `networksetup` 输出无法读取/解析时，UI 显示状态未知，归属判断不自动放行，恢复流程拒绝在被当作关闭的前提下覆盖或清理记录。空 `bypass` 会删除 `ProxyOverride`，避免旧绕过项残留。旧版 v1 记录与 macOS 仍只关闭为直连；存在完整 v2 GNOME 快照的 Linux 按下一段恢复原六字段。归属记录使用同目录私有临时文件提交，Unix 从创建起为 0600，Windows 使用受保护 DACL；替换前先完成临时文件同步，失败不删除现有记录。
 macOS / Linux GNOME 的配置后端（阶段 5.1 首增量）仍未在目标平台实机验证：
 
 - macOS 只用参数数组调用 `networksetup`，枚举 `-listallnetworkservices` 中未禁用的服务并设置 HTTP/HTTPS 手动代理及原生绕过域列表；关闭时对全部这些服务尝试关闭代理状态，若某一命令失败会继续尝试其余服务后返回错误。此范围可能包含当前未连接但未禁用的网络服务；不请求管理员权限，系统授权限制/失败会作为错误显示。
