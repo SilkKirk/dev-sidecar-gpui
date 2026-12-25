@@ -30,8 +30,8 @@ pub use autostart::{
 };
 pub use ca::{CaPaths, CertificateAuthority, MAX_LEAF_CACHE_ENTRIES};
 pub use config::{
-    CONFIG_VERSION, Config, ConfigStore, DnsRoutingConfig, MAX_CONFIG_RULES, ServerConfig,
-    SystemProxyConfig, default_home,
+    CONFIG_VERSION, Config, ConfigStore, DnsRoutingConfig, LoggingConfig, MAX_CONFIG_RULES,
+    ServerConfig, SystemProxyConfig, default_home,
 };
 pub use config_backup::{
     CONFIG_BACKUP_FORMAT, CONFIG_BACKUP_MAX_BYTES, CONFIG_BACKUP_VERSION, ConfigBackupPreview,
