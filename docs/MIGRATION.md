@@ -11,7 +11,7 @@
 - 说明：GUI 提交 `052a695…` 中 `vendor/ds-core` gitlink 实际为 `a3aacb786a42ef87af2b903e4f6e398f22ae13ab`，与上面用于枚举功能/插件的 core 提交不同；升级核对时应分别记录子模块指针和功能对照基线。
 - `zed-industries/gpui`：`main` 分支提交 `a923622dad256b17ee2b95f64d7d847f510754cd`，crates.io 最新稳定版 `gpui 0.3.0` / `gpui_platform 0.3.0`。
 
-上游默认端口为 `31181`，用户目录为 `~/.dev-sidecar/`，本重写保持这两个约定，便于迁移配置与使用习惯。
+上游默认端口为 `31181`，本重写保持该端口约定。上游用户目录为 `~/.dev-sidecar/`；本重写改用独立的 `~/.dev-sidecar-gpui/` 默认数据目录，不读取也不写入上游目录，避免与 Electron 版的配置、证书和日志互相覆盖。需要沿用上游配置时，可手动复制 `config.json5` 与 `ca/`，或设置 `DEVSIDECAR_HOME`。
 
 ## 架构映射
 
@@ -31,7 +31,7 @@
 
 | 能力 | 状态 | 备注 |
 |---|---|---|
-| 默认配置 / 用户配置加载 | ✅ 已实现 | JSON5；沿用 `~/.dev-sidecar/config.json5` |
+| 默认配置 / 用户配置加载 | ✅ 已实现 | JSON5；独立 `~/.dev-sidecar-gpui/config.json5`（不读写上游 `~/.dev-sidecar`） |
 | 主机与路径规则匹配 | ✅ 已实现 | 精确、通配、正则；路径正则；首个启用规则 |
 | GitHub Release / archive / raw 镜像重定向 | ✅ 已实现 | 使用可替换的 `ghfast.top` 前缀 |
 | Google Fonts / AJAX / reCAPTCHA 改写 | ✅ 已实现 | 三个独立的 `rewrite_host` 规则 |
@@ -82,7 +82,7 @@
 
 > **历史规划快照（2026-12-23）**：以下阶段、版本标签、测试计数与“未实现”描述记录的是当时状态，不能作为当前完成度。当前执行以[剩余迁移与调整方案](REMAINING-MIGRATION-PLAN.md)及[后续迁移开发文档](MIGRATION-FOLLOWUP.md)的合并/CI 记录为准。
 
-> 基线（2026-12-26）：当前最近发布 **`v0.7.1`**（tag `v0.7.1`），Windows x64 未签名单文件 exe；发布说明与验证证据见 [GitHub Release v0.7.1](https://github.com/SilkKirk/dev-sidecar-gpui/releases/tag/v0.7.1) 和[后续迁移开发文档](MIGRATION-FOLLOWUP.md)。`v0.7.1` 保留 `v0.7.0` 全部能力（DNS 优选/用户态路由、响应头跨首读分块与上游池解耦、固定长度/chunked 流式请求体、WebSocket 空闲超时、PAC/规则包、macOS/Linux GNOME 命令后端等），并累积 `v0.7.0` 后合并的可靠性修复：系统代理归属与 Windows/GNOME 原值恢复、状态读取失败可见与未知值失败关闭、证书叶缓存 TTL/LRU、Windows Root 列表核验与显式移除、配置原子保存/备份显式恢复、规则包显式应用、连接/请求速率/流式并发与总墙钟/各 I/O 期限、framing 错误脱敏、日志有界轮转与健康告警、工具链跨进程锁/私有快照/崩溃事务恢复。未完成项与设计门仍以本表、[剩余迁移与调整方案](REMAINING-MIGRATION-PLAN.md)及实机记录为准；下表把“功能状态”中的 ❌ 未迁移/未实现项与剩余工程缺口继续纳入，区分当前安全约束内可实施、需设计门和当前非目标；建议版本号是滚动路线图标签，不表示 `v0.7.1` 已覆盖全部阶段。
+> 基线（2026-12-26）：当前最近发布 **`v0.7.1`**（tag `v0.7.1`），Windows x64 未签名单文件 exe；发布说明与验证证据见 [GitHub Release v0.7.1](https://github.com/SilkKirk/dev-sidecar-gpui/releases/tag/v0.7.1) 和[后续迁移开发文档](MIGRATION-FOLLOWUP.md)。`v0.7.1` 保留 `v0.7.0` 全部能力（DNS 优选/用户态路由、响应头跨首读分块与上游池解耦、固定长度/chunked 流式请求体、WebSocket 空闲超时、PAC/规则包、macOS/Linux GNOME 命令后端等），并累积 `v0.7.0` 后合并的可靠性修复：系统代理归属与 Windows/GNOME 原值恢复、状态读取失败可见与未知值失败关闭、证书叶缓存 TTL/LRU、Windows Root 列表核验与显式移除、配置原子保存/备份显式恢复、规则包显式应用、连接/请求速率/流式并发与总墙钟/各 I/O 期限、framing 错误脱敏、日志有界轮转与健康告警、工具链跨进程锁/私有快照/崩溃事务恢复。未完成项与设计门仍以本表、[剩余迁移与调整方案](REMAINING-MIGRATION-PLAN.md)及实机记录为准；下表把“功能状态”中的 ❌ 未迁移/未实现项与剩余工程缺口继续纳入，区分当前安全约束内可实施、需设计门和当前非目标；建议版本号是滚动路线图标签，不表示 `v0.7.1` 已覆盖全部阶段。`v0.7.1` 之后 `main` 将默认数据目录独立为 `~/.dev-sidecar-gpui`（不读写上游 Electron 的 `~/.dev-sidecar`）；`v0.7.1` 附件仍使用旧 `.dev-sidecar` 目录。沿用旧配置可手动复制 `config.json5` 与 `ca/`，或设置 `DEVSIDECAR_HOME`。
 
 ### 计划原则与统一验收
 
@@ -158,7 +158,7 @@
 
 ### 阶段 6：交付工程（`v1.0` 候选）
 
-- **6.1 Windows 安装包（L）**：评估并选定打包方式（如 MSIX/Inno Setup/NSIS 之一，需评估维护成本、CI 安装、卸载与用户配置保留策略），在 CI runner 上构建安装包并验证文件布局、快捷方式/卸载、用户数据位于 `%USERPROFILE%\.dev-sidecar` 不被升级覆盖；默认当前用户安装，不要求管理员。
+- **6.1 Windows 安装包（L）**：评估并选定打包方式（如 MSIX/Inno Setup/NSIS 之一，需评估维护成本、CI 安装、卸载与用户配置保留策略），在 CI runner 上构建安装包并验证文件布局、快捷方式/卸载、用户数据位于 `%USERPROFILE%\.dev-sidecar-gpui` 不被升级覆盖；默认当前用户安装，不要求管理员。
 - **6.2 代码签名（M，外部条件）**：需要有效的签名证书/密钥与 CI secrets 管理（不写仓库、不输出令牌）；CI 对产物签名并用 `signtool`/等价工具验证，Release 记录签名策略与指纹；无私钥环境继续明确“未签名”，不得把未签名描述为已签名。
 - **6.3 自动更新（L，依赖签名）**：只有在 6.2 完成后实现：HTTPS 签名更新清单、内嵌公钥验签、版本递增/回滚保护、代理运行/系统代理恢复保护下暂缓安装、用户确认后再替换；校验失败/网络失败保持旧版本并提示。更新源、隐私与失败恢复写入安全文档，不做静默后台自更新。
 - **6.4 发布与验证门**：每个版本（含 v1.0 候选）必须 main 对应 CI 全绿、附件来自同 run、记录大小与 SHA-256；实机运行由用户执行并在记录中标注未验证项。

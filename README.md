@@ -8,7 +8,7 @@
 
 > 这是一个可编译、可运行、可持续演进的**原生重写基线（MVP）**，不是对上游所有插件和平台能力的逐行等价移植。完整的迁移对照与边界见[迁移说明](docs/MIGRATION.md)。
 >
-> 下面描述的是 `main` 分支的最新源码，**最新正式发布是 `v0.7.1`**（Windows x64 未签名单文件 exe）。`v0.7.1` 累积发布 `v0.7.0` 后合并的系统代理/证书/传输/日志/工具链可靠性修复与安全边界收紧；`v0.7.0` 继续保留用于追溯。未迁移项仍以本文、迁移说明和[剩余迁移与调整方案](docs/REMAINING-MIGRATION-PLAN.md)为准。
+> 下面描述的是 `main` 分支的最新源码，**最新正式发布是 `v0.7.1`**（Windows x64 未签名单文件 exe）。`v0.7.1` 累积发布 `v0.7.0` 后合并的系统代理/证书/传输/日志/工具链可靠性修复与安全边界收紧；`v0.7.0` 继续保留用于追溯。**注意：默认数据目录独立为 `.dev-sidecar-gpui` 属于 `v0.7.1` 之后 `main` 的后续变更，现有 `v0.7.1` 附件仍使用旧的 `.dev-sidecar` 目录；升级到包含该隔离改动的新构建时请按配置参考迁移或设置 `DEVSIDECAR_HOME`。** 未迁移项仍以本文、迁移说明和[剩余迁移与调整方案](docs/REMAINING-MIGRATION-PLAN.md)为准。
 
 ## 为什么是 Rust + GPUI
 
@@ -16,7 +16,7 @@
 |---|---|---|
 | 桌面界面 | Electron + Vue | GPUI 0.3.0，原生 GPU 渲染 |
 | 代理内核 | Node.js + 第三方 MITM 库 | Rust：Tokio + rustls + rcgen + httparse |
-| 配置 | JSON5 | JSON5（沿用 `~/.dev-sidecar/config.json5`） |
+| 配置 | JSON5 | JSON5（独立 `~/.dev-sidecar-gpui/config.json5`，不读写上游目录） |
 | 默认端口 | 31181 | 31181 |
 | 运行形态 | Node/Electron 多进程 | 单个原生可执行文件 |
 | 构建 | 本地/CI 的 Node 工具链 | **只在 GitHub Actions 编译，本地不安装 Rust 工具链** |
@@ -109,7 +109,7 @@
 
 `v0.7.1` 累积发布 `v0.7.0` 后的可靠性修复，并保留 `v0.7.0` 全部功能（DNS 优选、流式请求体、WebSocket 空闲超时、PAC/规则包、macOS/Linux GNOME 命令后端等）：系统代理归属持久化与 Windows 三值/Linux GNOME 六字段原值恢复、状态读取失败可见与未知值失败关闭；证书叶缓存 TTL/LRU、Windows `certutil` 有界等待与 SHA-1 Root 列表成员核验、显式确认移除当前用户 Root、CA reset 回滚；全进程连接/请求速率/流式上传/缓冲请求体并发上限，流式传输总墙钟预算、各路径读写/响应头/本地响应/请求体总期限与 framing 错误脱敏；配置原子保存/未知版本拒绝/保存失败回滚、完整配置备份显式恢复、规则包显式合并/替换、规则审计预算可见；开机自启与退出恢复缺失结果失败关闭；流量 JSONL 有界轮转/串行写入/私有权限/健康告警；工具链跨进程锁、私有原子快照及 W10 待完成意图/原子目标替换/启动恢复。旧版本继续保留用于追溯，Windows 用户请下载 `v0.7.1`。
 
-`v0.7.1` 为累积可靠性版本，不包含每目标并发配额、不透明 CONNECT/默认 WebSocket 总寿命上限或统一剩余总预算；macOS/Linux 后端仍为 fake runner 验证、未目标平台实机验证。构建提交 `e29f6cdf40ca8f6cc5a4964e43825df86f5c27b2`（`main`，tag `v0.7.1`）的 CI run [`51815775664`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51815775664) 全绿，Windows `ds-core` 241 passed / Ubuntu portable core 242 passed；发布记录见[后续迁移开发文档](docs/MIGRATION-FOLLOWUP.md)。
+`v0.7.1` 为累积可靠性版本，不包含每目标并发配额、不透明 CONNECT/默认 WebSocket 总寿命上限或统一剩余总预算；macOS/Linux 后端仍为 fake runner 验证、未目标平台实机验证。构建提交 `e29f6cdf40ca8f6cc5a4964e43825df86f5c27b2`（`main`，tag `v0.7.1`）的 CI run [`51815775664`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51815775664) 全绿，Windows `ds-core` 241 passed / Ubuntu portable core 242 passed；发布记录见[后续迁移开发文档](docs/MIGRATION-FOLLOWUP.md)。**`v0.7.1` 附件早于默认目录隔离改动，仍读写 `%USERPROFILE%\.dev-sidecar`；包含独立 `.dev-sidecar-gpui` 目录的构建尚需后续版本发布。**
 
 ## 获取构建产物
 
@@ -118,7 +118,7 @@
 1. 打开 [Actions · CI](https://github.com/SilkKirk/dev-sidecar-gpui/actions/workflows/ci.yml)。
 2. 选择最近一次 `main` 分支的成功运行。
 3. 在 Artifacts 中下载 `dev-sidecar-gpui-windows-x64`，解压得到 `dev-sidecar-gpui.exe`。
-4. 运行可执行文件。首次启动会在 `%USERPROFILE%\.dev-sidecar\` 生成 `config.json5` 与 `ca/`。
+4. 运行可执行文件。首次启动会在 `%USERPROFILE%\.dev-sidecar-gpui\` 生成 `config.json5` 与 `ca/`。
 
 也可以点击 Actions 页面的 **Run workflow** 手动触发构建。仓库根目录的 `Cargo.lock` 来自成功构建上传的 `cargo-lock` 产物，已回写到源码仓库，后续 CI 使用它进行可复现的依赖解析。
 
@@ -134,7 +134,7 @@
 
 ## 配置
 
-配置文件：`%USERPROFILE%\.dev-sidecar\config.json5`（可用环境变量 `DEVSIDECAR_HOME` 覆盖数据目录）。首次启动从内置默认配置生成；之后界面修改会写回该文件，也可以手工编辑后重启应用。`server.host` 当前仅接受回环 IP；由于没有代理认证或来源白名单，`0.0.0.0`、`::` 或局域网/公网地址会在启动前被配置校验拒绝。
+配置文件：`%USERPROFILE%\.dev-sidecar-gpui\config.json5`（可用环境变量 `DEVSIDECAR_HOME` 覆盖数据目录）。默认数据目录独立于上游 Electron 版的 `~/.dev-sidecar`，本应用不读取也不写入旧目录；如需沿用旧配置，可手动复制 `config.json5` 与 `ca/`，或把 `DEVSIDECAR_HOME` 指向旧目录。首次启动从内置默认配置生成；之后界面修改会写回该文件，也可以手工编辑后重启应用。`server.host` 当前仅接受回环 IP；由于没有代理认证或来源白名单，`0.0.0.0`、`::` 或局域网/公网地址会在启动前被配置校验拒绝。
 
 最小结构：
 
