@@ -339,6 +339,8 @@ CI 日志是测试结果的权威来源。
 
 - **2026-12-25 · W05：自启读取与退出恢复遇到未知值失败关闭（未发布，PR #71）**：分支提交 `0eb2d337052313309d8d41d5b9b3ed2f50638637` 的 GitHub Actions run [`51748037712`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51748037712) **全绿**：Windows fmt/clippy/test（`ds-core` **224 passed / 0 failed**，新增 1 项；其他目标 0 项）、release 构建、PE/图标/版本校验与上传成功；Ubuntu portable core **223 passed / 0 failed**。开机自启读取仅将 Run 项/值 NotFound 视为未设置，权限/解码错误上抛；`evaluate_recovery` 对已拥有资源缺失恢复结果判失败；GPUI 停止/重试/退出共用统一 `RecoveryOutcome`，不可读/无效工具链快照保守进入恢复流程。新增 fake 读取结果测试并更新既有缺失结果测试；`formatted-source`（`17833902674`）与源码一致，`cargo-lock`（`17832934988`）与仓库一致。真实 Run 注册表权限失败、登录启动和窗口退出交互仍需用户实机确认。
 
+- **2026-12-25 · W07 首阶段：缓冲请求体期限、错误脱敏与中继取消（未发布，PR #72）**：分支提交 `c7179c9b9ab8c45d95155dfbacc3e6a8d22d5118` 的 GitHub Actions run [`51751278607`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51751278607) **全绿**：Windows fmt/clippy/test（`ds-core` **228 passed / 0 failed**，新增 4 项；其他目标 0 项）、release 构建、PE/图标/版本校验及上传成功；Ubuntu portable core **227 passed / 0 failed**。缓冲固定长度/精确 chunked 请求体（含 100 Continue 写）由 `default_timeout_ms` 总期限包裹，停读超时返回 400/Failed 并释放额度；framing 错误只输出稳定类别/安全上限，不再回显原始 Content-Length、编码或 chunk 行。带响应头编辑的响应头收集使用 `min(default_timeout_ms,transfer_total_timeout_ms)`，超时为 504/Gateway Timeout；CONNECT 200/上游请求写与 flush/失败收尾的客户端 flush/shutdown 也有期限。WebSocket 空闲中继改 `try_join!`，任一方向错误立即取消另一方向。新增内存双工停读、哨兵不泄露、写/flush 超时与单向错误取消测试；`formatted-source`（`17834898793`）与源码一致，`cargo-lock`（`17835685897`）与仓库一致。真实外网/系统代理/GUI 与每目标配额、CONNECT/默认 WebSocket 总寿命仍未在本增量实现。
+
 ## 许可证与致谢
 
 - 本项目沿用上游 dev-sidecar 的 **MPL-2.0** 许可证，见 [LICENSE](LICENSE)。

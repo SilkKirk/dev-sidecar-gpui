@@ -499,13 +499,16 @@ async fn handle_connect(
                 return Ok(());
             }
         };
-        client
-            .write_all(
-                b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: dev-sidecar-gpui\r\n\r\n",
-            )
-            .await
-            .context("无法回复 CONNECT 200")?;
-        client.flush().await?;
+        let handshake_timeout = Duration::from_millis(state.options.timeout_ms);
+        write_and_flush_with_timeout(
+            &mut client,
+            b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: dev-sidecar-gpui\r\n\r\n",
+            handshake_timeout,
+            "回复客户端 CONNECT 200",
+        )
+        .await
+        .map_err(anyhow::Error::msg)
+        .context("无法回复 CONNECT 200")?;
 
         let acceptor = TlsAcceptor::from(server_config);
         let mut tls = match acceptor.accept(client).await {
@@ -595,11 +598,15 @@ async fn handle_connect(
     // replay bytes already exchanged through the opaque tunnel.
     let active_route_ip = state.dns_router.route_for(&host).map(|route| route.ip);
 
-    client
-        .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: dev-sidecar-gpui\r\n\r\n")
-        .await
-        .context("无法回复 CONNECT 200")?;
-    client.flush().await?;
+    write_and_flush_with_timeout(
+        &mut client,
+        b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: dev-sidecar-gpui\r\n\r\n",
+        timeout_duration,
+        "回复客户端 CONNECT 200",
+    )
+    .await
+    .map_err(anyhow::Error::msg)
+    .context("无法回复 CONNECT 200")?;
     match tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
         Ok((sent, received)) => record_traffic(
             &state.stats,
@@ -851,6 +858,34 @@ async fn open_upstream_connection_once(
     }
 }
 
+async fn write_and_flush_with_timeout<W>(
+    writer: &mut W,
+    bytes: &[u8],
+    timeout_duration: Duration,
+    label: &str,
+) -> std::result::Result<(), String>
+where
+    W: AsyncWrite + Unpin,
+{
+    let operation = async {
+        writer
+            .write_all(bytes)
+            .await
+            .map_err(|error| format!("{label}失败: {error}"))?;
+        writer
+            .flush()
+            .await
+            .map_err(|error| format!("{label}刷新失败: {error}"))
+    };
+    match timeout(timeout_duration, operation).await {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "{label}超时（{} ms 内未完成）",
+            timeout_duration.as_millis()
+        )),
+    }
+}
+
 async fn send_upstream_request(
     upstream: &mut Box<dyn IoStream>,
     outbound: &[u8],
@@ -860,27 +895,21 @@ async fn send_upstream_request(
     upstream_port: u16,
     first: &mut [u8],
 ) -> std::result::Result<usize, (String, u16, &'static str)> {
-    if let Err(error) = upstream.write_all(outbound).await {
-        return Err((format!("向上游发送请求失败: {error}"), 502, "Bad Gateway"));
+    if let Err(error) =
+        write_and_flush_with_timeout(upstream, outbound, timeout_duration, "向上游发送请求").await
+    {
+        return Err((error, 502, "Bad Gateway"));
     }
-    if let Err(error) = upstream.flush().await {
-        return Err((format!("刷新上游连接失败: {error}"), 502, "Bad Gateway"));
-    }
-    if !pending_upgrade_bytes.is_empty() {
-        if let Err(error) = upstream.write_all(pending_upgrade_bytes).await {
-            return Err((
-                format!("发送 WebSocket 升级初始数据失败: {error}"),
-                502,
-                "Bad Gateway",
-            ));
-        }
-        if let Err(error) = upstream.flush().await {
-            return Err((
-                format!("刷新 WebSocket 升级初始数据失败: {error}"),
-                502,
-                "Bad Gateway",
-            ));
-        }
+    if !pending_upgrade_bytes.is_empty()
+        && let Err(error) = write_and_flush_with_timeout(
+            upstream,
+            pending_upgrade_bytes,
+            timeout_duration,
+            "发送 WebSocket 升级初始数据",
+        )
+        .await
+    {
+        return Err((error, 502, "Bad Gateway"));
     }
     match timeout(timeout_duration, upstream.read(first)).await {
         Ok(Ok(0)) => Err(("上游返回了空响应".to_string(), 502, "Bad Gateway")),
@@ -1749,12 +1778,18 @@ where
             Vec::new(),
         )
     } else {
-        let body = match read_request_body(stream, head, rest, state.options.max_request_body_bytes)
-            .await
-        {
+        let body_timeout = Duration::from_millis(state.options.timeout_ms);
+        let body_result = read_buffered_body_with_deadline(
+            stream,
+            head,
+            rest,
+            state.options.max_request_body_bytes,
+            body_timeout,
+        )
+        .await;
+        let body = match body_result {
             Ok(body) => body,
-            Err(error) => {
-                let message = format!("{error:#}");
+            Err(message) => {
                 let _ = write_simple_response_with_timeout(
                     stream,
                     400,
@@ -2097,7 +2132,7 @@ where
         };
         match relay {
             Ok((written_bytes, upstream_clean)) => {
-                let _ = stream.flush().await;
+                let _ = timeout(timeout_duration.min(total_timeout), stream.flush()).await;
                 if upstream_clean
                     && upstream_pool_request_eligible
                     && response_allows_upstream_keep_alive(raw_head)
@@ -2215,8 +2250,8 @@ where
         };
         match relay {
             Ok((written_bytes, upstream_clean)) => {
-                let _ = stream.flush().await;
-                let _ = stream.shutdown().await;
+                let _ = timeout(timeout_duration.min(total_timeout), stream.flush()).await;
+                let _ = timeout(timeout_duration.min(total_timeout), stream.shutdown()).await;
                 if upstream_clean && response_allows_upstream_keep_alive(raw_head) {
                     state
                         .upstream_pool
@@ -2238,8 +2273,8 @@ where
                 return Ok(());
             }
             Err((written, message)) => {
-                let _ = stream.flush().await;
-                let _ = stream.shutdown().await;
+                let _ = timeout(timeout_duration.min(total_timeout), stream.flush()).await;
+                let _ = timeout(timeout_duration.min(total_timeout), stream.shutdown()).await;
                 record_traffic(
                     &state.stats,
                     &method,
@@ -2314,16 +2349,20 @@ where
             }
         }
     } else {
-        let (head, body_prefix) = match read_rewritten_response_head(
-            &mut upstream,
-            response_prefix,
-            state.options.max_header_bytes,
-            &response_header_edits,
+        let header_timeout = timeout_duration.min(total_timeout);
+        let (head, body_prefix) = match timeout(
+            header_timeout,
+            read_rewritten_response_head(
+                &mut upstream,
+                response_prefix,
+                state.options.max_header_bytes,
+                &response_header_edits,
+            ),
         )
         .await
         {
-            Ok(value) => value,
-            Err(error) => {
+            Ok(Ok(value)) => value,
+            Ok(Err(error)) => {
                 return upstream_failure(
                     stream,
                     state,
@@ -2336,6 +2375,25 @@ where
                     format!("读取或改写上游响应头失败: {error:#}"),
                     502,
                     "Bad Gateway",
+                )
+                .await;
+            }
+            Err(_) => {
+                return upstream_failure(
+                    stream,
+                    state,
+                    &method,
+                    &target.host,
+                    &log_path,
+                    &action_label,
+                    rule_id,
+                    started,
+                    format!(
+                        "读取上游响应头超时（{} ms 内未完成）",
+                        header_timeout.as_millis()
+                    ),
+                    504,
+                    "Gateway Timeout",
                 )
                 .await;
             }
@@ -2409,8 +2467,8 @@ where
             }
         }
     };
-    let _ = stream.flush().await;
-    let _ = stream.shutdown().await;
+    let _ = timeout(timeout_duration.min(total_timeout), stream.flush()).await;
+    let _ = timeout(timeout_duration.min(total_timeout), stream.shutdown()).await;
     record_traffic(
         &state.stats,
         &method,
@@ -3153,7 +3211,7 @@ where
     let (mut upstream_reader, mut upstream_writer) = tokio::io::split(upstream);
     let activity = Notify::new();
     let relay = async {
-        tokio::join!(
+        tokio::try_join!(
             copy_websocket_direction(&mut client_reader, &mut upstream_writer, &activity),
             copy_websocket_direction(&mut upstream_reader, &mut client_writer, &activity),
         )
@@ -3173,11 +3231,7 @@ where
     };
     tokio::pin!(relay);
     tokio::select! {
-        (to_upstream, to_client) = &mut relay => {
-            let sent = to_upstream?;
-            let received = to_client?;
-            Ok((sent, received))
-        }
+        result = &mut relay => result,
         message = watchdog => Err(message),
     }
 }
@@ -3705,10 +3759,7 @@ fn plan_streaming_request_body(
     } else if encodings.len() == 1 && encodings[0] == "chunked" {
         true
     } else {
-        bail!(
-            "仅支持 Transfer-Encoding: chunked（收到：{}）",
-            encodings.join(", ")
-        );
+        bail!("仅支持 Transfer-Encoding: chunked");
     };
     if chunked {
         if head
@@ -3723,7 +3774,7 @@ fn plan_streaming_request_body(
     match request_content_length(head)? {
         Some(length) if length > 0 => {
             if length > max_body {
-                bail!("请求体 {length} 字节超过上限 {max_body}");
+                bail!("请求体超过上限 {max_body} 字节");
             }
             Ok(Some(StreamingRequestBody::FixedLength(length)))
         }
@@ -3734,6 +3785,31 @@ fn plan_streaming_request_body(
 fn request_expects_continue(head: &ParsedHead) -> bool {
     head.header("expect")
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("100-continue"))
+}
+
+async fn read_buffered_body_with_deadline<S>(
+    stream: &mut S,
+    head: &ParsedHead,
+    rest: Vec<u8>,
+    max_body: usize,
+    timeout_duration: Duration,
+) -> std::result::Result<BufferedRequestBody, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    match timeout(
+        timeout_duration,
+        read_request_body(stream, head, rest, max_body),
+    )
+    .await
+    {
+        Ok(Ok(body)) => Ok(body),
+        Ok(Err(error)) => Err(format!("{error:#}")),
+        Err(_) => Err(format!(
+            "读取请求体超时（{} ms 内未完成）",
+            timeout_duration.as_millis()
+        )),
+    }
 }
 
 async fn read_request_body<S>(
@@ -3759,10 +3835,7 @@ where
     } else if encodings.len() == 1 && encodings[0] == "chunked" {
         true
     } else {
-        bail!(
-            "仅支持 Transfer-Encoding: chunked（收到：{}）",
-            encodings.join(", ")
-        );
+        bail!("仅支持 Transfer-Encoding: chunked");
     };
 
     let declared_length = if chunked {
@@ -3800,7 +3873,7 @@ where
 
     let length = declared_length.unwrap_or(0);
     if length > max_body {
-        bail!("请求体 {length} 字节超过上限 {max_body}");
+        bail!("请求体超过上限 {max_body} 字节");
     }
     let mut body = rest;
     body.truncate(length);
@@ -3833,11 +3906,11 @@ fn request_content_length(head: &ParsedHead) -> Result<Option<usize>> {
         let parsed = value
             .trim()
             .parse::<usize>()
-            .with_context(|| format!("无效的 Content-Length: {value}"))?;
+            .context("无效的 Content-Length（必须是非负十进制整数）")?;
         if let Some(previous) = length
             && previous != parsed
         {
-            bail!("冲突的 Content-Length: {previous} 与 {parsed}");
+            bail!("冲突的 Content-Length 头");
         }
         length = Some(parsed);
     }
@@ -3927,13 +4000,9 @@ where
                 .context("chunked 分块长度不是 ASCII")?
                 .trim();
             if size_text.is_empty() || !size_text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                bail!(
-                    "无效的 chunked 分块长度: {}",
-                    String::from_utf8_lossy(size_part)
-                );
+                bail!("无效的 chunked 分块长度");
             }
-            let size = usize::from_str_radix(size_text, 16)
-                .with_context(|| format!("无效的 chunked 分块长度: {size_text}"))?;
+            let size = usize::from_str_radix(size_text, 16).context("chunked 分块长度溢出")?;
             if size == 0 {
                 let mut trailer_bytes = 0usize;
                 loop {
@@ -3949,7 +4018,7 @@ where
                 break;
             }
             if size > max_body.saturating_sub(body.len()) {
-                bail!("chunked 请求体超过上限 {max_body} 字节");
+                bail!("chunked 请求体超过上限");
             }
             let needed = size.checked_add(2).context("chunked 分块长度过大")?;
             self.ensure_bytes(needed).await?;
@@ -4861,6 +4930,145 @@ mod tests {
             headers,
             http11: true,
         }
+    }
+
+    struct FailingReadStream {
+        inner: tokio::io::DuplexStream,
+    }
+
+    impl tokio::io::AsyncRead for FailingReadStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("injected read failure")))
+        }
+    }
+
+    impl tokio::io::AsyncWrite for FailingReadStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let this = self.get_mut();
+            tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(&mut this.inner), cx, buf)
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            tokio::io::AsyncWrite::poll_flush(std::pin::Pin::new(&mut this.inner), cx)
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            tokio::io::AsyncWrite::poll_shutdown(std::pin::Pin::new(&mut this.inner), cx)
+        }
+    }
+
+    #[test]
+    fn stalled_buffered_body_deadline_applies_to_fixed_and_chunked() {
+        body_test_runtime().block_on(async {
+            for (name, value, rest) in [
+                ("Content-Length", "10", Vec::new()),
+                ("Transfer-Encoding", "chunked", b"5\r\nhe".to_vec()),
+            ] {
+                let (mut client, _server) = tokio::io::duplex(32);
+                let head = request_head(&[(name, value)]);
+                let error = read_buffered_body_with_deadline(
+                    &mut client,
+                    &head,
+                    rest,
+                    1024,
+                    Duration::from_millis(40),
+                )
+                .await
+                .unwrap_err();
+                assert!(error.contains("读取请求体超时（40 ms"));
+            }
+        });
+    }
+
+    #[test]
+    fn request_framing_errors_do_not_echo_untrusted_values() {
+        body_test_runtime().block_on(async {
+            let content_length_sentinel = "SENTINEL-CL-QUERY-7f31";
+            let (mut client, _server) = tokio::io::duplex(32);
+            let head = request_head(&[("Content-Length", content_length_sentinel)]);
+            let error = read_buffered_body_with_deadline(
+                &mut client,
+                &head,
+                Vec::new(),
+                1024,
+                Duration::from_millis(100),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.contains("无效的 Content-Length"));
+            assert!(!error.contains(content_length_sentinel));
+
+            let chunk_sentinel = "SENTINEL-CHUNK-8c42";
+            let (mut client, _server) = tokio::io::duplex(32);
+            let head = request_head(&[("Transfer-Encoding", "chunked")]);
+            let error = read_buffered_body_with_deadline(
+                &mut client,
+                &head,
+                format!("{chunk_sentinel}\r\n").into_bytes(),
+                1024,
+                Duration::from_millis(100),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.contains("无效的 chunked 分块长度"));
+            assert!(!error.contains(chunk_sentinel));
+        });
+    }
+
+    #[test]
+    fn upstream_write_flush_uses_deadline() {
+        body_test_runtime().block_on(async {
+            let (mut writer, _reader) = tokio::io::duplex(1);
+            let bytes = vec![b'x'; 128];
+            let error = write_and_flush_with_timeout(
+                &mut writer,
+                &bytes,
+                Duration::from_millis(30),
+                "测试上游写入",
+            )
+            .await
+            .unwrap_err();
+            assert!(error.contains("测试上游写入超时（30 ms"));
+        });
+    }
+
+    #[test]
+    fn websocket_relay_cancels_the_other_direction_on_error() {
+        body_test_runtime().block_on(async {
+            let (_client_peer, client) = tokio::io::duplex(64);
+            let (upstream, _upstream_peer) = tokio::io::duplex(64);
+            let mut client = FailingReadStream { inner: client };
+            let mut upstream: Box<dyn IoStream> = Box::new(upstream);
+            let result = timeout(
+                Duration::from_millis(200),
+                copy_bidirectional_with_idle_timeout(
+                    &mut client,
+                    &mut upstream,
+                    Duration::from_secs(30),
+                ),
+            )
+            .await;
+            let error = result
+                .expect("relay must cancel a pending peer direction when one direction errors")
+                .unwrap_err();
+            assert!(error.contains("injected read failure"));
+        });
     }
 
     #[test]
