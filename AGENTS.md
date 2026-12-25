@@ -240,7 +240,7 @@ cargo build --release -p ds-gpui
   私钥写到 `ca/root-ca.key`（Unix 设 0600），证书为 `ca/root-ca.crt`，主题为
   `DevSidecar Rust Local Root CA`。
 - CA 材料只在数据目录和内存缓存中存在；缓存键为归一化小写主机名；相同主机在续签窗口前复用同一 rustls `ServerConfig`。叶证书缓存必须有 365 天有效期、到期前 1 天续签（可注入时钟测试）、最多 256 个主机条目并按最久未使用淘汰；淘汰不得影响已持有 `ServerConfig` 的活跃连接。
-- `CertificateAuthority::reset` 仅允许在代理停止时由 UI 调用；重新生成后界面必须警告先移除系统信任存储中的旧根。Windows 安装只可启动 `certutil` 流程，UI 必须后台等待其退出（最多 300 秒，超时结束子进程）；退出码为 0 后必须以 `certutil -hashfile <证书> SHA1` 的完整 40 位指纹核对 `certutil -user -store Root` 列表，只有精确命中才显示成功提示，未命中为警告、核验命令失败为错误；列表命中只是 store 成员检查，不得声称已验证系统策略、链构建或浏览器实际信任。其他平台只显示中性手动指引，不得用成功样式。跨平台自动安装/移除与更完整的信任验证仍需独立设计门。
+- `CertificateAuthority::reset` 仅允许在代理停止时由 UI 调用；重新生成后界面必须警告先移除系统信任存储中的旧根。Windows 安装只可启动 `certutil` 流程，UI 必须后台等待其退出（最多 300 秒，超时结束子进程）；退出码为 0 后必须以 `certutil -hashfile <证书> SHA1` 的完整 40 位指纹核对 `certutil -user -store Root` 列表，只有精确命中才显示成功提示，未命中为警告、核验命令失败为错误；列表命中只是 store 成员检查，不得声称已验证系统策略、链构建或浏览器实际信任。Windows 移除当前根证书信任必须只操作当前用户 Root：先在后台计算当前 `ca/root-ca.crt` 的 SHA-1 并只读检查 store 是否包含该完整指纹，界面显示待确认，用户显式点击确认后才调用参数数组 `certutil -user -delstore Root <40位SHA1>`；执行前再次核对当前文件指纹与待确认值一致，退出后必须重新列出 store 核验该指纹已不存在才显示成功，仍存在为警告、命令失败/超时（300 秒，kill/wait）为错误。删除只移除该指纹的当前用户信任，不删本地证书、不静默清理其他证书或旧根；正在安装/移除/有待确认移除时拒绝重新生成或发起另一证书操作。其他平台只显示中性手动指引，不得用成功样式；跨平台自动安装/移除与更完整的信任验证仍未实现。
 - 证书 PEM 的 SHA-256 前缀仅用于界面人工核对；它不是完整证书指纹替代品，不要用于安全决策。
 - rustls 使用与 rcgen 共用的 `ring` provider；相关 `#[allow(deprecated)]` 是对 ring 后量子提示的
   有意限定，升级密码库时重新评估，不要随意扩散 allow。
