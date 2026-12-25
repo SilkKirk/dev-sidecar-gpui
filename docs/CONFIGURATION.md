@@ -167,7 +167,7 @@
 | `auto_enable` | `true` | 启动代理成功后自动设置当前用户系统代理。关闭时可在“系统与设置”页手动设置。 |
 | `bypass` | `["localhost", "127.*", "10.*", "172.16.*", "192.168.*", "<local>"]` | 系统代理绕过项；Windows 用 `;` 写入 `ProxyOverride`，macOS 传给 `-setproxybypassdomains`，GNOME 仅在非空时写入 `ignore-hosts`。各平台原生绕过语法不同，Windows 风格条目不保证在其他平台生效。 |
 
-应用设置系统代理前会在 `<数据目录>/system_proxy/ownership.json` 写入归属记录，关闭或恢复成功后才删除。当前版本 2 记录 endpoint 与 Windows 上应用前的 `ProxyEnable`/`ProxyServer`/`ProxyOverride` 原值（字段不存在用 `null` 表示；可能含用户原代理地址，应按本机私密数据处理）；旧版 v1 仅含 endpoint 的记录仍可读取并走“关闭为直连”的兼容路径。启动时只有当前系统状态仍启用并指向该 endpoint 才认作可恢复遗留并提示；没有记录、记录损坏或当前值为其他代理时不会静默覆盖。Windows 启用前先读取并保存原值；若启用中途失败，会尝试恢复原值，恢复成功才清除标记，恢复失败则保留标记供重试并报告组合错误。正常关闭时，若存在原值快照且系统代理仍精确指向本应用 endpoint，则恢复原三值（空 `bypass` 时删除 `ProxyOverride`，不再残留旧绕过项）；若当前已被外部改为其他代理则拒绝覆盖并保留快照。macOS/Linux 与旧 v1 记录仍只关闭为直连，不捕获或恢复原代理设置。macOS/Linux 的真实命令执行器使用参数数组、stdin 为空、stdout/stderr 各由独立线程排空且每流最多保留 64 KiB 前缀，以 20 ms（且不超过超时/4）轮询子进程，单条命令超过 15 秒会 `kill`/`wait` 直接子进程并报告错误；超时或等待错误时输出线程不 join，因后代进程可能继承管道，不承诺终止整个进程树。命令仍同步阻塞调用线程，尚未离开 UI 线程或支持整次操作取消/跨命令共享预算。
+应用设置系统代理前会在 `<数据目录>/system_proxy/ownership.json` 写入归属记录，关闭或恢复成功后才删除。当前版本 2 记录 endpoint 与平台原值：Windows 上应用前的 `ProxyEnable`/`ProxyServer`/`ProxyOverride`（原值不存在时该字段省略，旧记录中的 `null` 仍可读取），Linux GNOME 上应用前的 `mode`、HTTP/HTTPS `host`/`port` 与 `ignore-hosts`；可能含用户原代理地址，应按本机私密数据处理。旧版 v1 仅含 endpoint 的记录仍可读取并走“关闭为直连”的兼容路径；仅含其他平台快照而不能恢复时必须报错并保留当前设置，不得猜测或清空。启动时只有当前系统状态仍启用并指向该 endpoint 才认作可恢复遗留并提示；没有记录、记录损坏或当前值为其他代理时不会静默覆盖。Windows 启用前先读取并保存原值；Linux GNOME 先读取全部六个原键并校验，任一读取/解析失败不修改。若启用中途失败，会尝试用同一平台恢复原值，恢复成功才清除标记，恢复失败则保留标记并报告组合错误。正常关闭时，若存在适用快照且系统代理仍匹配本应用 endpoint：Windows 恢复原三值（空 `bypass` 时删除 `ProxyOverride`）；Linux GNOME 依次恢复 `ignore-hosts`、HTTP/HTTPS host/port，最后恢复 mode，避免半恢复时提前激活。匹配仅依据现有状态（GNOME 主要是 mode 与 HTTP host/port），不检测外部仅改绕过列表/HTTPS 字段的情况，此限制下恢复可能覆盖该变化。macOS 与旧 v1 记录仍只关闭为直连，不捕获或恢复原代理设置。macOS/Linux 的真实命令执行器使用参数数组、stdin 为空、stdout/stderr 各由独立线程排空且每流最多保留 64 KiB 前缀，以 20 ms（且不超过超时/4）轮询子进程，单条命令超过 15 秒会 `kill`/`wait` 直接子进程并报告错误；超时或等待错误时输出线程不 join，因后代进程可能继承管道，不承诺终止整个进程树。命令仍同步阻塞调用线程，尚未离开 UI 线程或支持整次操作取消/跨命令共享预算。
 
 跨平台后端（阶段 5.1 首增量）：
 
@@ -175,7 +175,7 @@
 - **macOS** 通过参数数组调用 `networksetup -listallnetworkservices`，对每个未标 `*` 的已启用网络服务设置 HTTP/HTTPS 手动代理，`bypass` 非空时传给 `-setproxybypassdomains`；关闭时对列出的服务尝试关闭 web/secure 代理状态，个别失败继续处理其余服务后报告错误。
 - **Linux（首版仅 GNOME）** 通过参数数组调用 `gsettings`：设置 `org.gnome.system.proxy.http/https` 的 `host`/`port`，`bypass` 转成 GVariant 字符串数组写入 `org.gnome.system.proxy ignore-hosts`（仅非空时），最后写入 `mode` 为 `manual`；关闭只把 `org.gnome.system.proxy mode` 设为 `none`。需系统提供 `gsettings` 与对应 schema；非 GNOME 桌面不支持，KDE/环境变量属于后续子项。
 - 所有后端都只由现有“设为系统代理/恢复直连”按钮和自动设置开关触发，不新增配置字段；Unix 后端不调用 shell/sudo/管理员权限，只启动固定程序并传参数数组。代理地址只接受 ASCII 主机名/IP 与 1..=65535 端口（IPv6 必须方括号），绕过项去除首尾空白、拒绝控制字符且上限 128 项。
-- `bypass` 是跨平台共享字段，条目会按各平台原样传入；Windows 的 `127.*`、`<local>` 等写法在其他平台的原生匹配语义未保证，实机使用时应按平台语法检查或调整。Windows 上正常关闭会在归属仍匹配时恢复应用前保存的代理三值；macOS/Linux 仍只恢复“直连/关闭代理状态”，不保存也不还原用户原先手工配置的代理地址、端口或绕过列表。即使 Windows 也尚未提供跨平台/逐项事务日志或系统策略级核验，不能把此增量描述为完整原配置事务。
+- `bypass` 是跨平台共享字段，条目会按各平台原样传入；Windows 的 `127.*`、`<local>` 等写法在其他平台的原生匹配语义未保证，实机使用时应按平台语法检查或调整。Windows 上正常关闭会恢复应用前保存的代理三值；Linux GNOME 有完整原值快照且归属仍匹配时恢复原六字段，macOS 仍只恢复“直连/关闭代理状态”，不保存也不还原原服务端点或绕过列表。即使 Windows/Linux 也尚未提供跨平台/逐项事务日志或系统策略级核验，不能把此增量描述为完整原配置事务。
 - macOS 与 GNOME 后端只在目标平台编译真实 runner；CI 仅在 Windows 上通过 fake runner 验证参数构造、状态解析、失败处理与输入校验，**尚未在 macOS/Linux 实机验证**。macOS 修改网络服务可能受系统授权限制；`gsettings` 只覆盖当前桌面用户的 GNOME 代理设置，不会修改环境变量或系统级配置。
 
 ### `autostart`

@@ -49,9 +49,9 @@ Windows 上应用通过 HKCU `Internet Settings` 写入 `ProxyEnable`、`ProxySe
 macOS / Linux GNOME 的配置后端（阶段 5.1 首增量）仍未在目标平台实机验证：
 
 - macOS 只用参数数组调用 `networksetup`，枚举 `-listallnetworkservices` 中未禁用的服务并设置 HTTP/HTTPS 手动代理及原生绕过域列表；关闭时对全部这些服务尝试关闭代理状态，若某一命令失败会继续尝试其余服务后返回错误。此范围可能包含当前未连接但未禁用的网络服务；不请求管理员权限，系统授权限制/失败会作为错误显示。
-- Linux 首版仅调用当前用户 GNOME `gsettings` 写 `org.gnome.system.proxy` 的 `mode`、HTTP/HTTPS `host`/`port` 与非空 `ignore-hosts`；`mode=manual` 最后写入以降低部分失败激活风险，但此前已写入的端点不保证回滚。关闭只把模式设为 `none`。不修改 KDE、环境变量或系统级配置；缺少 `gsettings`/schema 时返回可操作错误。
+- Linux 首版仅调用当前用户 GNOME `gsettings` 读写 `org.gnome.system.proxy` 的 `mode`/`ignore-hosts` 与 HTTP/HTTPS `host`/`port`；`mode=manual` 最后写入以降低部分失败激活风险。启用前读取全部六个原键并校验，实际变更失败时尝试恢复原值；正常归属关闭时恢复原 `ignore-hosts`、HTTP/HTTPS host/port，最后恢复 mode。原生无快照的 `disable()` 仍只把模式设为 `none`。不修改 KDE、环境变量或系统级配置；缺少 `gsettings`/schema 时返回可操作错误。
 - 两个 Unix 后端都不经过 shell、不使用 `sudo`、不写注册表/文件，只启动固定程序并传递受校验参数。代理地址仅允许 ASCII 主机名/IP 与有效端口（IPv6 方括号）；绕过项去首尾空白并拒绝控制字符/超限，按平台原生语法传递，Windows 风格 `127.*`/`<local>` 不保证在目标平台生效。
-- 该增量不保存/恢复应用前的原生代理端点或绕过列表，也不滚动回滚已部分写入的服务；点“恢复直连”只关闭代理状态/模式。若用户此前手工配置了代理，关闭后需自行恢复；macOS 应用崩溃后可在系统设置中关闭代理，GNOME 可把代理模式切回“关闭”或禁用对应配置。真实命令执行器将 stdin 置空，用独立线程排空 stdout/stderr 并各自仅保留最多 64 KiB 前缀，20 ms（且不超过超时/4）轮询 `try_wait`，单条命令超过 15 秒会 kill/wait 直接子进程并返回错误；超时/等待错误不 join 输出线程，后代进程可能继承管道而继续存活，这不是进程树终止保证。这不等于整次多命令操作可取消或总时限，调用仍同步阻塞 UI 线程，且尚未在 macOS/Linux 实机验证。
+- macOS 不保存/恢复应用前的原生代理端点或绕过列表，也不滚动回滚已部分写入的服务；点“恢复直连”只关闭代理状态。若用户此前手工配置了代理，关闭后需自行恢复；macOS 应用崩溃后可在系统设置中关闭代理。Linux 仅当 ownership 快照保存了全部六个 GNOME 原字段且实时 enabled/server 仍匹配记录 endpoint 时尝试恢复；该匹配只依据 mode 与 HTTP host/port，不检测外部只改 HTTPS 或绕过列表的变化，恢复可能覆盖它。任一步恢复失败会返回错误并保留归属标记，但前序字段可能已部分变化，不保证自动回滚或可安全重试；用户仍应手动检查 GNOME 设置。macOS/Linux 原值保存都依赖本地 ownership 文件（可能含原代理地址），按本机私密数据处理。真实命令执行器将 stdin 置空，用独立线程排空 stdout/stderr 并各自仅保留最多 64 KiB 前缀，20 ms（且不超过超时/4）轮询 `try_wait`，单条命令超过 15 秒会 kill/wait 直接子进程并返回错误；超时/等待错误不 join 输出线程，后代进程可能继承管道而继续存活，这不是进程树终止保证。这不等于整次多命令操作可取消或总时限，调用仍同步阻塞 UI 线程，且尚未在 macOS/Linux 实机验证。
 - CI 仅用内存 fake runner 测试命令构造、解析与错误传播，不执行真实 `networksetup`/`gsettings`；真实权限、输出格式、多服务与网络生效由目标平台用户实机验证。其他 Unix 目标仍报告不支持并提示手动配置。
 
 如果应用崩溃、进程被强制结束或 Windows 在代理开启时关机，系统代理可能仍指向未监听的端口，表现为无法上网。恢复方法：
