@@ -240,3 +240,11 @@
 - 新增测试覆盖 npm/pip POSIX 精确输出、`POSIX` 标签、危险 URL 拒绝，以及单引号值转义与 `$`/反引号/`$()` 在单引号内不展开的单元测试；原有 PowerShell/cmd 精确输出和拒绝测试保持通过。测试只调用纯格式化函数，不运行真实 shell、不写真实环境。
 - 分支提交 `093e6758f69f18404bc968ed952f24632517ca18` 的 run [`51817627107`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51817627107) 全绿：Windows `ds-core` **242 passed**（新增 1 项；其他目标 0），Ubuntu portable core **243 passed**（新增 1 项）；release/PE/图标/版本资源校验与上传成功。`formatted-source`（`17860134398`）26 个 Rust 文件与本地一致，`cargo-lock`（`17860174724`）与仓库一致。
 - 边界：仅生成并复制文本；未在本机运行真实 sh/bash/zsh 或验证 GPUI 按钮/剪贴板，真实 POSIX shell 行为由用户实机确认；本增量未实现 Yarn Classic/Berry、更多预设或 Git no-proxy，也不写入持久环境变量。该增量在 `v0.7.1` 正式发布之后合并，包含于后续版本而非 `v0.7.1` 附件。
+
+## 20. 2026-12-26 W12：规则包限额与配置对齐（v0.7.1 后，未发布）
+
+- PR [#77](https://github.com/SilkKirk/dev-sidecar-gpui/pull/77) 将 `RULE_BUNDLE_MAX_RULES` 从 256 调整为引用 `crate::config::MAX_CONFIG_RULES`（1024），`RULE_BUNDLE_MAX_BYTES` 从 512 KiB 校准为 4 MiB，与完整配置备份上限一致；`dev-sidecar-gpui.rules` v1 严格 JSON 字段、导出格式、同 ID 替换、新 ID 默认停用、替换模式移除包外规则等既有语义不变。`export_rule_bundle` 在序列化后检查字节上限，超过 4 MiB 时拒绝导出，避免产生无法被 `parse_rule_bundle`/`preview_rule_bundle` 回读的文本。
+- 新增 3 项测试并扩展现有 apply 边界测试：1024 条含描述/启用状态差异的规则导出、严格解析回读、全部 ID 预览为相同且 Merge 后保持 1024 条；1025 条在导出与导入两端均以“最多允许 1024”拒绝；单条超大描述导致序列化超过 4 MiB 时导出拒绝；合法 JSON 加尾随空白到精确 4 MiB 可解析、再加 1 字节拒绝；超限合并失败后 current/incoming 未改变，1024 条配置更新同 ID 仍保持 1024 条。既有空/重复 ID、同语义别名、未知字段、v1 版本和编译校验保持通过。
+- 工具卡片规则包说明、README、AGENTS、CONFIGURATION、SECURITY 已同步为 1024 条 / 4 MiB，并明确导出序列化超限拒绝。未改动规则匹配、审计、远程信任或配置规则数量上限。
+- 分支提交 `a2dc3ebbbd7b33afe1aac83739f14140267dec64` 的 run [`51820455196`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51820455196) 全绿：Windows `ds-core` **245 passed**（新增 3 项；其他目标 0），Ubuntu portable core **246 passed**（新增 3 项）；release/PE/图标/版本资源校验与上传成功。`formatted-source`（`17860859810`）26 个 Rust 文件与本地一致，`cargo-lock`（`17862615389`）与仓库一致。开发期间首轮 run `51820064701` 的格式化产物仅 `rule_bundle.rs` 有一处排版差异，已回写为提交 `0af3460`/远端 `a2dc3eb` 后全绿。
+- 边界：4 MiB 是规则包文本上限而非配置字段上限；一个合法的 1024 条配置若因超大描述/头值序列化后超过 4 MiB，导出会被明确拒绝，不承诺任意合法配置均可装入规则包。真实大包剪贴板复制/粘贴与 GPUI 提示需用户实机验证；本增量在 `v0.7.1` 正式发布之后合并，不包含在 `v0.7.1` 附件中。

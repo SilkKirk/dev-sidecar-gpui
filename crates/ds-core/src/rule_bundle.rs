@@ -13,8 +13,12 @@ use crate::rules::{Rule, RuleSet};
 
 pub const RULE_BUNDLE_FORMAT: &str = "dev-sidecar-gpui.rules";
 pub const RULE_BUNDLE_VERSION: u32 = 1;
-pub const RULE_BUNDLE_MAX_RULES: usize = 256;
-pub const RULE_BUNDLE_MAX_BYTES: usize = 512 * 1024;
+/// Keep bundles aligned with the normal configuration rule limit so a full
+/// valid configuration can be exported and read back through the same format.
+pub const RULE_BUNDLE_MAX_RULES: usize = crate::config::MAX_CONFIG_RULES;
+/// v1 remains compact JSON; four MiB matches the full-config backup ceiling
+/// while leaving ample room for 1024 typical rules.
+pub const RULE_BUNDLE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Only fixed fields are accepted. Nested unknown fields are also rejected by
 /// comparing the input value with the serialized, known-field representation.
@@ -94,7 +98,11 @@ pub fn export_rule_bundle(rules: &[Rule]) -> Result<String> {
         version: RULE_BUNDLE_VERSION,
         rules: rules.to_vec(),
     };
-    serde_json::to_string_pretty(&bundle).context("无法序列化本地规则包")
+    let text = serde_json::to_string_pretty(&bundle).context("无法序列化本地规则包")?;
+    if text.len() > RULE_BUNDLE_MAX_BYTES {
+        bail!("规则包超过 {RULE_BUNDLE_MAX_BYTES} 字节上限，无法导出");
+    }
+    Ok(text)
 }
 
 /// Ensure every object key present in the input survives known-field
@@ -455,6 +463,81 @@ mod tests {
     }
 
     #[test]
+    fn bundle_limits_match_config_and_full_1024_rule_config_roundtrips() {
+        assert_eq!(RULE_BUNDLE_MAX_RULES, crate::config::MAX_CONFIG_RULES);
+        assert_eq!(RULE_BUNDLE_MAX_RULES, 1024);
+        assert_eq!(RULE_BUNDLE_MAX_BYTES, 4 * 1024 * 1024);
+        let rules = (0..RULE_BUNDLE_MAX_RULES)
+            .map(|index| {
+                let mut item = rule(
+                    &format!("rule-{index}"),
+                    &format!("host-{index}.example"),
+                    ".*",
+                    Action::Pass,
+                );
+                item.enabled = index % 2 == 0;
+                item.description = format!("规则说明-{index}");
+                item
+            })
+            .collect::<Vec<_>>();
+        let text = export_rule_bundle(&rules).unwrap();
+        assert!(text.len() <= RULE_BUNDLE_MAX_BYTES);
+        let parsed = parse_rule_bundle(&text).unwrap();
+        assert_eq!(parsed, rules);
+        let preview = preview_rule_bundle(&rules, &text).unwrap();
+        assert_eq!(preview.rule_count, RULE_BUNDLE_MAX_RULES);
+        assert_eq!(preview.identical_ids.len(), RULE_BUNDLE_MAX_RULES);
+        assert!(preview.changed_ids.is_empty());
+        assert!(preview.added_ids.is_empty());
+        assert!(preview.removed_ids.is_empty());
+        assert!(preview.same_semantics_ids.is_empty());
+        let planned = plan_rule_bundle_apply(&rules, &parsed, RuleBundleMode::Merge).unwrap();
+        assert_eq!(planned, rules);
+    }
+
+    #[test]
+    fn bundle_rejects_over_config_limit_and_export_over_byte_limit() {
+        let rules = (0..=RULE_BUNDLE_MAX_RULES)
+            .map(|index| {
+                rule(
+                    &format!("rule-{index}"),
+                    &format!("host-{index}.example"),
+                    ".*",
+                    Action::Pass,
+                )
+            })
+            .collect::<Vec<_>>();
+        let error = export_rule_bundle(&rules).unwrap_err();
+        assert!(error.to_string().contains("最多允许 1024"));
+        let wire = serde_json::to_string(&RuleBundleWire {
+            format: RULE_BUNDLE_FORMAT.into(),
+            version: RULE_BUNDLE_VERSION,
+            rules,
+        })
+        .unwrap();
+        let error = parse_rule_bundle(&wire).unwrap_err();
+        assert!(error.to_string().contains("最多允许 1024"));
+
+        let mut huge = rule("huge", "example.com", ".*", Action::Pass);
+        huge.description = "x".repeat(RULE_BUNDLE_MAX_BYTES);
+        let error = export_rule_bundle(&[huge]).unwrap_err();
+        assert!(error.to_string().contains("字节上限"));
+    }
+
+    #[test]
+    fn bundle_accepts_exact_byte_limit_and_rejects_one_more_byte() {
+        let rules = vec![rule("one", "example.com", ".*", Action::Pass)];
+        let valid = export_rule_bundle(&rules).unwrap();
+        let mut at_limit = valid.clone();
+        at_limit.push_str(&" ".repeat(RULE_BUNDLE_MAX_BYTES - at_limit.len()));
+        assert_eq!(at_limit.len(), RULE_BUNDLE_MAX_BYTES);
+        assert_eq!(parse_rule_bundle(&at_limit).unwrap(), rules);
+        at_limit.push(' ');
+        let error = parse_rule_bundle(&at_limit).unwrap_err();
+        assert!(error.to_string().contains("字节上限"));
+    }
+
+    #[test]
     fn bundle_apply_rejects_result_over_config_rule_limit() {
         let current = (0..crate::config::MAX_CONFIG_RULES)
             .map(|index| {
@@ -467,8 +550,22 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let incoming = vec![rule("new", "new.example", ".*", Action::Pass)];
+        let current_before = current.clone();
+        let incoming_before = incoming.clone();
         let error = plan_rule_bundle_apply(&current, &incoming, RuleBundleMode::Merge).unwrap_err();
         assert!(error.to_string().contains("超过配置上限"));
+        assert_eq!(current, current_before);
+        assert_eq!(incoming, incoming_before);
+        let mut update = current[0].clone();
+        update.name = "updated-at-limit".into();
+        let merged = plan_rule_bundle_apply(
+            &current,
+            std::slice::from_ref(&update),
+            RuleBundleMode::Merge,
+        )
+        .unwrap();
+        assert_eq!(merged.len(), crate::config::MAX_CONFIG_RULES);
+        assert_eq!(merged[0], update);
         let replaced =
             plan_rule_bundle_apply(&current, &incoming, RuleBundleMode::Replace).unwrap();
         assert_eq!(replaced.len(), 1);
