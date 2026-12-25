@@ -730,12 +730,8 @@ impl ToolchainManager {
                     .with_context(|| format!("无法读取工具配置事务记录 {}", path.display()));
             }
         };
-        let intent: PendingIntent = serde_json::from_str(&text).with_context(|| {
-            format!(
-                "工具配置事务记录不是有效的 JSON: {}",
-                path.display()
-            )
-        })?;
+        let intent: PendingIntent = serde_json::from_str(&text)
+            .with_context(|| format!("工具配置事务记录不是有效的 JSON: {}", path.display()))?;
         if intent.version != INTENT_VERSION {
             bail!(
                 "工具配置事务记录版本不受支持: {}（支持 {}）",
@@ -776,8 +772,9 @@ impl ToolchainManager {
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error)
-                .with_context(|| format!("无法删除工具配置事务记录 {}", path.display())),
+            Err(error) => {
+                Err(error).with_context(|| format!("无法删除工具配置事务记录 {}", path.display()))
+            }
         }
     }
 
@@ -1469,10 +1466,7 @@ mod tests {
         fs::write(path, content).unwrap();
     }
 
-    fn crash_at(
-        point: TransactionPoint,
-        action: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
+    fn crash_at(point: TransactionPoint, action: impl FnOnce() -> Result<()>) -> Result<()> {
         CRASH_AT.with(|slot| slot.set(Some(point)));
         let result = action();
         CRASH_AT.with(|slot| slot.set(None));
@@ -1661,10 +1655,8 @@ mod tests {
             let original = "registry=https://registry.npmjs.org/\n";
             write_file(&path, original);
 
-            let error = crash_at(point, || {
-                manager.apply(Tool::Npm, "http://127.0.0.1:45720")
-            })
-            .unwrap_err();
+            let error =
+                crash_at(point, || manager.apply(Tool::Npm, "http://127.0.0.1:45720")).unwrap_err();
             assert!(format!("{error:#}").contains("模拟工具配置事务"));
             assert!(manager.intent_path(Tool::Npm).exists(), "{point:?}");
             let applied = fs::read_to_string(&path).unwrap();
@@ -1809,15 +1801,11 @@ mod tests {
         assert!(status.applied_proxy.is_none());
         assert_eq!(status.applied_source.as_deref(), Some(source));
         assert_eq!(fs::read_to_string(&path).unwrap(), after);
-        let saved: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(manager.state_path(Tool::Npm)).unwrap(),
-        )
-        .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(manager.state_path(Tool::Npm)).unwrap())
+                .unwrap();
         let after_hash = sha256_hex(after.as_bytes());
-        assert_eq!(
-            saved["applied_sha256"].as_str(),
-            Some(after_hash.as_str())
-        );
+        assert_eq!(saved["applied_sha256"].as_str(), Some(after_hash.as_str()));
         assert!(saved["proxy_url"].is_null());
         assert_eq!(saved["package_source"].as_str(), Some(source));
         assert_eq!(saved["original"].as_str(), Some(original));
@@ -1852,21 +1840,23 @@ mod tests {
         let error = manager.recover_pending(Tool::Npm).unwrap_err();
         assert!(format!("{error:#}").contains("既不是预期的新内容也不是操作前内容"));
         assert_eq!(fs::read_to_string(&path).unwrap(), external);
-        assert_eq!(fs::read(manager.state_path(Tool::Npm)).unwrap(), snapshot_before);
+        assert_eq!(
+            fs::read(manager.state_path(Tool::Npm)).unwrap(),
+            snapshot_before
+        );
         assert_eq!(fs::read(manager.intent_path(Tool::Npm)).unwrap(), evidence);
         assert!(matches!(
             manager.inspect(Tool::Npm).state,
             ToolchainState::Invalid(_)
         ));
 
-        assert!(
-            manager
-                .apply(Tool::Npm, "http://127.0.0.1:45728")
-                .is_err()
-        );
+        assert!(manager.apply(Tool::Npm, "http://127.0.0.1:45728").is_err());
         assert!(manager.restore(Tool::Npm).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), external);
-        assert_eq!(fs::read(manager.state_path(Tool::Npm)).unwrap(), snapshot_before);
+        assert_eq!(
+            fs::read(manager.state_path(Tool::Npm)).unwrap(),
+            snapshot_before
+        );
         assert_eq!(fs::read(manager.intent_path(Tool::Npm)).unwrap(), evidence);
         let _ = fs::remove_dir_all(root);
     }
@@ -1884,11 +1874,7 @@ mod tests {
         let error = manager.recover_pending(Tool::Npm).unwrap_err();
         assert!(format!("{error:#}").contains("不是有效的 JSON"));
         assert_eq!(fs::read_to_string(&intent).unwrap(), "{ not valid json");
-        assert!(
-            manager
-                .apply(Tool::Npm, "http://127.0.0.1:45729")
-                .is_err()
-        );
+        assert!(manager.apply(Tool::Npm, "http://127.0.0.1:45729").is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         assert_eq!(fs::read_to_string(&intent).unwrap(), "{ not valid json");
         assert!(matches!(
