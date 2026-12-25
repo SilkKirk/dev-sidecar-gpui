@@ -456,14 +456,29 @@ mod tests {
         assert_eq!(outcome.rules.len(), 3);
         assert_eq!(outcome.rejected_count(), 0);
         assert!(outcome.rules.iter().all(|rule| !rule.enabled));
+        let release = outcome
+            .rules
+            .iter()
+            .find(|rule| rule.path == "^/o/r/releases/download/.+")
+            .expect("release redirect rule");
         assert!(
-            matches!(&outcome.rules[0].action, Action::Redirect { to, .. } if to == "https://ghfast.top/https://github.com")
+            matches!(&release.action, Action::Redirect { to, .. } if to == "https://ghfast.top/https://github.com")
         );
+        let archive = outcome
+            .rules
+            .iter()
+            .find(|rule| rule.path == "^/o/r/archive/.+")
+            .expect("archive redirect rule");
         assert!(
-            matches!(&outcome.rules[1].action, Action::Redirect { to, .. } if to == "https://mirror.example/https://github.com")
+            matches!(&archive.action, Action::Redirect { to, .. } if to == "https://mirror.example/https://github.com")
         );
+        let mirror = outcome
+            .rules
+            .iter()
+            .find(|rule| rule.host == "www.gstatic.com")
+            .expect("static proxy rule");
         assert!(
-            matches!(&outcome.rules[2].action, Action::RewriteHost { host, port, insecure, .. } if host == "www.recaptcha.net" && port.is_none() && !insecure)
+            matches!(&mirror.action, Action::RewriteHost { host, port, insecure, .. } if host == "www.recaptcha.net" && port.is_none() && !insecure)
         );
         assert_eq!(
             outcome

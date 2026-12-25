@@ -20,8 +20,9 @@ DevSidecar GPUI 是用 **Rust + GPUI 0.3.0** 编写的本地开发者代理桌�
 1. **不得在本机安装 Rust 工具链**（`rustup`、`cargo`、`rustc` 等），也不要运行
    `cargo add`、`cargo build`、`cargo test`、`cargo fmt`、`cargo clippy`。
    本项目的开发机只保存和编辑源代码。
-2. 所有编译、格式化、静态检查、测试和可执行文件构建，必须在 GitHub Actions 的
-   `windows-latest` runner 上完成。
+2. 所有编译、格式化、静态检查、测试和可执行文件构建，必须在 GitHub Actions runner 上完成：
+   Windows job 负责全工作区格式化/检查/测试/构建，`core-portability` job 在 Ubuntu
+   只检查并测试 `ds-core` 的 fake/回环路径；macOS 在托管 runner 可用并实际通过前不列为门禁。
 3. 不得在项目目录留下 `target/`、`*.exe`、`*.pdb`、`*.dll`、安装包或本地证书。
    下载用于核验的 CI 产物必须先解压到系统临时目录，并只从临时目录运行或检查。
 4. 不得把“本机可以编译”“应该能通过”当作验证结果。结论必须来自具体 CI 运行或命令输出。
@@ -126,6 +127,11 @@ cargo build --release -p ds-gpui
 上传 Cargo.lock
 ```
 
+- `core-portability` job 当前在 `ubuntu-latest` 对 `ds-core` 只跑 clippy/test；
+  测试仍只能使用 fake/回环，不得执行真实 `gsettings`/`networksetup`。这验证 portable core
+  的平台条件编译与逻辑，不证明 GPUI 可构建或系统设置已实机生效；平台后端声明须与
+  `system_proxy::is_supported` 和实际 cfg 一致。`macos-latest` 过去多次只排队并由 runner
+  取消；只有实际开始并全绿后才重新加入必需 matrix，不能把排队当成代码失败或平台已验证。
 - 本机无 Rust 工具链时，**runner 上的 `cargo fmt --all` 是格式化权威**；不要改成只检查格式，
   否则未格式化的源码会在无人能本地格式化的流程中直接失败。应下载 `formatted-source` 回写。
 - `clippy -D warnings` 必须保持零警告；不得在仓库级配置中批量 `allow` 新告警来绕过检查。
@@ -178,7 +184,7 @@ cargo build --release -p ds-gpui
   调试测试线程误报 `stack limit reached`。移除 pin 前必须以 CI Windows 实测证明可放宽。
 - 新增配置字段必须有默认值、校验、文档（`docs/CONFIGURATION.md`）和至少一个测试。
 - 只接受当前 `CONFIG_VERSION`（1）；未知版本明确拒绝，不得静默按旧 schema 加载。
-- `ConfigStore::save` 必须先校验、备份当前完整文件到 `config.json5.bak`、写同目录临时文件并同步后重命名替换；失败不得截断原文件。UI 修改保存失败必须回滚对应内存开关/端口/规则并重载旧规则；写入失败必须返回错误，不能只更新内存状态假装保存成功。
+- `ConfigStore::save` 必须先校验、取得配置保存锁、把当前完整文件备份到 `config.json5.bak`、再经共享私有原子写入器提交新配置；备份、临时文件、替换任一步失败都不得截断原文件或留下半写备份。应用配置及 `.bak` 也属于可能含规则凭据的本机状态，Unix 从创建起 0600，Windows 使用受保护 DACL，写入前不先创建宽权限明文。UI 修改保存失败必须回滚对应内存开关/端口/规则并重载旧规则；写入失败必须返回错误，不能只更新内存状态假装保存成功。
 - 完整配置备份（`config_backup.rs`）是显式剪贴板功能：严格 JSON `dev-sidecar-gpui.config-backup` v1，含 `created_unix`、`checksum_sha256` 与完整 `Config`，≤4 MiB；`ds-core` 必须启用 `serde_json/preserve_order`，校验和除当前规范化 `Config` 外还接受备份内原始 `config` 紧凑对象的 SHA-256（保持字段顺序），从而兼容新增默认字段前的旧备份取默认值，但重排/缺失/改值仍不得被错误接受；必须拒绝未知嵌套字段、格式/版本/校验和/配置校验失败。不得包含 CA 私钥/证书、toolchain 快照、ownership 或流量日志。UI `config-backup-copy`/`config-backup-inspect` 只导出/预览；`config-backup-restore` 只进入待确认，须代理停止再点 `config-backup-confirm` 才内存覆盖并原子保存（已有 `.bak` 逻辑），失败回滚；`config-backup-cancel` 不改配置。恢复只写配置，不得执行系统代理/DNS/工具链/CA/开机自启副作用；`autostart` 必须保留当前值以免与真实注册表不一致，预览要提示差异。
 
 ### 6.2 规则（`rules.rs`）
@@ -241,6 +247,7 @@ cargo build --release -p ds-gpui
   `DevSidecar Rust Local Root CA`。
 - CA 材料只在数据目录和内存缓存中存在；缓存键为归一化小写主机名；相同主机在续签窗口前复用同一 rustls `ServerConfig`。叶证书缓存必须有 365 天有效期、到期前 1 天续签（可注入时钟测试）、最多 256 个主机条目并按最久未使用淘汰；淘汰不得影响已持有 `ServerConfig` 的活跃连接。
 - `CertificateAuthority::reset` 仅允许在代理停止时由 UI 调用；重新生成后界面必须警告先移除系统信任存储中的旧根。Windows 安装只可启动 `certutil` 流程，UI 必须后台等待其退出（最多 300 秒，超时结束子进程）；退出码为 0 后必须以 `certutil -hashfile <证书> SHA1` 的完整 40 位指纹核对 `certutil -user -store Root` 列表，只有精确命中才显示成功提示，未命中为警告、核验命令失败为错误；列表命中只是 store 成员检查，不得声称已验证系统策略、链构建或浏览器实际信任。Windows 移除当前根证书信任必须只操作当前用户 Root：先在后台计算当前 `ca/root-ca.crt` 的 SHA-1 并只读检查 store 是否包含该完整指纹，界面显示待确认，用户显式点击确认后才调用参数数组 `certutil -user -delstore Root <40位SHA1>`；执行前再次核对当前文件指纹与待确认值一致，退出后必须重新列出 store 核验该指纹已不存在才显示成功，仍存在为警告、命令失败/超时（300 秒，kill/wait）为错误。删除只移除该指纹的当前用户信任，不删本地证书、不静默清理其他证书或旧根；正在安装/移除/有待确认移除时拒绝重新生成或发起另一证书操作。其他平台只显示中性手动指引，不得用成功样式；跨平台自动安装/移除与更完整的信任验证仍未实现。
+- CA 证书与私钥必须先完成生成/加载自校验，再通过共享私有原子写入器写临时文件和提交；reset 不得先删除可用旧证书/私钥再生成。私钥提交失败必须恢复旧私钥或明确报告恢复失败，Windows 与 Unix 的创建权限同配置状态约束。该改进只保证普通写入失败的补偿，不等于已经实现跨两文件的崩溃事务或系统证书 store 原子性。
 - 证书 PEM 的 SHA-256 前缀仅用于界面人工核对；它不是完整证书指纹替代品，不要用于安全决策。
 - rustls 使用与 rcgen 共用的 `ring` provider；相关 `#[allow(deprecated)]` 是对 ring 后量子提示的
   有意限定，升级密码库时重新评估，不要随意扩散 allow。
@@ -261,7 +268,7 @@ cargo build --release -p ds-gpui
 - 其他非 Windows 目标必须返回可操作错误，UI 说明手动配置；不得假装成功。
 - UI 的 `system_proxy_owned` 标志表示“当前系统代理是否由本次应用运行设置”，只有它为真时
   自动恢复才应关闭系统代理；停止代理和退出应用都会尝试恢复，并报告失败。
-- 系统代理归属必须持久化到 `<数据目录>/system_proxy/ownership.json`：v2 记录 endpoint 与平台原配置；Windows 为可空的 `ProxyEnable`/`ProxyServer`/`ProxyOverride`，Linux GNOME 为 `mode`、HTTP/HTTPS `host`/`port` 与 `ignore-hosts`（可能含用户原代理地址，按本机私密数据处理）。旧 v1 仅 endpoint 仍兼容并走关闭为直连；仅含其他平台字段而不能恢复的快照须报错且不得猜测或清空当前代理。`enable_owned` 修改前先保存归属与当前平台原值（Linux 读取全部六个 GNOME 键后校验，任一读取/解析失败不得修改）；中途失败必须尝试用同一平台恢复原值，恢复成功才清标记，恢复失败保留标记并报告组合错误。`disable_owned` 仅在实时状态仍匹配记录 endpoint 且存在当前平台快照时恢复原值后清标记；Windows 恢复原三值，Linux GNOME 依次恢复 `ignore-hosts`、HTTP/HTTPS host/port，最后恢复 mode 以防半恢复时提前激活；无匹配快照的旧 v1/macOS/Linux 仍关闭为直连。匹配只依据现有 `SystemProxyStatus`（Windows enabled/server；GNOME 主要看 mode 与 HTTP host/port），不证明其他绕过或 HTTPS 字段未被外部修改；在这种外部修改下恢复可能覆盖变化，必须如实文档化。Windows 空 bypass 必须删除旧 `ProxyOverride`。启动对账只认当前仍启用且服务器等于记录 endpoint 的遗留，不覆盖用户后来的代理选择；损坏/版本不符记录显式报错，`Drop` 只尽力清理，不得把进程内布尔值当作崩溃恢复依据。macOS 原值快照/恢复与 Linux 真机验证仍属未完成。
+- 系统代理归属必须持久化到 `<数据目录>/system_proxy/ownership.json`：v2 记录 endpoint 与平台原配置；Windows 为可空的 `ProxyEnable`/`ProxyServer`/`ProxyOverride`，Linux GNOME 为 `mode`、HTTP/HTTPS `host`/`port` 与 `ignore-hosts`（可能含用户原代理地址，按本机私密数据处理）。归属文件必须使用共享私有原子写入器，不得先删除旧记录再 rename；失败时旧记录必须仍完整可读。旧 v1 仅 endpoint 仍兼容并走关闭为直连；仅含其他平台字段而不能恢复的快照须报错且不得猜测或清空当前代理。`enable_owned` 修改前先保存归属与当前平台原值（Linux 读取全部六个 GNOME 键后校验，任一读取/解析失败不得修改）；中途失败必须尝试用同一平台恢复原值，恢复成功才清标记，恢复失败保留标记并报告组合错误。`disable_owned` 仅在实时状态仍匹配记录 endpoint 且存在当前平台快照时恢复原值后清标记；Windows 恢复原三值，Linux GNOME 依次恢复 `ignore-hosts`、HTTP/HTTPS host/port，最后恢复 mode 以防半恢复时提前激活；无匹配快照的旧 v1/macOS 仍关闭为直连。匹配只依据现有 `SystemProxyStatus`（Windows enabled/server；GNOME 主要看 mode 与 HTTP host/port），不证明其他绕过或 HTTPS 字段未被外部修改；在这种外部修改下恢复可能覆盖变化，必须如实文档化。Windows 空 bypass 必须删除旧 `ProxyOverride`。启动对账只认当前仍启用且服务器等于记录 endpoint 的遗留，不覆盖用户后来的代理选择；损坏/版本不符记录显式报错，`Drop` 只尽力清理，不得把进程内布尔值当作崩溃恢复依据。macOS 原值快照/恢复与 Linux 真机验证仍属未完成。
 - 自动设置必须由 `system_proxy.auto_enable` 控制；系统代理地址取 `server.client_address()`，
   `0.0.0.0` 对客户端映射为 `127.0.0.1`。不要加入 PAC 脚本、服务安装或 UAC 提权。
 - 退出/停止恢复保护（`exit_guard` + 窗口关闭拦截）：本应用仍拥有系统代理或已应用工具链代理时，停止/退出前必须尝试恢复；恢复失败或仍有归属时，**不得静默退出或显示假成功**，必须以阻塞式可操作提示（失败原因、重试恢复、手工恢复指引、明确强制退出）让用户决策。`exit_guard` 状态机纯逻辑、可注入恢复结果以测试（`evaluate_recovery`/`apply_decision`/`blocked_message`），核心层不读写注册表；`Drop` 只做尽力清理，不承担交互阻塞。重试成功才允许退出；`强制退出` 是用户显式选择的例外，须提示配置可能未恢复。新增平台支持时保持“先记录归属，再修改；恢复失败可见”的原则，并加平台条件编译测试。
@@ -274,7 +281,7 @@ cargo build --release -p ds-gpui
 - 包源仅支持开发工具页显式预设：npm 官方/npmmirror 的 HTTPS `registry`，pip 官方/清华的 HTTPS `[global] index-url`。核心入口只接受 https URL，拒绝内嵌凭据、查询串、片段、空白/控制字符；只写该单键并规整重复受管键，不修改或清理 `@scope:registry`、`extra-index-url`、`trusted-host`、`strict-ssl`、`cafile`（文档须说明保留项仍可能优先/附加来源）。不下载包、不探测镜像可用性或校验包内容，不写 `NPM_CONFIG_REGISTRY`/`PIP_INDEX_URL` 等环境变量。Git 不支持包源。
 - Git 只能通过 `Command` 的参数数组调用 `git config --file`，不得拼接 shell；Windows 上的辅助进程使用 `CREATE_NO_WINDOW`。npm/pip 直接编辑文本时必须保留无关键、注释、其他段和既有换行；不得替换整个文件为模板。
 - 每次应用/切换前记录或沿用原文快照。代理与包源共用第一份原文和同一次应用内容哈希，可任意顺序更新：写入当前设置时保留另一组及其他未受管键；恢复只能写回完整原文（原文件不存在时删除新建文件），且仅在当前内容与本应用写入的内容完全一致或已经等于原文时执行；文件被外部修改时必须报告冲突并拒绝覆盖，后续代理/包源写入同样拒绝覆盖。损坏或版本/路径不匹配的快照必须显示为异常，不能当作未应用覆盖。
-- 快照位于 `<数据目录>/toolchain/<tool>.json`，v2 记录可选 `proxy_url` 与 `package_source`，必须能读取旧 v1 仅代理快照并迁移回写；可能含原有代理凭据或自定义源：不得输出原文、写入日志或提交仓库；Unix 上快照文件必须以 0600 创建（不能先默认权限再 chmod）。`apply`/`restore`/`clear_proxy` 必须在进程内锁之外持有 `.operations.lock` 跨进程文件锁，覆盖完整读-检查-写事务；快照保存必须写同目录私有临时文件、同步后原子 rename 替换并清理失败临时文件，外部修改拒绝覆盖与失败回滚语义不变。Windows ACL 收紧仍未实现，不得声称已完成。应用失败或快照保存失败必须回滚目标文件并报告错误。
+- 快照位于 `<数据目录>/toolchain/<tool>.json`，v2 记录可选 `proxy_url` 与 `package_source`，必须能读取旧 v1 仅代理快照并迁移回写；可能含原有代理凭据或自定义源：不得输出原文、写入日志或提交仓库。快照必须使用共享私有原子写入器：Unix 从创建起 0600（不能先默认权限再 chmod），Windows 在写入敏感内容前设置仅保留当前对象所有者与 LocalSystem 的受保护 DACL；同目录唯一临时文件、同步后替换并清理失败临时文件。`apply`/`restore`/`clear_proxy` 必须在进程内锁之外持有 `.operations.lock` 跨进程文件锁，覆盖完整读-检查-写事务；外部修改拒绝覆盖与失败回滚语义不变。Windows ACL 已实现并覆盖私有临时文件/替换结果，但目标 Git/npm/pip 配置文件不是本应用私有文件，不擅自修改其 ACL；目标写入与快照之间的崩溃恢复仍属新方案 W10。应用失败或快照保存失败必须回滚目标文件并报告错误。
 - `ToolchainStatus.observed_source` 是对当前实际文件的只读脱敏观察，不得写入、联网或混同 `applied_source`：npm 只取非注释默认 `registry`，pip 只取 `[global]` 的 `index-url`/`index_url`；仅展示可解析 HTTP(S) URL 的 scheme/host/port/path，绝不以任何形式输出内嵌用户信息、查询串、片段或无法解析的原始值，隐藏时必须给出固定脱敏标记。原有自定义 HTTP 源可观察但不等于应用允许写入的 HTTPS 预设。
 - 正常停止代理或退出应用只调用 `clear_proxy` 清理本地代理键并报告失败；不得调用全量 `restore` 撤销包源。无包源时还原原文/删除不存在文件并删快照；有包源时从 `original` 重建仅应用当前包源的配置、更新 applied hash、把 `proxy_url` 置空但保留 `package_source`/原快照/状态 Applied，后续显式 `restore` 才整体还原。仅包源状态清理是无操作；文件哈希既非 applied 又非 original 时拒绝覆盖。UI 手动“恢复应用前配置”仍全量恢复。
 - 外部修改、清理失败或无法自动修复的状态必须由 UI 可见提示；仅包源且被外部修改不应被代理清理覆盖或报告为代理清理失败。修改端口后不得认为旧端口自动更新，必须重新应用。

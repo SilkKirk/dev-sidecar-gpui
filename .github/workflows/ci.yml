@@ -153,3 +153,31 @@ jobs:
           name: cargo-lock
           path: Cargo.lock
           if-no-files-found: error
+
+  core-portability:
+    name: Core · ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS runner availability has repeatedly left the required matrix
+        # queued. Keep portable Linux coverage shipping; add macOS back only
+        # after the hosted runner actually starts and completes a run.
+        os: [ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CACHE_ON_FAILURE: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - name: Lint portable core
+        run: cargo clippy -p ds-core --all-targets -- -D warnings
+      - name: Test portable core
+        run: cargo test -p ds-core

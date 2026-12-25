@@ -1,10 +1,10 @@
 //! Persistent ownership marker for the current-user system proxy.
 //!
 //! The marker is written before changing system settings and removed only after
-//! the change is restored. It contains no credentials: just the endpoint this
-//! application applied. On startup the marker alone is not trusted; it counts
-//! as recoverable only while the live system state still points to that exact
-//! endpoint.
+//! the change is restored. Besides the endpoint this application applied it
+//! may contain the user's previous proxy settings, so it is written as private
+//! state. On startup the marker alone is not trusted; it counts as recoverable
+//! only while the live system state still points to that exact endpoint.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -124,24 +124,10 @@ pub fn load_ownership(home: &Path) -> Result<Option<SystemProxyOwnership>> {
 
 fn save_record(home: &Path, record: &SystemProxyOwnership) -> Result<()> {
     let path = ownership_path(home);
-    let parent = path.parent().context("系统代理归属记录路径缺少父目录")?;
-    fs::create_dir_all(parent)
-        .with_context(|| format!("无法创建系统代理状态目录 {}", parent.display()))?;
     let bytes = serde_json::to_vec_pretty(record).context("无法序列化系统代理归属记录")?;
-    let temp = parent.join(format!("ownership.json.tmp-{}", std::process::id()));
-    fs::write(&temp, &bytes)
-        .with_context(|| format!("无法写入临时系统代理归属记录 {}", temp.display()))?;
-    // Windows rename cannot replace an existing file. A stale previous marker
-    // is still superseded only after the new complete temp file was written.
-    if path.exists() {
-        fs::remove_file(&path)
-            .with_context(|| format!("无法替换系统代理归属记录 {}", path.display()))?;
-    }
-    if let Err(error) = fs::rename(&temp, &path) {
-        let _ = fs::remove_file(&temp);
-        return Err(error).with_context(|| format!("无法提交系统代理归属记录 {}", path.display()));
-    }
-    Ok(())
+    // The old marker must survive every failed write: deleting it first would
+    // turn an ordinary replace failure into a lost crash-recovery record.
+    crate::state_file::write_private_atomic(&path, &bytes).context("无法提交系统代理归属记录")
 }
 
 /// Whether the live system state is still the exact value this application

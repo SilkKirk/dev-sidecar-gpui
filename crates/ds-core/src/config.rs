@@ -1,7 +1,6 @@
 use std::{
     env,
-    fs::{self, OpenOptions},
-    io::Write,
+    fs::{self, File, OpenOptions},
     net::IpAddr,
     path::{Path, PathBuf},
 };
@@ -349,36 +348,33 @@ impl ConfigStore {
         config.validate()?;
         fs::create_dir_all(&self.home)
             .with_context(|| format!("无法创建数据目录 {}", self.home.display()))?;
+        let _save_lock = self.acquire_save_lock()?;
         let text = serde_json::to_string_pretty(config)? + "\n";
         let path = self.config_path();
         if path.exists() {
             // Keep the last complete file for manual rollback; the actual
-            // replacement is still a same-directory temp file + rename.
-            fs::copy(&path, self.backup_path())
+            // replacement is a same-directory temp file + atomic rename.
+            let previous =
+                fs::read(&path).with_context(|| format!("无法读取当前配置 {}", path.display()))?;
+            crate::state_file::write_private_atomic(&self.backup_path(), &previous)
                 .with_context(|| format!("无法备份当前配置到 {}", self.backup_path().display()))?;
         }
-        let temp = self
-            .home
-            .join(format!(".config.json5.tmp-{}", std::process::id()));
-        let write_result = (|| -> Result<()> {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&temp)
-                .with_context(|| format!("无法创建临时配置文件 {}", temp.display()))?;
-            file.write_all(text.as_bytes())
-                .with_context(|| format!("无法写入临时配置文件 {}", temp.display()))?;
-            file.sync_all()
-                .with_context(|| format!("无法同步临时配置文件 {}", temp.display()))?;
-            fs::rename(&temp, &path)
-                .with_context(|| format!("无法替换配置文件 {}", path.display()))?;
-            Ok(())
-        })();
-        if write_result.is_err() {
-            let _ = fs::remove_file(&temp);
-        }
-        write_result
+        crate::state_file::write_private_atomic(&path, text.as_bytes())
+            .with_context(|| format!("无法保存配置 {}", path.display()))
+    }
+
+    fn acquire_save_lock(&self) -> Result<File> {
+        let path = self.home.join(".config.json5.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("无法打开配置保存锁 {}", path.display()))?;
+        file.lock()
+            .with_context(|| format!("无法获取配置保存锁 {}", path.display()))?;
+        Ok(file)
     }
 }
 
@@ -705,6 +701,43 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(".config.json5.tmp-")
         }));
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn failed_backup_write_leaves_the_current_config_untouched() {
+        let home = temp_home();
+        let store = ConfigStore::new(home.clone());
+        let mut config = Config::default();
+        config.server.port = 31182;
+        store.save(&config).unwrap();
+        let original = fs::read(store.config_path()).unwrap();
+        fs::create_dir(store.backup_path()).unwrap();
+        config.server.port = 31183;
+        assert!(store.save(&config).is_err());
+        assert_eq!(fs::read(store.config_path()).unwrap(), original);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn concurrent_saves_produce_complete_current_and_backup_files() {
+        let home = temp_home();
+        let store = ConfigStore::new(home.clone());
+        std::thread::scope(|scope| {
+            for port in 31182..31190 {
+                let store = store.clone();
+                scope.spawn(move || {
+                    let mut config = Config::default();
+                    config.server.port = port;
+                    store.save(&config).unwrap();
+                });
+            }
+        });
+        let current = parse_config_text(&fs::read_to_string(store.config_path()).unwrap()).unwrap();
+        let previous =
+            parse_config_text(&fs::read_to_string(store.backup_path()).unwrap()).unwrap();
+        assert!((31182..31190).contains(&current.server.port));
+        assert!((31182..31190).contains(&previous.server.port));
         let _ = fs::remove_dir_all(home);
     }
 
