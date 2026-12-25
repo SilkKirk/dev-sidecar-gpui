@@ -183,7 +183,7 @@
 
 ### 开发工具代理配置
 
-启动代理后，在**开发工具**页可分别把 Git（`http.proxy`、`https.proxy`）、npm（`proxy`、`https-proxy`）或 pip（`[global] proxy`）的默认用户级配置指向 `http://127.0.0.1:<端口>`。同一页还可为 npm 显式选择官方 registry 或 npmmirror 镜像，为 pip 选择官方 PyPI 或清华镜像；包源只接受 HTTPS，不需要本地代理已启动，也不写环境变量。代理和包源共用 `toolchain/` 中的第一份原文快照，可任意顺序更新。停止代理或退出应用只清除本应用写入且未被外部修改的本地代理键，显式应用的包源会继续保留；点击“恢复应用前配置”才把整个文件还原到第一次操作前。如果应用后手工改过受管文件，自动清理和手动恢复都会拒绝覆盖并提示检查。该功能不会关闭 `sslVerify` / `strict-ssl`，不会自动安装根证书；第三方镜像的可用性与隐私策略需自行评估。npm/pip 工具卡片还可预览并复制当前包源（或官方默认/已识别的内置预设）对应的 PowerShell 与 cmd 临时环境片段，只设置当前 shell 的 `NPM_CONFIG_REGISTRY` 或 `PIP_INDEX_URL`；应用只写剪贴板，不执行片段、不落盘、不修改用户/系统环境变量或注册表。路径、冲突处理和限制见[配置参考](docs/CONFIGURATION.md#开发工具代理与包源配置)。
+启动代理后，在**开发工具**页可分别把 Git（`http.proxy`、`https.proxy`）、npm（`proxy`、`https-proxy`）或 pip（`[global] proxy`）的默认用户级配置指向 `http://127.0.0.1:<端口>`。同一页还可为 npm 显式选择官方 registry 或 npmmirror 镜像，为 pip 选择官方 PyPI 或清华镜像；包源只接受 HTTPS，不需要本地代理已启动，也不写环境变量。代理和包源共用 `toolchain/` 中的第一份原文快照，可任意顺序更新。停止代理或退出应用只清除本应用写入且未被外部修改的本地代理键，显式应用的包源会继续保留；点击“恢复应用前配置”才把整个文件还原到第一次操作前。如果应用后手工改过受管文件，自动清理和手动恢复都会拒绝覆盖并提示检查。该功能不会关闭 `sslVerify` / `strict-ssl`，不会自动安装根证书；第三方镜像的可用性与隐私策略需自行评估。npm/pip 工具卡片还可预览并复制当前包源（或官方默认/已识别的内置预设）对应的 PowerShell、cmd 与 POSIX shell 临时环境片段，只设置当前 shell 的 `NPM_CONFIG_REGISTRY` 或 `PIP_INDEX_URL`；应用只写剪贴板，不执行片段、不落盘、不修改用户/系统环境变量或注册表。路径、冲突处理和限制见[配置参考](docs/CONFIGURATION.md#开发工具代理与包源配置)。
 
 ### GitHub 连通性诊断
 

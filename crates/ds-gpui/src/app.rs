@@ -4791,7 +4791,11 @@ impl DevSidecarApp {
                         .child("临时包源环境片段（只复制，不落盘、不执行、不修改系统环境；仅在执行它的当前 shell 中生效）："),
                 )
                 .child(div().text_xs().text_color(rgb(MUTED)).child(source_note));
-            for shell in [ShellFlavor::PowerShell, ShellFlavor::Cmd] {
+            for shell in [
+                ShellFlavor::PowerShell,
+                ShellFlavor::Cmd,
+                ShellFlavor::Posix,
+            ] {
                 if let Ok(snippet) = package_source_environment_snippet(tool, &source_url, shell) {
                     let source_for_copy = source_url.clone();
                     snippets = snippets.child(
