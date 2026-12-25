@@ -51,6 +51,7 @@ impl Tool {
 pub enum ShellFlavor {
     PowerShell,
     Cmd,
+    Posix,
 }
 
 impl ShellFlavor {
@@ -58,6 +59,7 @@ impl ShellFlavor {
         match self {
             Self::PowerShell => "PowerShell",
             Self::Cmd => "cmd",
+            Self::Posix => "POSIX",
         }
     }
 }
@@ -923,8 +925,9 @@ fn normalize_package_source_url(source_url: &str) -> Result<String> {
 /// This function only formats text: it never writes files, environment variables, or the
 /// registry, and it never executes a shell. The URL goes through the same HTTPS/no-credentials/
 /// no-query validation as a persisted package source, then through a stricter shell-safe ASCII
-/// allowlist so neither PowerShell nor cmd quoting can be escaped. Only the package-source
-/// variable is emitted; proxy variables and persistent automation are intentionally out of scope.
+/// allowlist so PowerShell, cmd or POSIX quoting cannot be escaped. POSIX values still pass
+/// through single-quote escaping as defense in depth. Only the package-source variable is
+/// emitted; proxy variables and persistent automation are intentionally out of scope.
 pub fn package_source_environment_snippet(
     tool: Tool,
     source_url: &str,
@@ -948,7 +951,12 @@ pub fn package_source_environment_snippet(
     Ok(match shell {
         ShellFlavor::PowerShell => format!("$env:{variable} = '{normalized}'"),
         ShellFlavor::Cmd => format!("set \"{variable}={normalized}\""),
+        ShellFlavor::Posix => format!("export {variable}={}", posix_single_quoted(&normalized)),
     })
+}
+
+fn posix_single_quoted(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn observe_package_source(tool: Tool, current: Option<&str>) -> Option<String> {
@@ -2339,6 +2347,24 @@ mod tests {
             .unwrap(),
             "set \"PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple/\""
         );
+        assert_eq!(
+            package_source_environment_snippet(
+                Tool::Npm,
+                "  https://registry.npmjs.org/  ",
+                ShellFlavor::Posix
+            )
+            .unwrap(),
+            "export NPM_CONFIG_REGISTRY='https://registry.npmjs.org/'"
+        );
+        assert_eq!(
+            package_source_environment_snippet(
+                Tool::Pip,
+                "https://pypi.tuna.tsinghua.edu.cn/simple/",
+                ShellFlavor::Posix
+            )
+            .unwrap(),
+            "export PIP_INDEX_URL='https://pypi.tuna.tsinghua.edu.cn/simple/'"
+        );
         assert!(
             package_source_environment_snippet(
                 Tool::Git,
@@ -2349,6 +2375,20 @@ mod tests {
         );
         assert_eq!(ShellFlavor::PowerShell.label(), "PowerShell");
         assert_eq!(ShellFlavor::Cmd.label(), "cmd");
+        assert_eq!(ShellFlavor::Posix.label(), "POSIX");
+    }
+
+    #[test]
+    fn posix_single_quoted_values_escape_quotes_and_prevent_expansion() {
+        assert_eq!(
+            posix_single_quoted("https://registry.example/simple"),
+            "'https://registry.example/simple'"
+        );
+        assert_eq!(posix_single_quoted("a'b"), "'a'\\''b'");
+        assert_eq!(
+            posix_single_quoted("$HOME `id` $(echo x)"),
+            "'$HOME `id` $(echo x)'"
+        );
     }
 
     #[test]
@@ -2376,6 +2416,11 @@ mod tests {
                 package_source_environment_snippet(Tool::Npm, unsafe_url, ShellFlavor::Cmd)
                     .is_err(),
                 "unsafe URL unexpectedly produced a cmd snippet: {unsafe_url:?}"
+            );
+            assert!(
+                package_source_environment_snippet(Tool::Npm, unsafe_url, ShellFlavor::Posix)
+                    .is_err(),
+                "unsafe URL unexpectedly produced a POSIX snippet: {unsafe_url:?}"
             );
         }
     }
