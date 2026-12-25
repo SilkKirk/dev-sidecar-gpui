@@ -24,6 +24,31 @@ pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     })
 }
 
+/// Open an application-owned log for appending without ever exposing a newly
+/// created file with broader permissions. Existing files are tightened before
+/// the caller can write to them. Callers must serialize rotation and writes.
+pub(crate) fn open_private_append(path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("无法打开私有追加文件 {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("无法收紧私有追加文件权限 {}", path.display()))?;
+    }
+    #[cfg(windows)]
+    apply_private_permissions(path)?;
+    Ok(file)
+}
+
 fn write_private_atomic_with(
     path: &Path,
     bytes: &[u8],
@@ -181,6 +206,28 @@ mod tests {
         let dir = temp_dir("state-mode");
         let path = dir.join("state.json");
         write_private_atomic(&path, b"secret").unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_append_creates_0600_and_keeps_prior_bytes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("state-append");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("traffic.jsonl");
+        let mut first = open_private_append(&path).unwrap();
+        first.write_all(b"one\n").unwrap();
+        drop(first);
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let mut second = open_private_append(&path).unwrap();
+        second.write_all(b"two\n").unwrap();
+        drop(second);
+        assert_eq!(fs::read(&path).unwrap(), b"one\ntwo\n");
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         fs::remove_dir_all(dir).unwrap();
