@@ -224,10 +224,7 @@ fn remove_certutil_root(sha1: &str, cert_path: &Path) -> Result<bool, String> {
         }
     };
     if !status.success() {
-        return Err(format!(
-            "certutil 移除证书退出码为 {:?}",
-            status.code()
-        ));
+        return Err(format!("certutil 移除证书退出码为 {:?}", status.code()));
     }
     Ok(!certutil_root_contains(sha1)?)
 }
