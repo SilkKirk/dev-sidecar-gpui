@@ -79,9 +79,7 @@ pub fn evaluate_recovery(
             .find(|(candidate, _)| candidate == resource)
             .map(|(_, result)| result)
         else {
-            reasons.push(format!(
-                "{resource:?}: 恢复操作未返回结果，无法确认已恢复"
-            ));
+            reasons.push(format!("{resource:?}: 恢复操作未返回结果，无法确认已恢复"));
             continue;
         };
         match result {
