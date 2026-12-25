@@ -12,15 +12,16 @@ use ds_core::{
     Action, AutostartPlan, CertificateAuthority, CheckStatus, Config, ConfigBackupPreview,
     ConfigStore, DIAGNOSTIC_PORT, DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage,
     DiagnosticStageKind, DiagnosticsOptions, DnsRouter, ExitDecision, ExitGuardState,
-    ImportFindingKind, ImportOutcome, Outcome, ROUTING_TARGETS, RepairPlan, Rule, RuleAuditKind,
-    RuleBundleMode, RuleBundlePreview, RuleSet, RunningProxy, ShellFlavor, Stats, StatsSnapshot,
-    TargetProbeReport, Tool, ToolchainManager, ToolchainState, ToolchainStatus, apply_autostart,
-    apply_decision, apply_plan, autostart_registry, autostart_supported, block_after_failure,
-    blocked_message, command_line, convert_rule_text, default_home, export_config_backup,
-    export_rule_bundle, generate_pac_preview, package_source_environment_snippet,
-    parse_config_backup, parse_rule_bundle, plan_autostart, plan_from_finding,
-    plan_rule_bundle_apply, preview_config_backup, preview_rule_bundle, rule_templates,
-    run_github_diagnostics_blocking, run_routing_probes_blocking, system_proxy, undo_plan,
+    ImportFindingKind, ImportOutcome, Outcome, OwnedResource, ROUTING_TARGETS, RecoveryOutcome,
+    RepairPlan, Rule, RuleAuditKind, RuleBundleMode, RuleBundlePreview, RuleSet, RunningProxy,
+    ShellFlavor, Stats, StatsSnapshot, TargetProbeReport, Tool, ToolchainManager, ToolchainState,
+    ToolchainStatus, apply_autostart, apply_decision, apply_plan, autostart_registry,
+    autostart_supported, block_after_failure, blocked_message, command_line, convert_rule_text,
+    default_home, evaluate_recovery, export_config_backup, export_rule_bundle,
+    generate_pac_preview, package_source_environment_snippet, parse_config_backup,
+    parse_rule_bundle, plan_autostart, plan_from_finding, plan_rule_bundle_apply,
+    preview_config_backup, preview_rule_bundle, rule_templates, run_github_diagnostics_blocking,
+    run_routing_probes_blocking, system_proxy, undo_plan,
 };
 #[cfg(windows)]
 use ds_core::{certutil_store_contains_sha1, parse_certutil_sha1};
@@ -509,38 +510,47 @@ impl DevSidecarApp {
         }
     }
 
-    /// Attempt to restore all owned system-proxy/toolchain state.
-    /// Returns the readable reasons for any failures. This is the single
-    /// cleanup path used by stop, retry and exit, so a retry can recover from
-    /// a transient failure without duplicating logic.
-    fn restore_owned_state(&mut self) -> Vec<String> {
-        let mut reasons = Vec::new();
-        let (_, tool_errors) = self.clear_applied_toolchain_proxies();
-        reasons.extend(tool_errors);
-        if self.system_proxy_owned.load(Ordering::SeqCst)
-            && let Err(error) = system_proxy::disable_owned(&self.home)
-        {
-            reasons.push(format!("恢复系统代理失败：{error:#}"));
-        } else {
-            // Only clear ownership when disable actually succeeded (or there
-            // was nothing to disable). A failure keeps the flag set so a retry
-            // can attempt again.
-            self.system_proxy_owned.store(false, Ordering::SeqCst);
+    /// Attempt to restore all owned system-proxy/toolchain state through the
+    /// same recovery state machine used by tests. Every owned resource must
+    /// report an explicit result; an unreadable toolchain snapshot is treated
+    /// as requiring recovery rather than as "nothing to restore".
+    fn restore_owned_state(&mut self) -> RecoveryOutcome {
+        let system_owned = self.system_proxy_owned.load(Ordering::SeqCst);
+        let toolchain_owned =
+            self.toolchain
+                .inspect_all()
+                .iter()
+                .any(|status| match &status.state {
+                    ToolchainState::Applied | ToolchainState::Modified => {
+                        status.applied_proxy.is_some()
+                    }
+                    ToolchainState::Invalid(_) => true,
+                    ToolchainState::NotApplied => false,
+                });
+        let mut owned = Vec::new();
+        let mut results = Vec::new();
+        if toolchain_owned {
+            owned.push(OwnedResource::ToolchainProxy);
+            let (_, tool_errors) = self.clear_applied_toolchain_proxies();
+            let result = if tool_errors.is_empty() {
+                Ok(())
+            } else {
+                Err(tool_errors.join("；"))
+            };
+            results.push((OwnedResource::ToolchainProxy, result));
         }
-        reasons
-    }
-
-    /// Whether this application currently owns any state that needs restoring.
-    fn has_owned_state(&self) -> bool {
-        if self.system_proxy_owned.load(Ordering::SeqCst) {
-            return true;
+        if system_owned {
+            owned.push(OwnedResource::SystemProxy);
+            let result = match system_proxy::disable_owned(&self.home) {
+                Ok(()) => {
+                    self.system_proxy_owned.store(false, Ordering::SeqCst);
+                    Ok(())
+                }
+                Err(error) => Err(format!("恢复系统代理失败：{error:#}")),
+            };
+            results.push((OwnedResource::SystemProxy, result));
         }
-        self.toolchain.inspect_all().iter().any(|status| {
-            matches!(
-                &status.state,
-                ToolchainState::Applied | ToolchainState::Modified
-            ) && status.applied_proxy.is_some()
-        })
+        evaluate_recovery(&owned, &results)
     }
 
     /// Whether an exit is currently blocked by an unresolved recovery failure.
@@ -551,31 +561,30 @@ impl DevSidecarApp {
     /// Begin a guarded exit: if owned state cannot be restored, block the exit
     /// and show an actionable panel instead of exiting or faking success.
     pub(crate) fn begin_guarded_exit(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.has_owned_state() {
-            self.exit_guard = ExitGuardState::Idle;
-            return true;
+        let outcome = self.restore_owned_state();
+        match outcome {
+            RecoveryOutcome::NothingToRestore | RecoveryOutcome::Restored => {
+                self.exit_guard = ExitGuardState::Idle;
+                true
+            }
+            RecoveryOutcome::Failed(reasons) => {
+                self.guard_context = GuardContext::Exit;
+                self.exit_guard = block_after_failure(reasons);
+                self.notice = Some(Notice::error(blocked_message(match &self.exit_guard {
+                    ExitGuardState::Blocked { reasons, .. } => reasons,
+                    _ => &[],
+                })));
+                cx.notify();
+                false
+            }
         }
-        let reasons = self.restore_owned_state();
-        if reasons.is_empty() {
-            self.exit_guard = ExitGuardState::Idle;
-            return true;
-        }
-        self.guard_context = GuardContext::Exit;
-        self.exit_guard = block_after_failure(reasons);
-        self.notice = Some(Notice::error(blocked_message(match &self.exit_guard {
-            ExitGuardState::Blocked { reasons, .. } => reasons,
-            _ => &[],
-        })));
-        cx.notify();
-        false
     }
 
     fn handle_guard_decision(&mut self, decision: ExitDecision, cx: &mut Context<Self>) {
         let (next, should_exit) = apply_decision(&self.exit_guard, decision);
         match decision {
-            ExitDecision::Retry => {
-                let reasons = self.restore_owned_state();
-                if reasons.is_empty() {
+            ExitDecision::Retry => match self.restore_owned_state() {
+                RecoveryOutcome::NothingToRestore | RecoveryOutcome::Restored => {
                     self.exit_guard = ExitGuardState::Idle;
                     self.notice = Some(Notice::ok("恢复成功，可安全退出"));
                     cx.notify();
@@ -584,12 +593,20 @@ impl DevSidecarApp {
                     }
                     return;
                 }
-                self.exit_guard = block_after_failure(reasons);
-                self.notice = Some(Notice::error(blocked_message(match &self.exit_guard {
-                    ExitGuardState::Blocked { reasons, .. } => reasons,
-                    _ => &[],
-                })));
-            }
+                RecoveryOutcome::Failed(reasons) => {
+                    let attempts = match &next {
+                        ExitGuardState::Blocked { attempts, .. } => *attempts,
+                        _ => 0,
+                    };
+                    self.exit_guard = ExitGuardState::Blocked {
+                        reasons: reasons.clone(),
+                        attempts,
+                    };
+                    self.notice = Some(Notice::error(blocked_message(&reasons)));
+                    cx.notify();
+                    return;
+                }
+            },
             ExitDecision::Cancel => {
                 self.notice = Some(Notice::ok("已取消退出，代理与配置保持不变"));
             }
@@ -667,19 +684,22 @@ impl DevSidecarApp {
         if let Some(proxy) = self.running.take() {
             proxy.stop();
         }
-        let reasons = self.restore_owned_state();
+        let outcome = self.restore_owned_state();
         self.system_status = system_proxy::status().map_err(|error| format!("{error:#}"));
         self.snapshot = self.stats.snapshot();
-        if reasons.is_empty() {
-            self.exit_guard = ExitGuardState::Idle;
-            self.notice = Some(Notice::ok("代理已停止，相关系统代理/工具链配置已恢复"));
-        } else {
-            // Block further destructive actions until the user resolves the
-            // recovery failure; show an actionable message instead of faking
-            // success. The proxy is already stopped at this point.
-            self.guard_context = GuardContext::Stop;
-            self.exit_guard = block_after_failure(reasons.clone());
-            self.notice = Some(Notice::error(blocked_message(&reasons)));
+        match outcome {
+            RecoveryOutcome::NothingToRestore | RecoveryOutcome::Restored => {
+                self.exit_guard = ExitGuardState::Idle;
+                self.notice = Some(Notice::ok("代理已停止，相关系统代理/工具链配置已恢复"));
+            }
+            RecoveryOutcome::Failed(reasons) => {
+                // Block further destructive actions until the user resolves the
+                // recovery failure; show an actionable message instead of faking
+                // success. The proxy is already stopped at this point.
+                self.guard_context = GuardContext::Stop;
+                self.exit_guard = block_after_failure(reasons.clone());
+                self.notice = Some(Notice::error(blocked_message(&reasons)));
+            }
         }
         cx.notify();
     }

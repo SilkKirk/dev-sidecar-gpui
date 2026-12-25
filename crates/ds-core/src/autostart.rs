@@ -18,6 +18,15 @@ fn check_delete_result(result: std::io::Result<()>) -> Result<()> {
     }
 }
 
+#[cfg(any(windows, test))]
+fn check_read_result(result: std::io::Result<String>) -> Result<Option<String>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("读取当前用户开机自启值失败"),
+    }
+}
+
 /// Build the command line stored in the Run value from an executable path and
 /// arguments. The path is quoted and any control characters are rejected.
 pub fn command_line(exe_path: &str, args: &[String]) -> Result<String> {
@@ -125,10 +134,14 @@ mod platform {
 
     impl AutostartRegistry for WindowsRunRegistry {
         fn read(&self) -> Result<Option<String>> {
-            let key = RegKey::predef(HKEY_CURRENT_USER)
-                .open_subkey(RUN_KEY)
-                .context("无法打开当前用户的启动项注册表项")?;
-            Ok(key.get_value::<String, _>(VALUE_NAME).ok())
+            let key = match RegKey::predef(HKEY_CURRENT_USER).open_subkey(RUN_KEY) {
+                Ok(key) => key,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => {
+                    return Err(error).context("无法打开当前用户的启动项注册表项");
+                }
+            };
+            super::check_read_result(key.get_value::<String, _>(VALUE_NAME))
         }
 
         fn write(&self, value: &str) -> Result<()> {
@@ -325,5 +338,31 @@ mod tests {
         let rendered = format!("{error:#}");
         assert!(rendered.contains("删除当前用户开机自启值失败"));
         assert!(rendered.contains("access denied"));
+    }
+
+    #[test]
+    fn read_only_treats_not_found_as_absent_and_propagates_other_errors() {
+        assert_eq!(
+            check_read_result(Ok(r#""C:\apps\app.exe""#.into())).unwrap(),
+            Some(r#""C:\apps\app.exe""#.to_string())
+        );
+        assert_eq!(
+            check_read_result(Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing value",
+            )))
+            .unwrap(),
+            None
+        );
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::InvalidData,
+        ] {
+            let error =
+                check_read_result(Err(std::io::Error::new(kind, "registry denied"))).unwrap_err();
+            let rendered = format!("{error:#}");
+            assert!(rendered.contains("读取当前用户开机自启值失败"));
+            assert!(rendered.contains("registry denied"));
+        }
     }
 }

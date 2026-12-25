@@ -192,3 +192,10 @@
 - 归属记录、启动认领、启用失败后的清理、禁用恢复均以类型化结果判断：状态未知时保留归属记录并报告“无法确认”，不再把未知当关闭/非归属。UI 显示“状态未知/归属记录待确认”及可操作提示，不显示“未开启”。
 - 分支提交 `c174cab8dccaad3064b96a6d198d20428bb857c0` 的 run [`51744488591`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51744488591) 全绿：Windows `ds-core` 223 passed（新增 4 项；其他目标 0），Ubuntu portable core 222 passed；release/PE/图标/版本/上传成功。`formatted-source`（`17832531488`）与源码一致，`cargo-lock`（`17832970440`）与仓库一致。
 - 边界：W04 尚未完成完整原字段冲突比较、持久补偿日志、macOS 逐服务原值快照、Windows 写入顺序与 GPUI 异步化/取消；本轮也不包含真实系统代理实机验证。
+
+## 14. 2026-12-25 W05：自启与退出恢复的未知值失败关闭
+
+- PR [#71](https://github.com/SilkKirk/dev-sidecar-gpui/pull/71)（待合并）修复 Windows `AutostartRegistry::read`：仅 Run 项/值 NotFound 视为未设置，权限/解码等读取错误上抛，UI 已有错误路径不会再把它当已关闭；新增 `check_read_result` 纯 helper 与 NotFound/PermissionDenied/InvalidData 测试。
+- `evaluate_recovery` 对每个已拥有资源要求明确恢复结果：缺失结果记录 `未返回结果，无法确认已恢复` 并返回 Failed，不再判 Restored。GPUI `restore_owned_state` 改用统一 `RecoveryOutcome` + `evaluate_recovery`，停止/重试/退出不再各自汇总 reasons；无效工具链快照按需恢复处理，重试失败保留最新原因与实际 attempts。
+- 分支提交 `0eb2d337052313309d8d41d5b9b3ed2f50638637` 的 run [`51748037712`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51748037712) 全绿：Windows `ds-core` 224 passed（新增 1 项；其他目标 0），Ubuntu portable core 223 passed；release/PE/图标/版本/上传成功。`formatted-source`（`17833902674`）与源码一致，`cargo-lock`（`17832934988`）与仓库一致。
+- 边界：真实 HKCU Run 权限错误、登录启动以及 GPUI 弹窗重试/强制退出仍由用户实机验证；未改变自启仅启动窗口、不自动启动代理的现状。
