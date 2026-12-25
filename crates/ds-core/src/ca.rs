@@ -83,14 +83,8 @@ impl CertificateAuthority {
 
     /// Discard the current local CA and create a new one. Installed copies must be reinstalled.
     pub fn reset(home: &Path) -> Result<Self> {
-        let ca_dir = home.join("ca");
-        for name in ["root-ca.crt", "root-ca.key"] {
-            let path = ca_dir.join(name);
-            if path.exists() {
-                fs::remove_file(&path)
-                    .with_context(|| format!("无法删除旧证书文件 {}", path.display()))?;
-            }
-        }
+        // Generate and validate the replacement before replacing either file;
+        // generate() restores the previous key if committing the new pair fails.
         Self::generate(home)
     }
 
@@ -124,14 +118,27 @@ impl CertificateAuthority {
         let cert = params.self_signed(&key_pair).context("生成根证书失败")?;
         let cert_pem = cert.pem();
         let key_pem = key_pair.serialize_pem();
-
-        fs::write(&paths.cert, &cert_pem)
-            .with_context(|| format!("无法写入根证书 {}", paths.cert.display()))?;
-        fs::write(&paths.key, &key_pem)
-            .with_context(|| format!("无法写入根证书私钥 {}", paths.key.display()))?;
-        restrict_key_permissions(&paths.key);
-
-        Self::from_pem(cert_pem, key_pem, paths)
+        let parsed = Self::from_pem(cert_pem.clone(), key_pem.clone(), paths.clone())
+            .context("生成的新根证书无法加载，未修改现有证书")?;
+        let old_key = read_optional_private(&paths.key)?;
+        if let Err(error) =
+            crate::state_file::write_private_atomic(&paths.key, key_pem.as_bytes())
+        {
+            return Err(error).context("无法写入根证书私钥；原证书未修改");
+        }
+        if let Err(error) =
+            crate::state_file::write_private_atomic(&paths.cert, cert_pem.as_bytes())
+        {
+            let rollback = restore_optional_private(&paths.key, old_key.as_deref())
+                .with_context(|| format!("提交新根证书失败，且无法恢复原私钥 {}", paths.key.display()));
+            return match rollback {
+                Ok(()) => Err(error).context("无法写入根证书；已恢复原私钥"),
+                Err(rollback_error) => Err(error).context(format!(
+                    "无法写入根证书，且恢复原私钥失败：{rollback_error:#}"
+                )),
+            };
+        }
+        Ok(parsed)
     }
 
     fn from_pem(cert_pem: String, key_pem: String, paths: CaPaths) -> Result<Self> {
@@ -254,14 +261,28 @@ impl CertificateAuthority {
     }
 }
 
-#[cfg(unix)]
-fn restrict_key_permissions(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+fn read_optional_private(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            Err(error).with_context(|| format!("无法读取现有 CA 文件 {}", path.display()))
+        }
+    }
 }
 
-#[cfg(not(unix))]
-fn restrict_key_permissions(_path: &Path) {}
+fn restore_optional_private(path: &Path, previous: Option<&[u8]>) -> Result<()> {
+    match previous {
+        Some(bytes) => crate::state_file::write_private_atomic(path, bytes),
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => {
+                Err(error).with_context(|| format!("无法移除新建的 CA 文件 {}", path.display()))
+            }
+        },
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -299,6 +320,39 @@ mod tests {
         let first = CertificateAuthority::ensure(&home).unwrap();
         let second = CertificateAuthority::reset(&home).unwrap();
         assert_ne!(first.fingerprint(), second.fingerprint());
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ca_certificate_and_private_key_are_private_from_the_start() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = temp_home();
+        let ca = CertificateAuthority::ensure(&home).unwrap();
+        assert_eq!(
+            fs::metadata(ca.paths().cert).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(ca.paths().key).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn failed_generation_restores_the_previous_private_key() {
+        let home = temp_home();
+        let ca_dir = home.join("ca");
+        fs::create_dir_all(&ca_dir).unwrap();
+        let old_key = b"previous-key-marker";
+        fs::write(ca_dir.join("root-ca.key"), old_key).unwrap();
+        // Renaming the new certificate over an existing directory fails after
+        // the key was written, exercising the compensation path.
+        fs::create_dir(ca_dir.join("root-ca.crt")).unwrap();
+        assert!(CertificateAuthority::generate(&home).is_err());
+        assert_eq!(fs::read(ca_dir.join("root-ca.key")).unwrap(), old_key);
         let _ = fs::remove_dir_all(home);
     }
 

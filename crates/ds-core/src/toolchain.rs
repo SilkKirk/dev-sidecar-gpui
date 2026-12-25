@@ -12,7 +12,6 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Mutex, OnceLock},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -1016,40 +1015,7 @@ fn set_pip_global_value(original: &str, managed_key: &str, value: &str) -> Strin
 }
 
 fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().context("工具配置快照路径没有父目录")?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("snapshot");
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let temp = parent.join(format!(".{file_name}.tmp-{}-{nonce}", std::process::id()));
-    let result = (|| -> Result<()> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&temp)
-            .with_context(|| format!("无法创建临时快照文件 {}", temp.display()))?;
-        file.write_all(bytes)
-            .with_context(|| format!("无法写入临时快照文件 {}", temp.display()))?;
-        file.sync_all()
-            .with_context(|| format!("无法同步临时快照文件 {}", temp.display()))?;
-        restrict_private_permissions(&temp);
-        fs::rename(&temp, path)
-            .with_context(|| format!("无法替换工具配置快照 {}", path.display()))?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
+    crate::state_file::write_private_atomic(path, bytes).context("无法写入工具配置快照")
 }
 
 #[cfg(unix)]
