@@ -900,17 +900,16 @@ async fn send_upstream_request(
     {
         return Err((error, 502, "Bad Gateway"));
     }
-    if !pending_upgrade_bytes.is_empty() {
-        if let Err(error) = write_and_flush_with_timeout(
+    if !pending_upgrade_bytes.is_empty()
+        && let Err(error) = write_and_flush_with_timeout(
             upstream,
             pending_upgrade_bytes,
             timeout_duration,
             "发送 WebSocket 升级初始数据",
         )
         .await
-        {
-            return Err((error, 502, "Bad Gateway"));
-        }
+    {
+        return Err((error, 502, "Bad Gateway"));
     }
     match timeout(timeout_duration, upstream.read(first)).await {
         Ok(Ok(0)) => Err(("上游返回了空响应".to_string(), 502, "Bad Gateway")),
