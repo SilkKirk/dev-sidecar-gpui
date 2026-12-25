@@ -27,6 +27,9 @@ pub struct Config {
     /// Opt-in, process-local DNS preference and user-space upstream routing.
     #[serde(default)]
     pub dns_routing: DnsRoutingConfig,
+    /// Bounded retention for the privacy-preserving traffic JSONL log.
+    #[serde(default)]
+    pub logs: LoggingConfig,
     /// Whether the application registers a per-user run-at-login entry.
     /// Stored so the UI reflects the intended state; the actual registry entry
     /// is written only when the user explicitly toggles it.
@@ -119,6 +122,12 @@ impl Config {
         self.dns_routing
             .validate()
             .context("dns_routing 配置校验失败")?;
+        if !(1024..=1_073_741_824).contains(&self.logs.max_file_bytes) {
+            bail!("logs.max_file_bytes 必须在 1024..=1073741824 之间");
+        }
+        if self.logs.max_archived_files > 32 {
+            bail!("logs.max_archived_files 必须在 0..=32 之间");
+        }
 
         let mut ids = std::collections::HashSet::new();
         for rule in &self.rules {
@@ -230,6 +239,29 @@ impl Default for SystemProxyConfig {
                 "192.168.*".into(),
                 "<local>".into(),
             ],
+        }
+    }
+}
+
+pub const DEFAULT_LOG_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub const DEFAULT_LOG_MAX_ARCHIVED_FILES: u8 = 4;
+
+/// Rotation policy for the local traffic JSONL log.
+///
+/// `max_file_bytes` is the threshold for starting a new active file; a single
+/// JSON line is never split, so the active file may exceed it by one record.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct LoggingConfig {
+    pub max_file_bytes: u64,
+    pub max_archived_files: u8,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: DEFAULT_LOG_MAX_FILE_BYTES,
+            max_archived_files: DEFAULT_LOG_MAX_ARCHIVED_FILES,
         }
     }
 }
@@ -668,6 +700,28 @@ mod tests {
             ..DnsRoutingConfig::default()
         };
         assert!(routing.validate().is_err());
+    }
+
+    #[test]
+    fn logging_policy_is_bounded_and_legacy_configs_keep_defaults() {
+        let defaults = Config::default();
+        assert_eq!(defaults.logs.max_file_bytes, 16 * 1024 * 1024);
+        assert_eq!(defaults.logs.max_archived_files, 4);
+        let legacy: Config = serde_json::from_str(r#"{"version":1,"server":{}}"#).unwrap();
+        assert_eq!(legacy.logs, defaults.logs);
+        legacy.validate().unwrap();
+
+        for bytes in [1023, 1_073_741_825] {
+            let mut invalid = Config::default();
+            invalid.logs.max_file_bytes = bytes;
+            assert!(invalid.validate().is_err());
+        }
+        let mut invalid = Config::default();
+        invalid.logs.max_archived_files = 33;
+        assert!(invalid.validate().is_err());
+        let mut zero_archives = Config::default();
+        zero_archives.logs.max_archived_files = 0;
+        zero_archives.validate().unwrap();
     }
 
     fn temp_home() -> PathBuf {

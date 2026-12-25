@@ -2,13 +2,16 @@ use std::{
     collections::VecDeque,
     fs::{self, OpenOptions},
     io::Write as _,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Mutex,
     time::Instant,
 };
 
+use anyhow::{Context, Result};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
+
+use crate::config::LoggingConfig;
 
 const MAX_RECENT_RECORDS: usize = 300;
 
@@ -71,6 +74,9 @@ pub struct StatsSnapshot {
     pub started_at: Option<String>,
     pub uptime_secs: u64,
     pub recent: Vec<TrafficRecord>,
+    pub log_enabled: bool,
+    pub log_write_failures: u64,
+    pub last_log_error: Option<String>,
 }
 
 #[derive(Default)]
@@ -92,14 +98,26 @@ struct StatsInner {
     started_at: Option<String>,
 }
 
+#[derive(Default)]
+struct LogHealth {
+    write_failures: u64,
+    last_error: Option<String>,
+}
+
 /// Thread-safe in-memory traffic statistics with optional JSONL persistence.
 pub struct Stats {
     inner: Mutex<StatsInner>,
     log_file: Option<PathBuf>,
+    log_policy: LoggingConfig,
+    log_health: Mutex<LogHealth>,
 }
 
 impl Stats {
     pub fn new(log_file: Option<PathBuf>) -> Self {
+        Self::with_logging(log_file, LoggingConfig::default())
+    }
+
+    pub fn with_logging(log_file: Option<PathBuf>, log_policy: LoggingConfig) -> Self {
         Self {
             inner: Mutex::new(StatsInner {
                 counters: Counters::default(),
@@ -109,6 +127,8 @@ impl Stats {
                 started_at: None,
             }),
             log_file,
+            log_policy,
+            log_health: Mutex::new(LogHealth::default()),
         }
     }
 
@@ -146,21 +166,14 @@ impl Stats {
             record
         };
 
-        if let Some(path) = &self.log_file {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path)
-                && let Ok(line) = serde_json::to_string(&logged)
-            {
-                let _ = writeln!(file, "{line}");
-            }
+        if self.log_file.is_some() {
+            self.persist_log_record(&logged);
         }
     }
 
     pub fn snapshot(&self) -> StatsSnapshot {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        StatsSnapshot {
+        let mut snapshot = StatsSnapshot {
             total: inner.counters.total,
             forwarded: inner.counters.forwarded,
             redirected: inner.counters.redirected,
@@ -174,12 +187,168 @@ impl Stats {
                 .map(|started| started.elapsed().as_secs())
                 .unwrap_or(0),
             recent: inner.recent.iter().cloned().collect(),
-        }
+            log_enabled: self.log_file.is_some(),
+            log_write_failures: 0,
+            last_log_error: None,
+        };
+        drop(inner);
+        let health = self.log_health.lock().unwrap_or_else(|e| e.into_inner());
+        snapshot.log_write_failures = health.write_failures;
+        snapshot.last_log_error = health.last_error.clone();
+        snapshot
     }
 
     pub fn clear_recent(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.recent.clear();
+    }
+
+    fn persist_log_record(&self, record: &TrafficRecord) {
+        let Some(path) = self.log_file.as_deref() else {
+            return;
+        };
+        let result = (|| -> Result<()> {
+            let line = serde_json::to_string(record).context("无法序列化流量日志记录")?;
+            append_bounded_line(path, line.as_bytes(), self.log_policy)
+        })();
+        let mut health = self.log_health.lock().unwrap_or_else(|e| e.into_inner());
+        match result {
+            Ok(()) => health.last_error = None,
+            Err(error) => {
+                health.write_failures = health.write_failures.saturating_add(1);
+                health.last_error = Some(format!("流量日志写入失败：{error:#}"));
+            }
+        }
+    }
+}
+
+fn append_bounded_line(path: &Path, line: &[u8], policy: LoggingConfig) -> Result<()> {
+    let parent = path.parent().context("流量日志路径没有父目录")?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("无法创建流量日志目录 {}", parent.display()))?;
+    enforce_archive_limit(path, usize::from(policy.max_archived_files))?;
+    let current_size = match fs::metadata(path) {
+        Ok(metadata) => metadata.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("无法读取流量日志大小 {}", path.display()));
+        }
+    };
+    let payload_len = line.len().saturating_add(1) as u64;
+    let limit = policy.max_file_bytes.max(1);
+    if current_size > 0 && current_size.saturating_add(payload_len) > limit {
+        rotate_log(path, usize::from(policy.max_archived_files))?;
+    }
+    let mut payload = Vec::with_capacity(line.len() + 1);
+    payload.extend_from_slice(line);
+    payload.push(b'\n');
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("无法打开流量日志 {}", path.display()))?;
+    file.write_all(&payload)
+        .with_context(|| format!("无法追加流量日志 {}", path.display()))?;
+    file.flush()
+        .with_context(|| format!("无法刷新流量日志 {}", path.display()))
+}
+
+fn archive_path(path: &Path, index: usize) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{index}"));
+    PathBuf::from(name)
+}
+
+fn enforce_archive_limit(path: &Path, max_archives: usize) -> Result<()> {
+    let parent = path.parent().context("流量日志路径没有父目录")?;
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(());
+    };
+    let prefix = format!("{file_name}.");
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("无法检查流量日志归档目录 {}", parent.display()));
+        }
+    };
+    for entry in entries {
+        let entry = entry.with_context(|| format!("无法读取日志目录项 {}", parent.display()))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(suffix) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if suffix.is_empty() || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let keep = suffix
+            .parse::<usize>()
+            .map(|index| index > 0 && index <= max_archives)
+            .unwrap_or(false);
+        if !keep {
+            match fs::remove_file(entry.path()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("无法清理流量日志归档 {}", entry.path().display())
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rotate_log(path: &Path, max_archives: usize) -> Result<()> {
+    if max_archives == 0 {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("无法轮转清空流量日志 {}", path.display()));
+            }
+        }
+    }
+    let oldest = archive_path(path, max_archives);
+    match fs::remove_file(&oldest) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("无法移除最旧流量日志归档 {}", oldest.display()));
+        }
+    }
+    for index in (1..max_archives).rev() {
+        let from = archive_path(path, index);
+        let to = archive_path(path, index + 1);
+        match fs::rename(&from, &to) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("无法轮转流量日志归档 {} → {}", from.display(), to.display())
+                });
+            }
+        }
+    }
+    let first = archive_path(path, 1);
+    match fs::rename(path, &first) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "无法轮转流量日志 {} → {}",
+                path.display(),
+                first.display()
+            )
+        }),
     }
 }
 
@@ -237,6 +406,149 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         assert_eq!(text.lines().count(), 1);
         assert!(text.contains("\"outcome\":\"mocked\""));
+        let snapshot = stats.snapshot();
+        assert!(snapshot.log_enabled);
+        assert_eq!(snapshot.log_write_failures, 0);
+        assert!(snapshot.last_log_error.is_none());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn temp_log(label: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir()
+            .join(format!("ds-core-{label}-{}-{nonce}", std::process::id()))
+            .join("traffic.jsonl")
+    }
+
+    fn seqs_in(path: &Path) -> Vec<u64> {
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text.ends_with('\n'));
+        text.lines()
+            .map(|line| serde_json::from_str::<TrafficRecord>(line).unwrap().seq)
+            .collect()
+    }
+
+    #[test]
+    fn rotation_keeps_only_complete_newest_archives_and_active_file() {
+        let path = temp_log("rotation");
+        let stats = Stats::with_logging(
+            Some(path.clone()),
+            LoggingConfig {
+                max_file_bytes: 1,
+                max_archived_files: 2,
+            },
+        );
+        for _ in 0..6 {
+            stats.record(record(Outcome::Forwarded));
+        }
+        assert_eq!(seqs_in(&path), vec![6]);
+        assert_eq!(seqs_in(&archive_path(&path, 1)), vec![5]);
+        assert_eq!(seqs_in(&archive_path(&path, 2)), vec![4]);
+        assert!(!archive_path(&path, 3).exists());
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 6);
+        assert_eq!(snapshot.log_write_failures, 0);
+        assert!(snapshot.last_log_error.is_none());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn zero_archive_policy_keeps_one_bounded_active_file() {
+        let path = temp_log("zero-archives");
+        let stats = Stats::with_logging(
+            Some(path.clone()),
+            LoggingConfig {
+                max_file_bytes: 1,
+                max_archived_files: 0,
+            },
+        );
+        for _ in 0..3 {
+            stats.record(record(Outcome::Mocked));
+        }
+        assert_eq!(seqs_in(&path), vec![3]);
+        assert!(!archive_path(&path, 1).exists());
+        let entries = fs::read_dir(path.parent().unwrap()).unwrap().count();
+        assert_eq!(entries, 1);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn log_write_failure_is_visible_and_clears_after_successful_write() {
+        let path = temp_log("health");
+        fs::create_dir_all(&path).unwrap();
+        let stats = Stats::with_logging(Some(path.clone()), LoggingConfig::default());
+        stats.record(record(Outcome::Failed));
+        stats.record(record(Outcome::Failed));
+        let failed = stats.snapshot();
+        assert_eq!(failed.total, 2);
+        assert!(failed.log_write_failures >= 2);
+        assert!(
+            failed
+                .last_log_error
+                .as_deref()
+                .is_some_and(|error| error.contains("流量日志写入失败"))
+        );
+        fs::remove_dir(&path).unwrap();
+        stats.record(record(Outcome::Forwarded));
+        let recovered = stats.snapshot();
+        assert_eq!(recovered.total, 3);
+        assert!(recovered.log_write_failures >= 2);
+        assert!(recovered.last_log_error.is_none());
+        assert_eq!(seqs_in(&path), vec![3]);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn concurrent_records_produce_only_complete_lines_and_bounded_files() {
+        let path = temp_log("concurrent");
+        let stats = std::sync::Arc::new(Stats::with_logging(
+            Some(path.clone()),
+            LoggingConfig {
+                max_file_bytes: 512,
+                max_archived_files: 3,
+            },
+        ));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let stats = stats.clone();
+                scope.spawn(move || {
+                    for _ in 0..40 {
+                        stats.record(record(Outcome::Forwarded));
+                    }
+                });
+            }
+        });
+        assert_eq!(stats.snapshot().total, 320);
+        let mut retained = 0;
+        let mut previous = 0;
+        for index in [3usize, 2, 1, 0] {
+            let file = if index == 0 {
+                path.clone()
+            } else {
+                archive_path(&path, index)
+            };
+            if !file.exists() {
+                continue;
+            }
+            let seqs = seqs_in(&file);
+            assert!(
+                seqs.windows(2).all(|pair| pair[0] < pair[1]),
+                "records must retain order inside one file"
+            );
+            if let Some(first) = seqs.first() {
+                assert!(*first > previous, "newer archives must contain newer seqs");
+                previous = *seqs.last().unwrap();
+            }
+            retained += seqs.len();
+        }
+        assert!(retained > 0 && retained < 320);
+        assert!(!archive_path(&path, 4).exists());
+        let health = stats.snapshot();
+        assert_eq!(health.log_write_failures, 0);
+        assert!(health.last_log_error.is_none());
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }
