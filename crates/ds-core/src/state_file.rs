@@ -19,7 +19,9 @@ static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 /// Write `bytes` to a temporary file in the destination directory, sync it,
 /// then replace `path` atomically. A failed commit leaves the old file intact.
 pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    write_private_atomic_with(path, bytes, fs::rename)
+    write_private_atomic_with(path, bytes, |temp, destination| {
+        fs::rename(temp, destination)
+    })
 }
 
 fn write_private_atomic_with(
@@ -100,11 +102,12 @@ fn create_private_temp(parent: &Path, path: &Path) -> Result<(PathBuf, File)> {
 fn apply_private_permissions(path: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
-    use windows_sys::Win32::Security::{
-        DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SDDL_REVISION_1,
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
-    use windows_sys::Win32::Storage::FileSystem::SetFileSecurityW;
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SetFileSecurityW,
+    };
 
     // Protected DACL: full access only for LocalSystem and the object owner
     // (this user). No inherited Administrators/Users ACE remains.

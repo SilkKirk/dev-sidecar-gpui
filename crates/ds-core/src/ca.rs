@@ -330,12 +330,13 @@ mod tests {
 
         let home = temp_home();
         let ca = CertificateAuthority::ensure(&home).unwrap();
+        let paths = ca.paths();
         assert_eq!(
-            fs::metadata(ca.paths().cert).unwrap().permissions().mode() & 0o777,
+            fs::metadata(&paths.cert).unwrap().permissions().mode() & 0o777,
             0o600
         );
         assert_eq!(
-            fs::metadata(ca.paths().key).unwrap().permissions().mode() & 0o777,
+            fs::metadata(&paths.key).unwrap().permissions().mode() & 0o777,
             0o600
         );
         let _ = fs::remove_dir_all(home);
