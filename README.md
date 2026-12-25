@@ -103,11 +103,13 @@
 
 最新版本：[**DevSidecar GPUI v0.7.1 · Windows x64（可靠性收口：系统代理/证书/传输/日志/工具链事务）**](https://github.com/SilkKirk/dev-sidecar-gpui/releases/tag/v0.7.1)。
 
-直接下载：[`dev-sidecar-gpui-windows-x64.exe`](https://github.com/SilkKirk/dev-sidecar-gpui/releases/download/v0.7.1/dev-sidecar-gpui-windows-x64.exe)（Windows x64 原生单文件，无需安装 Rust 或 Node.js，也无需 GitHub 登录；文件大小与 SHA-256 以 Release 附件校验值为准，并记录在发布验证台账中）。
+直接下载：[`dev-sidecar-gpui-windows-x64.exe`](https://github.com/SilkKirk/dev-sidecar-gpui/releases/download/v0.7.1/dev-sidecar-gpui-windows-x64.exe)（**19,383,808 字节**，Windows x64 原生单文件，无需安装 Rust 或 Node.js，也无需 GitHub 登录）。
+
+`v0.7.1` SHA-256：`E8BDF4B4192D8F84A4160F29DFB231767FD13070D03FB2EDBDCA1A2B1DB18C6F`。可执行文件未做代码签名，Windows SmartScreen 可能提示未知发布者；请只从本仓库 Release 下载并核对哈希。
 
 `v0.7.1` 累积发布 `v0.7.0` 后的可靠性修复，并保留 `v0.7.0` 全部功能（DNS 优选、流式请求体、WebSocket 空闲超时、PAC/规则包、macOS/Linux GNOME 命令后端等）：系统代理归属持久化与 Windows 三值/Linux GNOME 六字段原值恢复、状态读取失败可见与未知值失败关闭；证书叶缓存 TTL/LRU、Windows `certutil` 有界等待与 SHA-1 Root 列表成员核验、显式确认移除当前用户 Root、CA reset 回滚；全进程连接/请求速率/流式上传/缓冲请求体并发上限，流式传输总墙钟预算、各路径读写/响应头/本地响应/请求体总期限与 framing 错误脱敏；配置原子保存/未知版本拒绝/保存失败回滚、完整配置备份显式恢复、规则包显式合并/替换、规则审计预算可见；开机自启与退出恢复缺失结果失败关闭；流量 JSONL 有界轮转/串行写入/私有权限/健康告警；工具链跨进程锁、私有原子快照及 W10 待完成意图/原子目标替换/启动恢复。旧版本继续保留用于追溯，Windows 用户请下载 `v0.7.1`。
 
-`v0.7.1` 为累积可靠性版本，不包含每目标并发配额、不透明 CONNECT/默认 WebSocket 总寿命上限或统一剩余总预算；macOS/Linux 后端仍为 fake runner 验证、未目标平台实机验证。可执行文件未签名，SHA-256 与发布验证信息见 Release 说明及[后续迁移开发文档](docs/MIGRATION-FOLLOWUP.md)。
+`v0.7.1` 为累积可靠性版本，不包含每目标并发配额、不透明 CONNECT/默认 WebSocket 总寿命上限或统一剩余总预算；macOS/Linux 后端仍为 fake runner 验证、未目标平台实机验证。构建提交 `e29f6cdf40ca8f6cc5a4964e43825df86f5c27b2`（`main`，tag `v0.7.1`）的 CI run [`51815775664`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51815775664) 全绿，Windows `ds-core` 241 passed / Ubuntu portable core 242 passed；发布记录见[后续迁移开发文档](docs/MIGRATION-FOLLOWUP.md)。
 
 ## 获取构建产物
 
