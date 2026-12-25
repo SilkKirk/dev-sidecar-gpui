@@ -241,8 +241,7 @@ fn append_bounded_line(path: &Path, line: &[u8], policy: LoggingConfig) -> Resul
         Ok(metadata) => metadata.len(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
         Err(error) => {
-            return Err(error)
-                .with_context(|| format!("无法读取流量日志大小 {}", path.display()));
+            return Err(error).with_context(|| format!("无法读取流量日志大小 {}", path.display()));
         }
     };
     let payload_len = line.len().saturating_add(1) as u64;
@@ -348,13 +347,8 @@ fn rotate_log(path: &Path, max_archives: usize) -> Result<()> {
     match fs::rename(path, &first) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| {
-            format!(
-                "无法轮转流量日志 {} → {}",
-                path.display(),
-                first.display()
-            )
-        }),
+        Err(error) => Err(error)
+            .with_context(|| format!("无法轮转流量日志 {} → {}", path.display(), first.display())),
     }
 }
 
@@ -504,6 +498,33 @@ mod tests {
         assert!(recovered.log_write_failures >= 2);
         assert!(recovered.last_log_error.is_none());
         assert_eq!(seqs_in(&path), vec![3]);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_log_is_reported_and_recovers_after_permission_fix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = temp_log("read-only");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        let stats = Stats::with_logging(Some(path.clone()), LoggingConfig::default());
+        stats.record(record(Outcome::Forwarded));
+        let failed = stats.snapshot();
+        assert_eq!(failed.total, 1);
+        assert_eq!(failed.log_write_failures, 1);
+        assert!(failed.last_log_error.is_some());
+        assert_eq!(fs::read(&path).unwrap(), b"");
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        stats.record(record(Outcome::Forwarded));
+        let recovered = stats.snapshot();
+        assert_eq!(recovered.total, 2);
+        assert_eq!(recovered.log_write_failures, 1);
+        assert!(recovered.last_log_error.is_none());
+        assert_eq!(seqs_in(&path), vec![2]);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
