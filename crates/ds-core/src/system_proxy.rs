@@ -23,15 +23,29 @@ pub struct SystemProxyStatus {
     pub server: Option<String>,
 }
 
+/// GNOME per-user proxy settings that the Linux backend overwrites.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GnomeOriginalProxy {
+    pub mode: String,
+    pub http_host: String,
+    pub http_port: u16,
+    pub https_host: String,
+    pub https_port: u16,
+    pub ignore_hosts: Vec<String>,
+}
+
 /// Original current-user proxy values captured before this application changes
-/// them. `None` fields mean the registry value was absent. On non-Windows
-/// backends no snapshot is captured yet.
+/// them. Windows uses the `proxy_*` fields (`None` means the registry value was
+/// absent); Linux uses `gnome`. macOS snapshots are not captured yet.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct OriginalSystemProxy {
     pub proxy_enable: Option<u32>,
     pub proxy_server: Option<String>,
     pub proxy_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gnome: Option<GnomeOriginalProxy>,
 }
 
 pub fn is_supported() -> bool {
@@ -121,6 +135,7 @@ mod platform {
             proxy_enable,
             proxy_server,
             proxy_override,
+            gnome: None,
         }))
     }
 
@@ -198,10 +213,29 @@ mod platform {
 
     use super::{OriginalSystemProxy, SystemProxyStatus};
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn capture_original() -> Result<Option<OriginalSystemProxy>> {
+        let gnome = super::portable::native_capture_original()?;
+        Ok(Some(OriginalSystemProxy {
+            gnome: Some(gnome),
+            ..Default::default()
+        }))
+    }
+
+    #[cfg(not(target_os = "linux"))]
     pub(super) fn capture_original() -> Result<Option<OriginalSystemProxy>> {
         Ok(None)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn restore_original(original: &OriginalSystemProxy) -> Result<()> {
+        let Some(gnome) = &original.gnome else {
+            anyhow::bail!("GNOME 原配置快照缺失或不完整，未恢复系统代理；请手动检查系统代理设置");
+        };
+        super::portable::native_restore_original(gnome)
+    }
+
+    #[cfg(not(target_os = "linux"))]
     pub(super) fn restore_original(_original: &OriginalSystemProxy) -> Result<()> {
         anyhow::bail!("当前平台暂不支持恢复系统代理原配置，请手动检查系统代理设置")
     }

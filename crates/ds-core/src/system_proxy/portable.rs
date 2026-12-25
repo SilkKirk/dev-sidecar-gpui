@@ -13,6 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(any(test, target_os = "linux"))]
+use super::GnomeOriginalProxy;
 use super::SystemProxyStatus;
 
 #[derive(Debug, Clone)]
@@ -208,8 +210,8 @@ mod gnome {
     use anyhow::{Context, Result, bail};
 
     use super::{
-        CommandOutput, CommandRunner, SystemProxyStatus, display_server, proxy_host_port, run_ok,
-        supported_status, validate_bypass,
+        CommandOutput, CommandRunner, GnomeOriginalProxy, SystemProxyStatus, display_server,
+        proxy_host_port, run_ok, supported_status, validate_bypass,
     };
 
     const PROXY_SCHEMA: &str = "org.gnome.system.proxy";
@@ -282,6 +284,60 @@ mod gnome {
         pub(super) fn disable(&self) -> Result<()> {
             self.set(PROXY_SCHEMA, "mode", "'none'")
         }
+
+        pub(super) fn capture_original(&self) -> Result<GnomeOriginalProxy> {
+            let mode = parse_gvariant_string(&self.get(PROXY_SCHEMA, "mode")?)?;
+            let http_host = parse_gvariant_string(&self.get(HTTP_SCHEMA, "host")?)?;
+            let http_port = parse_gvariant_u16(&self.get(HTTP_SCHEMA, "port")?)?;
+            let https_host = parse_gvariant_string(&self.get(HTTPS_SCHEMA, "host")?)?;
+            let https_port = parse_gvariant_u16(&self.get(HTTPS_SCHEMA, "port")?)?;
+            let ignore_hosts =
+                parse_gvariant_string_array(&self.get(PROXY_SCHEMA, "ignore-hosts")?)?;
+            let original = GnomeOriginalProxy {
+                mode,
+                http_host,
+                http_port,
+                https_host,
+                https_port,
+                ignore_hosts,
+            };
+            validate_gnome_original(&original)?;
+            Ok(original)
+        }
+
+        pub(super) fn restore_original(&self, original: &GnomeOriginalProxy) -> Result<()> {
+            validate_gnome_original(original)?;
+            let ignore_hosts = gvariant_string_array(&original.ignore_hosts)?;
+            self.set(PROXY_SCHEMA, "ignore-hosts", &ignore_hosts)?;
+            let http_host = gvariant_string(&original.http_host)?;
+            let https_host = gvariant_string(&original.https_host)?;
+            self.set(HTTP_SCHEMA, "host", &http_host)?;
+            self.set(HTTP_SCHEMA, "port", &original.http_port.to_string())?;
+            self.set(HTTPS_SCHEMA, "host", &https_host)?;
+            self.set(HTTPS_SCHEMA, "port", &original.https_port.to_string())?;
+            let mode = gvariant_string(&original.mode)?;
+            // Restore mode last so partially restored endpoints are not
+            // activated while the old manual mode is already in effect.
+            self.set(PROXY_SCHEMA, "mode", &mode)
+        }
+    }
+
+    fn validate_gnome_original(original: &GnomeOriginalProxy) -> Result<()> {
+        if !matches!(original.mode.as_str(), "none" | "manual" | "auto") {
+            bail!("GNOME 系统代理原 mode 无效");
+        }
+        if original.ignore_hosts.len() > 512 {
+            bail!("GNOME 系统代理原绕过列表过长");
+        }
+        for value in [&original.http_host, &original.https_host]
+            .into_iter()
+            .chain(original.ignore_hosts.iter())
+        {
+            if value.len() > 4096 || value.chars().any(char::is_control) {
+                bail!("GNOME 系统代理原配置字符串无效");
+            }
+        }
+        Ok(())
     }
 
     fn gvariant_string(value: &str) -> Result<String> {
@@ -340,6 +396,61 @@ mod gnome {
         let raw = raw.trim();
         let raw = raw.strip_prefix("uint32 ").unwrap_or(raw).trim();
         raw.parse::<u16>().context("gsettings 端口输出无效")
+    }
+
+    fn parse_gvariant_string_array(raw: &str) -> Result<Vec<String>> {
+        let raw = raw.trim();
+        let raw = raw.strip_prefix("@as").unwrap_or(raw).trim();
+        let inner = raw
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .context("gsettings 字符串数组输出格式无效")?
+            .trim();
+        if inner.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut values = Vec::new();
+        let mut characters = inner.chars().peekable();
+        loop {
+            while characters.peek().is_some_and(|ch| ch.is_whitespace()) {
+                characters.next();
+            }
+            if characters.next() != Some('\'') {
+                bail!("gsettings 字符串数组元素缺少引号");
+            }
+            let mut value = String::new();
+            loop {
+                let Some(character) = characters.next() else {
+                    bail!("gsettings 字符串数组元素未闭合");
+                };
+                match character {
+                    '\\' => {
+                        let Some(escaped) = characters.next() else {
+                            bail!("gsettings 字符串数组转义不完整");
+                        };
+                        if !matches!(escaped, '\\' | '\'') {
+                            bail!("gsettings 字符串数组包含不支持的转义");
+                        }
+                        value.push(escaped);
+                    }
+                    '\'' => break,
+                    other => value.push(other),
+                }
+            }
+            values.push(value);
+            if values.len() > 512 {
+                bail!("gsettings 字符串数组元素过多");
+            }
+            while characters.peek().is_some_and(|ch| ch.is_whitespace()) {
+                characters.next();
+            }
+            match characters.next() {
+                None => break,
+                Some(',') => continue,
+                Some(_) => bail!("gsettings 字符串数组元素分隔符无效"),
+            }
+        }
+        Ok(values)
     }
 }
 
@@ -532,6 +643,16 @@ pub(super) fn native_disable() -> Result<()> {
     gnome::GnomeProxy::new(SystemCommandRunner).disable()
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn native_capture_original() -> Result<super::GnomeOriginalProxy> {
+    gnome::GnomeProxy::new(SystemCommandRunner).capture_original()
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn native_restore_original(original: &super::GnomeOriginalProxy) -> Result<()> {
+    gnome::GnomeProxy::new(SystemCommandRunner).restore_original(original)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -689,6 +810,131 @@ mod tests {
                 .iter()
                 .all(|(_, args)| !args.contains(&"'manual'".to_string()))
         );
+    }
+
+    #[test]
+    fn gnome_capture_reads_all_original_keys_and_parses_escaped_array() {
+        let runner = FakeRunner::with(vec![
+            ok("'manual'\n"),
+            ok("'proxy.corp'\n"),
+            ok("uint32 8080\n"),
+            ok("'secure.corp'\n"),
+            ok("uint32 8443\n"),
+            ok(r#"['localhost', '*.local', 'it\'s']"#),
+        ]);
+        let proxy = gnome::GnomeProxy::new(runner);
+        let original = proxy.capture_original().unwrap();
+        assert_eq!(original.mode, "manual");
+        assert_eq!(original.http_host, "proxy.corp");
+        assert_eq!(original.http_port, 8080);
+        assert_eq!(original.https_host, "secure.corp");
+        assert_eq!(original.https_port, 8443);
+        assert_eq!(original.ignore_hosts, ["localhost", "*.local", "it's"]);
+        let calls = proxy.runner.calls();
+        assert_eq!(calls.len(), 6);
+        assert_eq!(
+            calls[0],
+            call("gsettings", &["get", "org.gnome.system.proxy", "mode"])
+        );
+        assert_eq!(
+            calls[5],
+            call(
+                "gsettings",
+                &["get", "org.gnome.system.proxy", "ignore-hosts"]
+            )
+        );
+        assert!(calls.iter().all(|(program, _)| program == "gsettings"));
+    }
+
+    #[test]
+    fn gnome_capture_accepts_empty_array_and_rejects_malformed_values() {
+        let runner = FakeRunner::with(vec![
+            ok("'none'\n"),
+            ok("''\n"),
+            ok("uint32 0\n"),
+            ok("''\n"),
+            ok("uint32 0\n"),
+            ok("@as []\n"),
+        ]);
+        let proxy = gnome::GnomeProxy::new(runner);
+        let original = proxy.capture_original().unwrap();
+        assert_eq!(original.mode, "none");
+        assert!(original.ignore_hosts.is_empty());
+
+        assert!(gnome::parse_gvariant_string_array("['unterminated]").is_err());
+        assert!(gnome::parse_gvariant_string_array("['ok' 'missing-comma']").is_err());
+        assert!(gnome::parse_gvariant_string_array("[\"wrong-quote\"]").is_err());
+        assert!(gnome::parse_gvariant_string_array("not-an-array").is_err());
+    }
+
+    #[test]
+    fn gnome_restore_writes_original_values_with_mode_last() {
+        let original = GnomeOriginalProxy {
+            mode: "manual".into(),
+            http_host: "proxy.corp".into(),
+            http_port: 8080,
+            https_host: "secure.corp".into(),
+            https_port: 8443,
+            ignore_hosts: vec!["localhost".into(), "*.local".into()],
+        };
+        let runner = FakeRunner::with(vec![ok(""); 6]);
+        let proxy = gnome::GnomeProxy::new(runner);
+        proxy.restore_original(&original).unwrap();
+        let calls = proxy.runner.calls();
+        assert_eq!(
+            calls[0],
+            call(
+                "gsettings",
+                &[
+                    "set",
+                    "org.gnome.system.proxy",
+                    "ignore-hosts",
+                    "['localhost', '*.local']",
+                ]
+            )
+        );
+        assert_eq!(
+            calls[1],
+            call(
+                "gsettings",
+                &["set", "org.gnome.system.proxy.http", "host", "'proxy.corp'"]
+            )
+        );
+        assert_eq!(
+            calls[2],
+            call(
+                "gsettings",
+                &["set", "org.gnome.system.proxy.http", "port", "8080"]
+            )
+        );
+        assert_eq!(
+            calls[4],
+            call(
+                "gsettings",
+                &["set", "org.gnome.system.proxy.https", "port", "8443"]
+            )
+        );
+        assert_eq!(
+            calls[5],
+            call(
+                "gsettings",
+                &["set", "org.gnome.system.proxy", "mode", "'manual'"]
+            )
+        );
+    }
+
+    #[test]
+    fn gnome_original_snapshot_rejects_unknown_mode_and_oversized_values() {
+        let mut original = GnomeOriginalProxy {
+            mode: "unknown".into(),
+            ..Default::default()
+        };
+        assert!(gnome::validate_gnome_original(&original).is_err());
+        original.mode = "manual".into();
+        original.ignore_hosts = vec!["a".repeat(4097)];
+        assert!(gnome::validate_gnome_original(&original).is_err());
+        original.ignore_hosts = vec!["ok\nvalue".into()];
+        assert!(gnome::validate_gnome_original(&original).is_err());
     }
 
     #[test]

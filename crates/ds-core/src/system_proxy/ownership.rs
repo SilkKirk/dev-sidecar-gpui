@@ -60,6 +60,22 @@ fn validate_original(original: &OriginalSystemProxy) -> Result<()> {
             bail!("系统代理原配置快照中的字符串无效");
         }
     }
+    if let Some(gnome) = &original.gnome {
+        if !matches!(gnome.mode.as_str(), "none" | "manual" | "auto") {
+            bail!("系统代理原配置快照中的 GNOME 模式无效");
+        }
+        for value in [&gnome.http_host, &gnome.https_host]
+            .into_iter()
+            .chain(gnome.ignore_hosts.iter())
+        {
+            if value.len() > 4096 || value.chars().any(|character| character.is_control()) {
+                bail!("系统代理原配置快照中的 GNOME 字符串无效");
+            }
+        }
+        if gnome.ignore_hosts.len() > 512 {
+            bail!("系统代理原配置快照中的 GNOME 绕过列表过长");
+        }
+    }
     Ok(())
 }
 
@@ -402,6 +418,7 @@ mod tests {
             proxy_enable: Some(1),
             proxy_server: Some("10.0.0.1:8080".into()),
             proxy_override: Some("localhost;*.local".into()),
+            gnome: None,
         };
         let restored = RefCell::new(None);
         enable_with_snapshot_backend(
@@ -438,12 +455,87 @@ mod tests {
     }
 
     #[test]
+    fn gnome_original_snapshot_round_trips_and_is_forwarded_on_disable() {
+        let home = temp_home();
+        let gnome = crate::system_proxy::GnomeOriginalProxy {
+            mode: "manual".into(),
+            http_host: "proxy.corp".into(),
+            http_port: 8080,
+            https_host: "secure.corp".into(),
+            https_port: 8443,
+            ignore_hosts: vec!["localhost".into(), "*.local".into()],
+        };
+        let original = OriginalSystemProxy {
+            gnome: Some(gnome.clone()),
+            ..Default::default()
+        };
+        enable_with_snapshot_backend(
+            &home,
+            "127.0.0.1:31181",
+            &[],
+            Some(original.clone()),
+            |_, _| Ok(()),
+            |_| Ok(()),
+            || panic!("status must not run on success"),
+        )
+        .unwrap();
+        let serialized = fs::read_to_string(ownership_path(&home)).unwrap();
+        assert!(serialized.contains("\"gnome\""));
+        assert!(!serialized.contains("\"proxy_enable\""));
+        let loaded = load_ownership(&home).unwrap().unwrap();
+        assert_eq!(loaded.original.as_ref(), Some(&original));
+
+        let restored = RefCell::new(None);
+        disable_with_backend(
+            &home,
+            || panic!("disable must not run when GNOME snapshot exists"),
+            |value| {
+                restored.borrow_mut().replace(value.clone());
+                Ok(())
+            },
+            || SystemProxyStatus {
+                supported: true,
+                enabled: true,
+                server: Some("127.0.0.1:31181".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(restored.borrow().as_ref(), Some(&original));
+        assert_eq!(load_ownership(&home).unwrap(), None);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn gnome_original_snapshot_rejects_invalid_mode_and_oversized_list_on_load() {
+        let home = temp_home();
+        let invalid = OriginalSystemProxy {
+            gnome: Some(crate::system_proxy::GnomeOriginalProxy {
+                mode: "invalid".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(SystemProxyOwnership::with_original("127.0.0.1:31181", Some(invalid)).is_err());
+        let oversized = OriginalSystemProxy {
+            gnome: Some(crate::system_proxy::GnomeOriginalProxy {
+                mode: "manual".into(),
+                ignore_hosts: vec!["x".into(); 513],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(SystemProxyOwnership::with_original("127.0.0.1:31181", Some(oversized)).is_err());
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
     fn enable_failure_restores_original_and_clears_marker_only_when_restore_succeeds() {
         let home = temp_home();
         let original = OriginalSystemProxy {
             proxy_enable: Some(0),
             proxy_server: None,
             proxy_override: Some("localhost".into()),
+            gnome: None,
         };
         let restored = RefCell::new(None);
         let result = enable_with_snapshot_backend(
@@ -484,6 +576,7 @@ mod tests {
             proxy_enable: Some(1),
             proxy_server: Some("10.0.0.1:8080".into()),
             proxy_override: None,
+            gnome: None,
         };
         enable_with_snapshot_backend(
             &home,
@@ -566,6 +659,7 @@ mod tests {
             proxy_enable: Some(0),
             proxy_server: Some("10.0.0.1:8080".into()),
             proxy_override: None,
+            gnome: None,
         };
         let existing =
             SystemProxyOwnership::with_original("127.0.0.1:31181", Some(original.clone())).unwrap();
