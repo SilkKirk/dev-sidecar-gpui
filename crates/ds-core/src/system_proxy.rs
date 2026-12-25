@@ -17,6 +17,11 @@ pub use ownership::{
 };
 
 #[derive(Debug, Clone, Default)]
+/// Known state reported by a system proxy backend.
+///
+/// Callers must use [`status`]'s `Result` to distinguish an unknown state from
+/// a known disabled state. An unsupported platform is represented by
+/// `supported = false`; it is not a read failure.
 pub struct SystemProxyStatus {
     pub supported: bool,
     pub enabled: bool,
@@ -67,25 +72,41 @@ mod platform {
 
     const INTERNET_SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
-    pub fn status() -> SystemProxyStatus {
-        let Ok(key) =
-            RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(INTERNET_SETTINGS, KEY_READ)
-        else {
-            return SystemProxyStatus {
-                supported: true,
-                ..Default::default()
-            };
+    pub fn status() -> Result<SystemProxyStatus> {
+        let key = match RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(INTERNET_SETTINGS, KEY_READ)
+        {
+            Ok(key) => key,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(SystemProxyStatus {
+                    supported: true,
+                    ..Default::default()
+                });
+            }
+            Err(error) => {
+                return Err(error)
+                    .context("无法读取当前用户 Internet Settings，系统代理状态未知");
+            }
         };
-        let enabled = key.get_value::<u32, _>("ProxyEnable").unwrap_or(0) != 0;
-        let server = key
-            .get_value::<String, _>("ProxyServer")
-            .ok()
-            .filter(|value| !value.trim().is_empty());
-        SystemProxyStatus {
+        let enabled = match key.get_value::<u32, _>("ProxyEnable") {
+            Ok(value) => value != 0,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                return Err(error).context("无法读取系统代理 ProxyEnable，状态未知");
+            }
+        };
+        let server = match key.get_value::<String, _>("ProxyServer") {
+            Ok(value) => Some(value).filter(|value| !value.trim().is_empty()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error).context("无法读取系统代理 ProxyServer，状态未知");
+            }
+        };
+        Ok(SystemProxyStatus {
             supported: true,
             enabled,
             server,
-        }
+        })
     }
 
     pub fn enable(address: &str, bypass: &[String]) -> Result<()> {
@@ -244,13 +265,13 @@ mod platform {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub fn status() -> SystemProxyStatus {
+    pub fn status() -> Result<SystemProxyStatus> {
         super::portable::native_status()
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    pub fn status() -> SystemProxyStatus {
-        SystemProxyStatus::default()
+    pub fn status() -> Result<SystemProxyStatus> {
+        Ok(SystemProxyStatus::default())
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -274,7 +295,11 @@ mod platform {
     }
 }
 
-pub fn status() -> SystemProxyStatus {
+/// Read the current-user proxy state.
+///
+/// Supported backends return an error when their state cannot be read or
+/// parsed. Callers must not substitute `enabled = false` for that error.
+pub fn status() -> Result<SystemProxyStatus> {
     platform::status()
 }
 

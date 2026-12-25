@@ -141,10 +141,17 @@ pub fn ownership_matches(status: &SystemProxyStatus, record: &SystemProxyOwnersh
 /// recorded endpoint. `Ok(None)` covers no marker and stale/non-matching
 /// markers; corrupt records surface as `Err` for an actionable UI warning.
 pub fn recoverable_ownership(home: &Path) -> Result<Option<SystemProxyOwnership>> {
+    recoverable_ownership_with(home, status)
+}
+
+fn recoverable_ownership_with(
+    home: &Path,
+    status_fn: impl FnOnce() -> Result<SystemProxyStatus>,
+) -> Result<Option<SystemProxyOwnership>> {
     let Some(record) = load_ownership(home)? else {
         return Ok(None);
     };
-    let current = status();
+    let current = status_fn().context("无法读取当前系统代理状态，不能判断归属记录是否仍有效")?;
     Ok(ownership_matches(&current, &record).then_some(record))
 }
 
@@ -153,7 +160,8 @@ pub fn recoverable_ownership(home: &Path) -> Result<Option<SystemProxyOwnership>
 /// a partially written exact endpoint stays recoverable.
 pub fn enable_owned(home: &Path, address: &str, bypass: &[String]) -> Result<()> {
     let existing = load_ownership(home).context("无法读取已有系统代理归属记录")?;
-    let original = original_for_enable(existing, &status(), || {
+    let current = status().context("无法读取当前系统代理状态，未修改系统代理")?;
+    let original = original_for_enable(existing, &current, || {
         super::platform::capture_original().context("无法读取系统代理原配置，未修改系统代理")
     })?;
     enable_with_snapshot_backend(
@@ -184,7 +192,7 @@ fn enable_with_backend(
     address: &str,
     bypass: &[String],
     enable_fn: impl FnOnce(&str, &[String]) -> Result<()>,
-    status_fn: impl FnOnce() -> SystemProxyStatus,
+    status_fn: impl FnOnce() -> Result<SystemProxyStatus>,
 ) -> Result<()> {
     enable_with_snapshot_backend(
         home,
@@ -204,7 +212,7 @@ fn enable_with_snapshot_backend(
     original: Option<OriginalSystemProxy>,
     enable_fn: impl FnOnce(&str, &[String]) -> Result<()>,
     restore_fn: impl FnOnce(&OriginalSystemProxy) -> Result<()>,
-    status_fn: impl FnOnce() -> SystemProxyStatus,
+    status_fn: impl FnOnce() -> Result<SystemProxyStatus>,
 ) -> Result<()> {
     let record = SystemProxyOwnership::with_original(address, original)?;
     save_record(home, &record).context("无法写入系统代理归属记录，未修改系统代理")?;
@@ -222,7 +230,15 @@ fn enable_with_snapshot_backend(
                     )),
                 };
             }
-            if !ownership_matches(&status_fn(), &record) {
+            let current = match status_fn() {
+                Ok(current) => current,
+                Err(status_error) => {
+                    return Err(error).context(format!(
+                        "设置系统代理失败，且无法确认当前系统代理状态，已保留归属记录：{status_error:#}"
+                    ));
+                }
+            };
+            if !ownership_matches(&current, &record) {
                 let _ = clear_ownership(home);
             }
             Err(error).context("设置系统代理失败")
@@ -240,14 +256,16 @@ fn disable_with_backend(
     home: &Path,
     disable_fn: impl FnOnce() -> Result<()>,
     restore_fn: impl FnOnce(&OriginalSystemProxy) -> Result<()>,
-    status_fn: impl FnOnce() -> SystemProxyStatus,
+    status_fn: impl FnOnce() -> Result<SystemProxyStatus>,
 ) -> Result<()> {
     let Some(record) = load_ownership(home)? else {
         disable_fn().context("关闭系统代理失败")?;
         return clear_ownership(home).context("系统代理已关闭，但清理归属记录失败");
     };
     if let Some(original) = &record.original {
-        if !ownership_matches(&status_fn(), &record) {
+        let current = status_fn()
+            .context("无法读取系统代理状态，未覆盖或恢复原配置；归属记录已保留")?;
+        if !ownership_matches(&current, &record) {
             bail!(
                 "系统代理已被外部修改，当前不再指向本应用记录的 {}；未覆盖或恢复原配置，请手动检查系统代理设置",
                 record.endpoint
@@ -372,11 +390,11 @@ mod tests {
             "127.0.0.1:31181",
             &[],
             |_, _| bail!("write failed after setting endpoint"),
-            || SystemProxyStatus {
+            || Ok(SystemProxyStatus {
                 supported: true,
                 enabled: true,
                 server: Some("127.0.0.1:31181".into()),
-            },
+            }),
         );
         assert!(partial.is_err());
         assert!(load_ownership(&home).unwrap().is_some());
@@ -386,14 +404,70 @@ mod tests {
             "127.0.0.1:31181",
             &[],
             |_, _| bail!("permission denied"),
-            || SystemProxyStatus {
+            || Ok(SystemProxyStatus {
                 supported: true,
                 enabled: false,
                 server: None,
-            },
+            }),
         );
         assert!(no_write.is_err());
         assert_eq!(load_ownership(&home).unwrap(), None);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn failed_enable_keeps_marker_when_current_state_cannot_be_read() {
+        let home = temp_home();
+        let result = enable_with_backend(
+            &home,
+            "127.0.0.1:31181",
+            &[],
+            |_, _| bail!("write failed before endpoint activation"),
+            || bail!("registry read denied"),
+        );
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("无法确认当前系统代理状态"));
+        assert!(error.contains("registry read denied"));
+        assert!(load_ownership(&home).unwrap().is_some());
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn recovery_and_disable_never_treat_status_errors_as_disabled() {
+        let home = temp_home();
+        let original = OriginalSystemProxy {
+            proxy_enable: Some(1),
+            proxy_server: Some("10.0.0.1:8080".into()),
+            ..Default::default()
+        };
+        save_record(
+            &home,
+            &SystemProxyOwnership::with_original("127.0.0.1:31181", Some(original)).unwrap(),
+        )
+        .unwrap();
+
+        let error = recoverable_ownership_with(&home, || bail!("snapshot read denied"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("无法读取当前系统代理状态"));
+        assert!(error.contains("snapshot read denied"));
+        assert!(load_ownership(&home).unwrap().is_some());
+
+        let restored = Cell::new(false);
+        let result = disable_with_backend(
+            &home,
+            || panic!("disable must not run when snapshot exists"),
+            |_| {
+                restored.set(true);
+                Ok(())
+            },
+            || bail!("gsettings status denied"),
+        );
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("无法读取系统代理状态"));
+        assert!(error.contains("gsettings status denied"));
+        assert!(!restored.get());
+        assert!(load_ownership(&home).unwrap().is_some());
         let _ = fs::remove_dir_all(home);
     }
 
@@ -428,11 +502,11 @@ mod tests {
                 *restored.borrow_mut() = Some(value.clone());
                 Ok(())
             },
-            || SystemProxyStatus {
+            || Ok(SystemProxyStatus {
                 supported: true,
                 enabled: true,
                 server: Some("127.0.0.1:31181".into()),
-            },
+            }),
         )
         .unwrap();
         assert_eq!(restored.borrow().as_ref(), Some(&original));
@@ -479,11 +553,11 @@ mod tests {
                 restored.borrow_mut().replace(value.clone());
                 Ok(())
             },
-            || SystemProxyStatus {
+            || Ok(SystemProxyStatus {
                 supported: true,
                 enabled: true,
                 server: Some("127.0.0.1:31181".into()),
-            },
+            }),
         )
         .unwrap();
         assert_eq!(restored.borrow().as_ref(), Some(&original));
@@ -582,11 +656,11 @@ mod tests {
                 called.set(true);
                 Ok(())
             },
-            || SystemProxyStatus {
+            || Ok(SystemProxyStatus {
                 supported: true,
                 enabled: true,
                 server: Some("127.0.0.1:8080".into()),
-            },
+            }),
         );
         assert!(result.is_err());
         assert!(!called.get());
