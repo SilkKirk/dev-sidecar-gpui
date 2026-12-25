@@ -5,7 +5,7 @@
 默认数据目录：
 
 ```text
-%USERPROFILE%\.dev-sidecar\
+%USERPROFILE%\.dev-sidecar-gpui\
 ├─ config.json5          # 用户配置（JSON5）
 ├─ config.json5.bak      # 最近一次覆盖保存前的完整配置（仅后续保存时存在）
 ├─ ca\
@@ -21,7 +21,7 @@
    └─ pip.json           # pip 配置的应用前快照
 ```
 
-设置环境变量 `DEVSIDECAR_HOME` 可以整体替换本应用数据目录（包括 `toolchain/` 快照），适合测试或多实例；它不会改变 Git、npm、pip 的用户级配置文件路径。
+设置环境变量 `DEVSIDECAR_HOME` 可以整体替换本应用数据目录（包括 `toolchain/` 快照），适合测试或多实例；它不会改变 Git、npm、pip 的用户级配置文件路径。默认目录是独立的 `%USERPROFILE%\.dev-sidecar-gpui\`，不再读写上游 Electron 版使用的 `%USERPROFILE%\.dev-sidecar\`；需要沿用旧目录或迁移旧配置时，可设置 `DEVSIDECAR_HOME`，或手动复制 `config.json5` 与 `ca/`。
 
 首次启动时，如果 `config.json5` 不存在，会把内置默认配置写入该路径。若已有文件但解析/校验失败，界面会显示错误、把原文件复制为 `config.invalid.json5`，并临时使用内置默认配置；修复配置后重启即可。`version` 当前仅接受 `1`；未知版本会明确拒绝，不静默按旧结构加载或覆盖。
 

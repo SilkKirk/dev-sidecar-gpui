@@ -23,8 +23,8 @@ dev-sidecar-gpui 是一个**本地开发者代理**，不是面向不可信网�
 首次启动时自动生成：
 
 ```text
-%USERPROFILE%\.dev-sidecar\ca\root-ca.crt   # 可公开的根证书
-%USERPROFILE%\.dev-sidecar\ca\root-ca.key   # 私钥，绝不能分享
+%USERPROFILE%\.dev-sidecar-gpui\ca\root-ca.crt   # 可公开的根证书
+%USERPROFILE%\.dev-sidecar-gpui\ca\root-ca.key   # 私钥，绝不能分享
 ```
 
 算法为 ECDSA P-256，有效期 10 年，主题 Common Name 为 `DevSidecar Rust Local Root CA`。叶证书只会在某主机实际进入 MITM 时签发，只存在内存缓存，有效期 365 天；进入到期前 1 天的续签窗口后会重新签发。缓存最多保留 256 个主机条目，超出时淘汰最久未使用项，已建立连接持有的 `ServerConfig` 不受影响；不会为纯隧道主机签发证书。Windows 安装按钮启动 `certutil` 流程并在后台等待其退出（最多 300 秒，超时会结束该子进程）；退出码为 0 时再运行 `certutil -hashfile <证书> SHA1` 取得证书 SHA-1，并运行 `certutil -user -store Root` 检查当前用户 Root 存储列表是否包含该完整 40 位十六进制指纹。只有精确命中才显示成功提示；未命中显示警告，核验命令失败或超时显示错误。该检查仅证明指纹出现在 store 列表中，不等同于验证系统策略、链构建或浏览器实际信任状态。应用不会自动移除旧根。Windows 也提供显式两步移除当前根证书信任：先在后台计算当前本地 `root-ca.crt` 的 SHA-1 指纹并只读核对当前用户 Root 列表是否包含它，只有包含时才进入待确认并显示完整指纹；用户点击确认后才调用 `certutil -user -delstore Root <40位SHA-1>`，执行前再次核对当前文件指纹，命令最多等待 300 秒，退出后重新列出 store 并核验该指纹已不存在才显示成功，仍存在为警告、失败为错误。该操作不删除本地证书文件、不静默清理其他证书或未知旧根，也不能代替系统策略/浏览器实际信任检查；安装、移除预览、待确认或移除运行中时拒绝重新生成或发起另一证书操作，运行中的移除不能从界面取消。其他平台只给出中性手动信任指引。重新生成根证书后，界面会警告先移除系统信任存储中的旧根。
@@ -34,7 +34,7 @@ dev-sidecar-gpui 是一个**本地开发者代理**，不是面向不可信网�
 在“证书中心”点击 **安装到当前用户** 会启动：
 
 ```powershell
-certutil -user -addstore Root "$env:USERPROFILE\.dev-sidecar\ca\root-ca.crt"
+certutil -user -addstore Root "$env:USERPROFILE\.dev-sidecar-gpui\ca\root-ca.crt"
 ```
 
 请在 Windows 弹出的安全警告中确认。只信任你确认来源的证书。安装后通常需要重启浏览器。
@@ -78,7 +78,7 @@ macOS / Linux GNOME 的配置后端（阶段 5.1 首增量）仍未在目标平�
 - 包源临时环境片段（阶段 5.4 安全导出）只生成并复制文本：不落盘、不执行 shell、不写当前用户/系统环境变量、不写注册表，也不改变持久包源配置。生成入口只接受 npm/pip，URL 必须通过 HTTPS、无内嵌凭据、无查询串/片段及无空白/控制字符校验，并进一步限定 ASCII 安全字符 `[A-Za-z0-9:/._~+-]` 和 2048 字节上限；PowerShell 使用单引号赋值、cmd 使用 `set "VAR=..."`、POSIX shell 使用 `export VAR='...'` 并对值中单引号作 `'\''` 转义（当前 ASCII 白名单已拒绝引号，转义为纵深防御），仅输出 `NPM_CONFIG_REGISTRY` 或 `PIP_INDEX_URL`，不含代理变量或任意命令。界面只在 Applied 的 `applied_source`（或官方默认）及 NotApplied 中可精确识别的内置预设/官方默认时显示；Modified、Invalid 或含隐藏部分/自定义 `observed_source` 不生成，且脱敏展示文本绝不作为片段输入。按钮只写剪贴板并提示仅当前 shell 生效；应用不读取剪贴板、不记录片段/URL 到流量日志。持久环境变量自动化的设计门 [RFC 5.4](RFC-5.4-ENV-AUTOMATION.md) 结论为暂缓实现（No-Go for now），仍未实现；不得把此安全导出描述为自动设置或回滚环境。若未来另开实现，仅可评估 Windows 当前用户两个固定变量，必须保留敏感原文快照、冲突拒绝、部分失败回滚与 fake backend 测试，不得由测试或开发机修改真实用户环境/注册表或广播。
 - 代理设置不会关闭 `http.sslVerify`、`strict-ssl` 或其他 TLS 证书校验，也不会因代理操作自动新增软件源/镜像。npm/pip 包源切换只接受 HTTPS URL（拒绝内嵌凭据、查询串、片段与控制字符），只写 `registry` 或 `[global] index-url`；不会改 `strict-ssl`、`cafile`、`trusted-host`、`extra-index-url`、`@scope:registry` 等其他键。用户保留的额外源/信任设置仍生效，应自行审计。
 - 内置包源预设指向 npm 官方 registry、npmmirror、PyPI 官方与清华 PyPI 镜像。第三方镜像会看到你的包名、请求元数据与公网 IP，可能滞后、不可用或改变内容呈现；本应用不探测其可用性，也不验证包签名/哈希，完整性校验仍由 npm/pip 客户端完成。HTTPS 保护传输不等于对镜像内容背书。
-- 应用前的配置原文保存在 `%USERPROFILE%\.dev-sidecar\toolchain\*.json`（或 `DEVSIDECAR_HOME` 指定的数据目录）。v2 快照记录代理 URL 与/或包源 URL，并可自动读取旧 v1 代理快照；快照包含原有代理地址中的用户名、密码、令牌或手工配置的自定义源。它们与根证书私钥同属本机敏感数据：不要提交到仓库、粘贴到 issue 或分享整个数据目录。应用/恢复/清理的完整读-检查-写事务使用 `toolchain/.operations.lock` 跨进程文件锁串行化协作的本应用实例；快照与 CA 材料、配置/备份、系统代理归属共用私有写入器：同目录唯一临时文件、Unix 从创建起 0600（目录同步尽力而为）、同步后原子替换、失败清理临时文件并保留旧版。Windows 临时文件在写入敏感内容前设置受保护 DACL，仅保留当前对象所有者与 LocalSystem 的完全访问，不继承其他普通用户/组权限；这不是跨平台加密或对已泄露数据的保护，仍不能分享整个数据目录。
+- 应用前的配置原文保存在 `%USERPROFILE%\.dev-sidecar-gpui\toolchain\*.json`（或 `DEVSIDECAR_HOME` 指定的数据目录）。v2 快照记录代理 URL 与/或包源 URL，并可自动读取旧 v1 代理快照；快照包含原有代理地址中的用户名、密码、令牌或手工配置的自定义源。它们与根证书私钥同属本机敏感数据：不要提交到仓库、粘贴到 issue 或分享整个数据目录。应用/恢复/清理的完整读-检查-写事务使用 `toolchain/.operations.lock` 跨进程文件锁串行化协作的本应用实例；快照与 CA 材料、配置/备份、系统代理归属共用私有写入器：同目录唯一临时文件、Unix 从创建起 0600（目录同步尽力而为）、同步后原子替换、失败清理临时文件并保留旧版。Windows 临时文件在写入敏感内容前设置受保护 DACL，仅保留当前对象所有者与 LocalSystem 的完全访问，不继承其他普通用户/组权限；这不是跨平台加密或对已泄露数据的保护，仍不能分享整个数据目录。
 - 工具链跨文件事务的待完成意图位于 `toolchain/<tool>.intent.json`，含操作前目标内容与首次原文基线，和快照同属敏感本机数据，使用相同共享私有原子写入器及 Unix 0600/Windows 受保护 DACL；成功恢复或提交后删除。目标文件（Git/npm/pip 用户配置）不是本应用私有文件，原子替换只保留其既有权限，不收紧或放宽 ACL。恢复按目标哈希判断：预期新内容则补齐/清理快照，操作前内容则只清意图，其他内容原样保留目标、快照和意图证据并报告外部冲突，不覆盖外部修改。启动恢复只完成或撤销用户先前明确发起的操作，不自动应用新设置；`inspect` 只读并对待完成/损坏意图显示 Invalid。该机制不保证断电或硬件损坏下的绝对持久性，也不防止其他工具并发修改同一配置；真实 Git/npm/pip 与 GUI 启动交互仍需用户实机验证。
 - 开发工具卡片的 `observed_source` 只读解析当前 `.npmrc`/pip 配置用于展示：仅保留 HTTP(S) URL 的 scheme、主机、端口与路径，内嵌凭据、查询串、片段固定脱敏为提示文字；非 HTTP(S)、环境变量占位或无法解析的值不展示原值。此过程只在内存中解析当前文件，不新增快照、日志或网络访问，也不改变原文件；原文件里的凭据仍可能存在且仍需保护。`observed_source` 与 `applied_source` 分开显示，避免把用户手工配置误认为本应用写入。
 - 手动恢复、自动清除代理以及新的代理/包源写入都要求当前配置文件仍与本应用写入的内容完全一致；若文件在应用后被外部修改，只会报告冲突、保留原文件并提示检查，不会覆盖用户新增的凭据、作用域源或其他工具设置。保留的 `extra-index-url`/`trusted-host` 或作用域 registry 仍生效，所以安全审计仍是用户责任。
