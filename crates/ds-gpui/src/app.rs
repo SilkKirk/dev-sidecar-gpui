@@ -336,7 +336,28 @@ impl DevSidecarApp {
             });
         }
         let toolchain = ToolchainManager::new(home.clone());
+        let toolchain_recovery_errors = toolchain
+            .recover_pending_all()
+            .into_iter()
+            .filter_map(|(tool, result)| {
+                result
+                    .err()
+                    .map(|error| format!("{}：{error:#}", tool_display_name(tool)))
+            })
+            .collect::<Vec<_>>();
         let toolchain_statuses = toolchain.inspect_all();
+        if !toolchain_recovery_errors.is_empty() {
+            let recovery_message = format!(
+                "检测到未完成的工具配置事务且无法自动恢复：{}",
+                toolchain_recovery_errors.join("；")
+            );
+            notice = Some(match notice {
+                Some(existing) if existing.kind == NoticeKind::Error => {
+                    Notice::error(format!("{}；{recovery_message}", existing.text))
+                }
+                _ => Notice::error(recovery_message),
+            });
+        }
         let diagnostics_slot: Arc<Mutex<Option<DiagnosticReport>>> = Arc::new(Mutex::new(None));
         let dns_probe_slot: DnsProbeSlot = Arc::new(Mutex::new(None));
         let cert_install_slot: CertInstallSlot = Arc::new(Mutex::new(None));

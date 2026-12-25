@@ -8,10 +8,14 @@
 use std::{
     env,
     fs::{self, OpenOptions},
-    io::ErrorKind,
+    io::{ErrorKind, Write as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -21,6 +25,8 @@ use url::Url;
 
 const STATE_VERSION: u32 = 2;
 const LEGACY_STATE_VERSION: u32 = 1;
+const INTENT_VERSION: u32 = 1;
+static TARGET_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
@@ -145,6 +151,46 @@ struct LegacyToolStateV1 {
     applied_sha256: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum IntentStage {
+    Prepared,
+    TargetWritten,
+}
+
+/// Durable intent for the two-file target/snapshot transaction. It is written
+/// privately before the target changes and removed only after the snapshot is
+/// consistent. `before` is the target text for this operation; `original` is
+/// the first-apply baseline kept in the snapshot (they differ on reapply).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingIntent {
+    version: u32,
+    tool: String,
+    config_path: String,
+    before: Option<String>,
+    original: Option<String>,
+    expected_sha256: Option<String>,
+    proxy_url: Option<String>,
+    package_source: Option<String>,
+    next_snapshot: bool,
+    stage: IntentStage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransactionPoint {
+    IntentSaved,
+    TargetWritten,
+    StageSaved,
+    SnapshotSaved,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CRASH_AT: std::cell::Cell<Option<TransactionPoint>> =
+        const { std::cell::Cell::new(None) };
+}
+
 #[derive(Debug, Deserialize)]
 struct StateVersionProbe {
     version: u32,
@@ -197,6 +243,10 @@ impl ToolchainManager {
         self.state_dir.join(format!("{}.json", tool.key()))
     }
 
+    fn intent_path(&self, tool: Tool) -> PathBuf {
+        self.state_dir.join(format!("{}.intent.json", tool.key()))
+    }
+
     fn acquire_operation_lock(&self) -> Result<OperationLock> {
         fs::create_dir_all(&self.state_dir)
             .with_context(|| format!("无法创建工具配置快照目录 {}", self.state_dir.display()))?;
@@ -212,6 +262,34 @@ impl ToolchainManager {
             .with_context(|| format!("无法获取工具配置操作锁 {}", path.display()))?;
         restrict_private_permissions(&path);
         Ok(OperationLock { _file: file })
+    }
+
+    /// Recover a previously interrupted target/snapshot transaction. This is
+    /// the only mutating entry point that may be called without a user action:
+    /// startup uses it to finish or roll back an operation the user already
+    /// requested before the process died.
+    pub fn recover_pending(&self, tool: Tool) -> Result<()> {
+        let _guard = lock_operations();
+        let _file_guard = self.acquire_operation_lock()?;
+        self.recover_pending_locked(tool)
+    }
+
+    pub fn recover_pending_all(&self) -> Vec<(Tool, Result<()>)> {
+        let _guard = lock_operations();
+        let _file_guard = match self.acquire_operation_lock() {
+            Ok(guard) => guard,
+            Err(error) => {
+                let message = format!("{error:#}");
+                return Tool::ALL
+                    .into_iter()
+                    .map(|tool| (tool, Err(anyhow!(message.clone()))))
+                    .collect();
+            }
+        };
+        Tool::ALL
+            .into_iter()
+            .map(|tool| (tool, self.recover_pending_locked(tool)))
+            .collect()
     }
 
     pub fn inspect_all(&self) -> Vec<ToolchainStatus> {
@@ -231,30 +309,47 @@ impl ToolchainManager {
             .as_ref()
             .ok()
             .and_then(|text| observe_package_source(tool, text.as_deref()));
-        let (state, applied_proxy, applied_source) = match self.load_state(tool) {
-            Err(error) => (ToolchainState::Invalid(format!("{error:#}")), None, None),
-            Ok(None) => (ToolchainState::NotApplied, None, None),
-            Ok(Some(saved)) => match &current {
+        let pending = self.load_intent(tool);
+        let (state, applied_proxy, applied_source) = match &pending {
+            Err(error) => (
+                ToolchainState::Invalid(format!("检测到未完成的工具配置事务但无法读取：{error:#}")),
+                None,
+                None,
+            ),
+            Ok(Some(_)) => (
+                ToolchainState::Invalid(format!(
+                    "检测到未完成的工具配置事务 {}；请重启应用或执行工具配置操作以恢复",
+                    self.intent_path(tool).display()
+                )),
+                None,
+                None,
+            ),
+            Ok(None) => match self.load_state(tool) {
                 Err(error) => (ToolchainState::Invalid(format!("{error:#}")), None, None),
-                Ok(current) => {
-                    let current_hash = current.as_deref().map(|text| sha256_hex(text.as_bytes()));
-                    if current_hash.as_deref() == Some(saved.applied_sha256.as_str()) {
-                        (
-                            ToolchainState::Applied,
-                            saved.proxy_url,
-                            saved.package_source,
-                        )
-                    } else if snapshots_equal(current, &saved.original) {
-                        // The user already put the file back (or apply was a no-op).
-                        (ToolchainState::NotApplied, None, None)
-                    } else {
-                        (
-                            ToolchainState::Modified,
-                            saved.proxy_url,
-                            saved.package_source,
-                        )
+                Ok(None) => (ToolchainState::NotApplied, None, None),
+                Ok(Some(saved)) => match &current {
+                    Err(error) => (ToolchainState::Invalid(format!("{error:#}")), None, None),
+                    Ok(current) => {
+                        let current_hash =
+                            current.as_deref().map(|text| sha256_hex(text.as_bytes()));
+                        if current_hash.as_deref() == Some(saved.applied_sha256.as_str()) {
+                            (
+                                ToolchainState::Applied,
+                                saved.proxy_url,
+                                saved.package_source,
+                            )
+                        } else if snapshots_equal(current, &saved.original) {
+                            // The user already put the file back (or apply was a no-op).
+                            (ToolchainState::NotApplied, None, None)
+                        } else {
+                            (
+                                ToolchainState::Modified,
+                                saved.proxy_url,
+                                saved.package_source,
+                            )
+                        }
                     }
-                }
+                },
             },
         };
         ToolchainStatus {
@@ -293,6 +388,7 @@ impl ToolchainManager {
     fn apply_setting(&self, tool: Tool, setting: SettingValue) -> Result<()> {
         let _guard = lock_operations();
         let _file_guard = self.acquire_operation_lock()?;
+        self.recover_pending_locked(tool)?;
         let path = self.config_path(tool).to_path_buf();
         let before = read_config(&path)?;
         let existing = self.load_state(tool)?;
@@ -318,42 +414,29 @@ impl ToolchainManager {
                 }
             }
         };
-        let write_result = match &setting {
+        let updated = match &setting {
             SettingValue::Proxy(url) => {
                 proxy_url = Some(url.clone());
-                self.write_proxy(tool, &path, before.as_deref(), url)
+                self.render_target(tool, &path, before.as_deref(), &setting)?
             }
             SettingValue::PackageSource(url) => {
                 package_source = Some(url.clone());
-                self.write_package_source(tool, &path, before.as_deref(), url)
+                self.render_target(tool, &path, before.as_deref(), &setting)?
             }
         };
-        if let Err(error) = write_result {
-            return Err(rollback_error(&path, before.as_deref(), error));
-        }
-
-        let after = match read_config(&path) {
-            Ok(Some(text)) => text,
-            Ok(None) => {
-                let error = anyhow!("{} 写入后未找到配置文件", path.display());
-                return Err(rollback_error(&path, before.as_deref(), error));
-            }
-            Err(error) => return Err(rollback_error(&path, before.as_deref(), error)),
-        };
-
-        let saved = ToolState {
-            version: STATE_VERSION,
+        let intent = PendingIntent {
+            version: INTENT_VERSION,
             tool: tool.key().to_string(),
             config_path: path.to_string_lossy().into_owned(),
+            before: before.clone(),
+            original,
+            expected_sha256: Some(sha256_hex(updated.as_bytes())),
             proxy_url,
             package_source,
-            original: original.clone(),
-            applied_sha256: sha256_hex(after.as_bytes()),
+            next_snapshot: true,
+            stage: IntentStage::Prepared,
         };
-        if let Err(error) = self.save_state(tool, &saved) {
-            return Err(rollback_error(&path, before.as_deref(), error));
-        }
-        Ok(())
+        self.commit_transaction(tool, &path, Some(&updated), &intent)
     }
 
     /// Restore exactly what existed before the first apply. Refuses to overwrite a
@@ -361,6 +444,7 @@ impl ToolchainManager {
     pub fn restore(&self, tool: Tool) -> Result<()> {
         let _guard = lock_operations();
         let _file_guard = self.acquire_operation_lock()?;
+        self.recover_pending_locked(tool)?;
         let Some(saved) = self.load_state(tool)? else {
             bail!("没有找到可恢复的工具配置快照，无需恢复");
         };
@@ -382,10 +466,22 @@ impl ToolchainManager {
             );
         }
 
-        write_snapshot(&path, saved.original.as_deref())
-            .with_context(|| format!("恢复 {} 失败", path.display()))?;
-        self.remove_state(tool)
-            .context("配置文件已恢复，但清理工具配置快照失败；请保留快照并重试")
+        let intent = PendingIntent {
+            version: INTENT_VERSION,
+            tool: tool.key().to_string(),
+            config_path: path.to_string_lossy().into_owned(),
+            before: current.clone(),
+            original: saved.original.clone(),
+            expected_sha256: saved
+                .original
+                .as_deref()
+                .map(|text| sha256_hex(text.as_bytes())),
+            proxy_url: None,
+            package_source: None,
+            next_snapshot: false,
+            stage: IntentStage::Prepared,
+        };
+        self.commit_transaction(tool, &path, saved.original.as_deref(), &intent)
     }
 
     /// Remove only the local proxy keys written by this app while keeping an
@@ -396,7 +492,8 @@ impl ToolchainManager {
     pub fn clear_proxy(&self, tool: Tool) -> Result<bool> {
         let _guard = lock_operations();
         let _file_guard = self.acquire_operation_lock()?;
-        let Some(mut saved) = self.load_state(tool)? else {
+        self.recover_pending_locked(tool)?;
+        let Some(saved) = self.load_state(tool)? else {
             return Ok(false);
         };
         if saved.proxy_url.is_none() {
@@ -420,73 +517,263 @@ impl ToolchainManager {
         }
 
         if let Some(source) = saved.package_source.clone() {
-            if let Err(error) =
-                self.write_package_source(tool, &path, saved.original.as_deref(), &source)
-            {
-                return Err(rollback_error(&path, before.as_deref(), error));
-            }
-            let after = match read_config(&path) {
-                Ok(Some(text)) => text,
-                Ok(None) => {
-                    let error = anyhow!("{} 移除代理后未找到配置文件", path.display());
-                    return Err(rollback_error(&path, before.as_deref(), error));
-                }
-                Err(error) => return Err(rollback_error(&path, before.as_deref(), error)),
+            let setting = SettingValue::PackageSource(source.clone());
+            let updated = self.render_target(tool, &path, saved.original.as_deref(), &setting)?;
+            let intent = PendingIntent {
+                version: INTENT_VERSION,
+                tool: tool.key().to_string(),
+                config_path: path.to_string_lossy().into_owned(),
+                before: before.clone(),
+                original: saved.original.clone(),
+                expected_sha256: Some(sha256_hex(updated.as_bytes())),
+                proxy_url: None,
+                package_source: Some(source),
+                next_snapshot: true,
+                stage: IntentStage::Prepared,
             };
-            saved.proxy_url = None;
-            saved.applied_sha256 = sha256_hex(after.as_bytes());
-            if let Err(error) = self.save_state(tool, &saved) {
-                return Err(rollback_error(&path, before.as_deref(), error));
-            }
+            self.commit_transaction(tool, &path, Some(&updated), &intent)?;
             return Ok(true);
         }
 
-        write_snapshot(&path, saved.original.as_deref())
-            .with_context(|| format!("移除 {} 的本地代理配置失败", path.display()))?;
-        self.remove_state(tool)
-            .context("已移除本地代理项，但清理工具配置快照失败；请保留快照并重试")?;
+        let intent = PendingIntent {
+            version: INTENT_VERSION,
+            tool: tool.key().to_string(),
+            config_path: path.to_string_lossy().into_owned(),
+            before: before.clone(),
+            original: saved.original.clone(),
+            expected_sha256: saved
+                .original
+                .as_deref()
+                .map(|text| sha256_hex(text.as_bytes())),
+            proxy_url: None,
+            package_source: None,
+            next_snapshot: false,
+            stage: IntentStage::Prepared,
+        };
+        self.commit_transaction(tool, &path, saved.original.as_deref(), &intent)?;
         Ok(true)
     }
 
-    fn write_proxy(
+    fn render_target(
         &self,
         tool: Tool,
         path: &Path,
         before: Option<&str>,
-        proxy_url: &str,
-    ) -> Result<()> {
+        setting: &SettingValue,
+    ) -> Result<String> {
         match tool {
-            Tool::Git => {
-                write_git_setting(path, "http.proxy", proxy_url)?;
-                write_git_setting(path, "https.proxy", proxy_url)
-            }
-            Tool::Npm => {
-                let updated = set_npmrc_proxy(before.unwrap_or(""), proxy_url);
-                write_text_config(path, &updated)
-            }
-            Tool::Pip => {
-                let updated = set_pip_proxy(before.unwrap_or(""), proxy_url);
-                write_text_config(path, &updated)
-            }
+            Tool::Git => match setting {
+                SettingValue::Proxy(url) => render_git_target(path, before, url),
+                SettingValue::PackageSource(_) => bail!("Git 集成不管理包源"),
+            },
+            Tool::Npm => Ok(match setting {
+                SettingValue::Proxy(url) => set_npmrc_proxy(before.unwrap_or(""), url),
+                SettingValue::PackageSource(url) => {
+                    set_npmrc_values(before.unwrap_or(""), &[("registry", url)])
+                }
+            }),
+            Tool::Pip => Ok(match setting {
+                SettingValue::Proxy(url) => set_pip_proxy(before.unwrap_or(""), url),
+                SettingValue::PackageSource(url) => {
+                    set_pip_global_value(before.unwrap_or(""), "index-url", url)
+                }
+            }),
         }
     }
 
-    fn write_package_source(
+    fn commit_transaction(
+        &self,
+        tool: Tool,
+        path: &Path,
+        target: Option<&str>,
+        intent: &PendingIntent,
+    ) -> Result<()> {
+        self.save_intent(tool, intent).with_context(|| {
+            format!(
+                "无法保存待完成的工具配置事务 {}",
+                self.intent_path(tool).display()
+            )
+        })?;
+        checkpoint(TransactionPoint::IntentSaved)?;
+        if let Err(error) = write_target_atomic(path, target) {
+            return Err(self.rollback_transaction(tool, path, intent.before.as_deref(), error));
+        }
+        checkpoint(TransactionPoint::TargetWritten)?;
+
+        let mut written = intent.clone();
+        written.stage = IntentStage::TargetWritten;
+        if let Err(error) = self.save_intent(tool, &written) {
+            return Err(self.rollback_transaction(tool, path, intent.before.as_deref(), error));
+        }
+        checkpoint(TransactionPoint::StageSaved)?;
+
+        let snapshot_result = if intent.next_snapshot {
+            let expected = intent
+                .expected_sha256
+                .clone()
+                .context("待完成的工具配置事务缺少预期内容哈希")?;
+            let saved = ToolState {
+                version: STATE_VERSION,
+                tool: tool.key().to_string(),
+                config_path: intent.config_path.clone(),
+                proxy_url: intent.proxy_url.clone(),
+                package_source: intent.package_source.clone(),
+                original: intent.original.clone(),
+                applied_sha256: expected,
+            };
+            self.save_state(tool, &saved)
+        } else {
+            self.remove_state(tool)
+        };
+        if let Err(error) = snapshot_result {
+            return Err(self.rollback_transaction(tool, path, intent.before.as_deref(), error));
+        }
+        checkpoint(TransactionPoint::SnapshotSaved)?;
+        self.remove_intent(tool).with_context(|| {
+            format!(
+                "工具配置已提交，但无法清理待完成事务记录 {}；请保留该记录并重试以完成恢复",
+                self.intent_path(tool).display()
+            )
+        })
+    }
+
+    fn rollback_transaction(
         &self,
         tool: Tool,
         path: &Path,
         before: Option<&str>,
-        source_url: &str,
-    ) -> Result<()> {
-        match tool {
-            Tool::Git => bail!("Git 集成不管理包源"),
-            Tool::Npm => {
-                let updated = set_npmrc_values(before.unwrap_or(""), &[("registry", source_url)]);
-                write_text_config(path, &updated)
+        cause: anyhow::Error,
+    ) -> anyhow::Error {
+        if let Err(rollback) = write_target_atomic(path, before) {
+            return anyhow!(
+                "操作失败且回滚 {} 失败：{cause:#}；回滚错误：{rollback:#}；已保留待完成事务记录 {}，下次恢复会按目标内容完成或报告冲突",
+                path.display(),
+                self.intent_path(tool).display()
+            );
+        }
+        match self.remove_intent(tool) {
+            Ok(()) => cause.context(format!("操作未完成，已回滚 {}", path.display())),
+            Err(cleanup) => anyhow!(
+                "操作未完成且已回滚 {}，但无法清理待完成事务记录：{cause:#}；清理错误：{cleanup:#}",
+                path.display()
+            ),
+        }
+    }
+
+    /// Called while both the in-process and cross-process operation locks are
+    /// held, before any read-check-write step touches the target or snapshot.
+    fn recover_pending_locked(&self, tool: Tool) -> Result<()> {
+        let Some(intent) = self.load_intent(tool)? else {
+            return Ok(());
+        };
+        let path = self.config_path(tool).to_path_buf();
+        let current = read_config(&path)?;
+        let current_hash = current.as_deref().map(|text| sha256_hex(text.as_bytes()));
+        if current_hash == intent.expected_sha256 {
+            if intent.next_snapshot {
+                let expected = intent
+                    .expected_sha256
+                    .clone()
+                    .context("待完成的工具配置事务缺少预期内容哈希")?;
+                let saved = ToolState {
+                    version: STATE_VERSION,
+                    tool: tool.key().to_string(),
+                    config_path: intent.config_path.clone(),
+                    proxy_url: intent.proxy_url.clone(),
+                    package_source: intent.package_source.clone(),
+                    original: intent.original.clone(),
+                    applied_sha256: expected,
+                };
+                self.save_state(tool, &saved).with_context(|| {
+                    format!(
+                        "无法补齐未完成工具配置事务的快照 {}",
+                        self.state_path(tool).display()
+                    )
+                })?;
+            } else {
+                self.remove_state(tool).with_context(|| {
+                    format!(
+                        "无法清理未完成工具配置事务的快照 {}",
+                        self.state_path(tool).display()
+                    )
+                })?;
             }
-            Tool::Pip => {
-                let updated = set_pip_global_value(before.unwrap_or(""), "index-url", source_url);
-                write_text_config(path, &updated)
+            return self.remove_intent(tool).with_context(|| {
+                format!(
+                    "无法清理已恢复的工具配置事务记录 {}",
+                    self.intent_path(tool).display()
+                )
+            });
+        }
+        if snapshots_equal(&current, &intent.before) {
+            return self.remove_intent(tool).with_context(|| {
+                format!(
+                    "无法清理未执行的工具配置事务记录 {}",
+                    self.intent_path(tool).display()
+                )
+            });
+        }
+        bail!(
+            "检测到未完成的工具配置事务，但 {} 既不是预期的新内容也不是操作前内容；未改动目标文件或快照，已保留事务证据 {}。请检查目标文件并手工处理后重试",
+            path.display(),
+            self.intent_path(tool).display()
+        )
+    }
+
+    fn load_intent(&self, tool: Tool) -> Result<Option<PendingIntent>> {
+        let path = self.intent_path(tool);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("无法读取工具配置事务记录 {}", path.display()));
+            }
+        };
+        let intent: PendingIntent = serde_json::from_str(&text)
+            .with_context(|| format!("工具配置事务记录不是有效的 JSON: {}", path.display()))?;
+        if intent.version != INTENT_VERSION {
+            bail!(
+                "工具配置事务记录版本不受支持: {}（支持 {}）",
+                intent.version,
+                INTENT_VERSION
+            );
+        }
+        if intent.tool != tool.key() {
+            bail!("工具配置事务记录类型不匹配: {}", path.display());
+        }
+        let expected_path = self.config_path(tool).to_string_lossy();
+        if intent.config_path.as_str() != expected_path.as_ref() {
+            bail!(
+                "工具配置事务记录的路径与当前配置路径不一致（{}）；已保留证据 {}",
+                expected_path,
+                path.display()
+            );
+        }
+        if intent.next_snapshot && intent.expected_sha256.is_none() {
+            bail!("工具配置事务记录缺少预期内容哈希: {}", path.display());
+        }
+        Ok(Some(intent))
+    }
+
+    fn save_intent(&self, tool: Tool, intent: &PendingIntent) -> Result<()> {
+        fs::create_dir_all(&self.state_dir)
+            .with_context(|| format!("无法创建工具配置快照目录 {}", self.state_dir.display()))?;
+        let path = self.intent_path(tool);
+        let mut text =
+            serde_json::to_string_pretty(intent).context("无法序列化工具配置事务记录")?;
+        text.push('\n');
+        write_private_atomic(&path, text.as_bytes())
+            .with_context(|| format!("无法原子写入工具配置事务记录 {}", path.display()))
+    }
+
+    fn remove_intent(&self, tool: Tool) -> Result<()> {
+        let path = self.intent_path(tool);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => {
+                Err(error).with_context(|| format!("无法删除工具配置事务记录 {}", path.display()))
             }
         }
     }
@@ -779,37 +1066,157 @@ fn sha256_hex(bytes: &[u8]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn write_text_config(path: &Path, content: &str) -> Result<()> {
+fn checkpoint(point: TransactionPoint) -> Result<()> {
+    #[cfg(test)]
+    {
+        let crash = CRASH_AT.with(|slot| {
+            if slot.get() == Some(point) {
+                slot.set(None);
+                true
+            } else {
+                false
+            }
+        });
+        if crash {
+            return Err(anyhow!("模拟工具配置事务在 {point:?} 阶段崩溃"));
+        }
+    }
+    #[cfg(not(test))]
+    let _ = point;
+    Ok(())
+}
+
+fn create_target_temp(path: &Path) -> Result<(PathBuf, fs::File)> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("config");
+    let mut collision = None;
+    for _ in 0..16 {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let sequence = TARGET_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(
+            ".{file_name}.ds-tmp-{}-{nonce}-{sequence}",
+            std::process::id()
+        ));
+        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => collision = Some(error),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("无法创建配置临时文件 {}", temp.display()));
+            }
+        }
+    }
+    Err(collision.unwrap_or_else(|| std::io::Error::other("配置临时文件名持续冲突")))
+        .with_context(|| format!("无法为 {} 分配同目录临时文件", path.display()))
+}
+
+/// Replace a user config atomically from a temporary file in the same
+/// directory. Existing permissions are preserved; the target remains the old
+/// file until the complete new text is written and synced.
+fn write_target_atomic(path: &Path, content: Option<&str>) -> Result<()> {
+    let Some(content) = content else {
+        return match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => {
+                Err(error).with_context(|| format!("无法删除新建的配置文件 {}", path.display()))
+            }
+        };
+    };
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
             .with_context(|| format!("无法创建配置目录 {}", parent.display()))?;
     }
-    fs::write(path, content).with_context(|| format!("无法写入配置文件 {}", path.display()))
-}
-
-fn write_snapshot(path: &Path, snapshot: Option<&str>) -> Result<()> {
-    match snapshot {
-        Some(content) => write_text_config(path, content),
-        None => match fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            Err(error) => {
-                Err(error).with_context(|| format!("无法删除新建的配置文件 {}", path.display()))
-            }
-        },
+    // Follow an existing symlink so dotfile links keep pointing at the file we
+    // atomically replace instead of being replaced by a regular file.
+    let destination = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let permissions = fs::metadata(&destination)
+        .ok()
+        .map(|metadata| metadata.permissions());
+    let (temp, mut file) = create_target_temp(&destination)?;
+    let write_result = (|| -> Result<()> {
+        file.write_all(content.as_bytes())
+            .with_context(|| format!("无法写入配置临时文件 {}", temp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("无法同步配置临时文件 {}", temp.display()))?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    if let Some(permissions) = permissions
+        && let Err(error) = fs::set_permissions(&temp, permissions)
+    {
+        let _ = fs::remove_file(&temp);
+        return Err(error).with_context(|| format!("无法保留配置文件权限 {}", path.display()));
+    }
+    match fs::rename(&temp, &destination) {
+        Ok(()) => {
+            sync_target_parent(&destination);
+            Ok(())
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&temp);
+            Err(error).with_context(|| format!("无法原子替换配置文件 {}", path.display()))
+        }
     }
 }
 
-fn rollback_error(path: &Path, before: Option<&str>, cause: anyhow::Error) -> anyhow::Error {
-    match write_snapshot(path, before) {
-        Ok(()) => cause.context(format!("操作未完成，已回滚 {}", path.display())),
-        Err(rollback) => anyhow!(
-            "操作失败且回滚 {} 失败：{cause:#}；回滚错误：{rollback:#}",
-            path.display()
-        ),
+#[cfg(unix)]
+fn sync_target_parent(path: &Path) {
+    if let Some(parent) = path.parent()
+        && let Ok(directory) = fs::File::open(parent)
+    {
+        let _ = directory.sync_all();
     }
+}
+
+#[cfg(not(unix))]
+fn sync_target_parent(_path: &Path) {}
+
+fn render_git_target(path: &Path, before: Option<&str>, proxy_url: &str) -> Result<String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("无法创建 Git 配置目录 {}", parent.display()))?;
+    }
+    let (temp, mut file) = create_target_temp(path)?;
+    let write_result = (|| -> Result<()> {
+        if let Some(before) = before {
+            file.write_all(before.as_bytes())
+                .with_context(|| format!("无法写入 Git 配置临时文件 {}", temp.display()))?;
+        }
+        file.sync_all()
+            .with_context(|| format!("无法同步 Git 配置临时文件 {}", temp.display()))?;
+        Ok(())
+    })();
+    drop(file);
+    let result = if let Err(error) = write_result {
+        Err(error)
+    } else {
+        (|| -> Result<String> {
+            write_git_setting(&temp, "http.proxy", proxy_url)?;
+            write_git_setting(&temp, "https.proxy", proxy_url)?;
+            fs::read_to_string(&temp)
+                .with_context(|| format!("无法读取 Git 配置临时结果 {}", temp.display()))
+        })()
+    };
+    let _ = fs::remove_file(&temp);
+    result
 }
 
 fn write_git_setting(path: &Path, key: &str, value: &str) -> Result<()> {
@@ -1059,6 +1466,21 @@ mod tests {
         fs::write(path, content).unwrap();
     }
 
+    fn crash_at(point: TransactionPoint, action: impl FnOnce() -> Result<()>) -> Result<()> {
+        CRASH_AT.with(|slot| slot.set(Some(point)));
+        let result = action();
+        CRASH_AT.with(|slot| slot.set(None));
+        result
+    }
+
+    fn target_temp_names(path: &Path) -> Vec<String> {
+        fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".ds-tmp-"))
+            .collect()
+    }
+
     #[test]
     fn npmrc_preserves_unrelated_entries_and_restores_exact_original() {
         let root = temp_root();
@@ -1217,6 +1639,276 @@ mod tests {
         assert!(manager.apply(Tool::Pip, "http://127.0.0.1:45686").is_err());
         assert_eq!(fs::read_to_string(&state_path).unwrap(), "{ not valid json");
         assert!(!manager.config_path(Tool::Pip).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn interrupted_apply_after_target_write_recovers_snapshot_for_each_stage() {
+        for point in [
+            TransactionPoint::TargetWritten,
+            TransactionPoint::StageSaved,
+            TransactionPoint::SnapshotSaved,
+        ] {
+            let root = temp_root();
+            let manager = manager_for(&root);
+            let path = manager.config_path(Tool::Npm).to_path_buf();
+            let original = "registry=https://registry.npmjs.org/\n";
+            write_file(&path, original);
+
+            let error =
+                crash_at(point, || manager.apply(Tool::Npm, "http://127.0.0.1:45720")).unwrap_err();
+            assert!(format!("{error:#}").contains("模拟工具配置事务"));
+            assert!(manager.intent_path(Tool::Npm).exists(), "{point:?}");
+            let applied = fs::read_to_string(&path).unwrap();
+            assert!(applied.contains("http://127.0.0.1:45720"), "{point:?}");
+            assert!(matches!(
+                manager.inspect(Tool::Npm).state,
+                ToolchainState::Invalid(_)
+            ));
+
+            manager.recover_pending(Tool::Npm).unwrap();
+            assert!(!manager.intent_path(Tool::Npm).exists(), "{point:?}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), applied, "{point:?}");
+            let status = manager.inspect(Tool::Npm);
+            assert_eq!(status.state, ToolchainState::Applied, "{point:?}");
+            assert_eq!(
+                status.applied_proxy.as_deref(),
+                Some("http://127.0.0.1:45720")
+            );
+            assert!(target_temp_names(&path).is_empty(), "{point:?}");
+
+            manager.restore(Tool::Npm).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), original, "{point:?}");
+            assert_eq!(manager.inspect(Tool::Npm).state, ToolchainState::NotApplied);
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn interrupted_before_target_keeps_previous_applied_state() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::Npm).to_path_buf();
+        manager.apply(Tool::Npm, "http://127.0.0.1:45721").unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+
+        let error = crash_at(TransactionPoint::IntentSaved, || {
+            manager.apply(Tool::Npm, "http://127.0.0.1:45722")
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("模拟工具配置事务"));
+        assert!(manager.intent_path(Tool::Npm).exists());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+
+        manager.recover_pending(Tool::Npm).unwrap();
+        assert!(!manager.intent_path(Tool::Npm).exists());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        let status = manager.inspect(Tool::Npm);
+        assert_eq!(status.state, ToolchainState::Applied);
+        assert_eq!(
+            status.applied_proxy.as_deref(),
+            Some("http://127.0.0.1:45721")
+        );
+        manager.restore(Tool::Npm).unwrap();
+        assert!(!path.exists());
+        assert_eq!(manager.inspect(Tool::Npm).state, ToolchainState::NotApplied);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn interrupted_restore_finishes_original_target_and_removes_snapshot() {
+        for point in [
+            TransactionPoint::TargetWritten,
+            TransactionPoint::SnapshotSaved,
+        ] {
+            let root = temp_root();
+            let manager = manager_for(&root);
+            let path = manager.config_path(Tool::Npm).to_path_buf();
+            let original = "registry=https://registry.npmjs.org/\naudit=false\n";
+            write_file(&path, original);
+            manager.apply(Tool::Npm, "http://127.0.0.1:45723").unwrap();
+
+            let error = crash_at(point, || manager.restore(Tool::Npm)).unwrap_err();
+            assert!(format!("{error:#}").contains("模拟工具配置事务"));
+            assert!(manager.intent_path(Tool::Npm).exists(), "{point:?}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), original, "{point:?}");
+            assert!(matches!(
+                manager.inspect(Tool::Npm).state,
+                ToolchainState::Invalid(_)
+            ));
+
+            manager.recover_pending(Tool::Npm).unwrap();
+            assert!(!manager.intent_path(Tool::Npm).exists(), "{point:?}");
+            assert!(!manager.state_path(Tool::Npm).exists(), "{point:?}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), original, "{point:?}");
+            assert_eq!(manager.inspect(Tool::Npm).state, ToolchainState::NotApplied);
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn interrupted_clear_recovers_original_without_snapshot() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::Npm).to_path_buf();
+        let original = "registry=https://registry.npmjs.org/\n";
+        write_file(&path, original);
+        manager.apply(Tool::Npm, "http://127.0.0.1:45724").unwrap();
+
+        let error = crash_at(TransactionPoint::TargetWritten, || {
+            manager.clear_proxy(Tool::Npm).map(|_| ())
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("模拟工具配置事务"));
+        assert!(manager.intent_path(Tool::Npm).exists());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(manager.state_path(Tool::Npm).exists());
+
+        manager.recover_pending(Tool::Npm).unwrap();
+        assert!(!manager.intent_path(Tool::Npm).exists());
+        assert!(!manager.state_path(Tool::Npm).exists());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(manager.inspect(Tool::Npm).state, ToolchainState::NotApplied);
+        assert!(!manager.clear_proxy(Tool::Npm).unwrap());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn interrupted_clear_with_source_recovers_consistent_combined_snapshot() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::Npm).to_path_buf();
+        let original = "registry=https://old.example/\nfund=false\n";
+        let source = "https://registry.npmmirror.com/";
+        write_file(&path, original);
+        manager.apply(Tool::Npm, "http://127.0.0.1:45725").unwrap();
+        manager.set_package_source(Tool::Npm, source).unwrap();
+
+        let error = crash_at(TransactionPoint::TargetWritten, || {
+            manager.clear_proxy(Tool::Npm).map(|_| ())
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("模拟工具配置事务"));
+        assert!(manager.intent_path(Tool::Npm).exists());
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(after.contains(source));
+        assert!(!after.contains("http://127.0.0.1:45725"));
+
+        manager.recover_pending(Tool::Npm).unwrap();
+        assert!(!manager.intent_path(Tool::Npm).exists());
+        let status = manager.inspect(Tool::Npm);
+        assert_eq!(status.state, ToolchainState::Applied);
+        assert!(status.applied_proxy.is_none());
+        assert_eq!(status.applied_source.as_deref(), Some(source));
+        assert_eq!(fs::read_to_string(&path).unwrap(), after);
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(manager.state_path(Tool::Npm)).unwrap())
+                .unwrap();
+        let after_hash = sha256_hex(after.as_bytes());
+        assert_eq!(saved["applied_sha256"].as_str(), Some(after_hash.as_str()));
+        assert!(saved["proxy_url"].is_null());
+        assert_eq!(saved["package_source"].as_str(), Some(source));
+        assert_eq!(saved["original"].as_str(), Some(original));
+
+        assert!(!manager.clear_proxy(Tool::Npm).unwrap());
+        manager.restore(Tool::Npm).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(manager.inspect(Tool::Npm).state, ToolchainState::NotApplied);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pending_intent_conflict_preserves_target_snapshot_and_evidence() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::Npm).to_path_buf();
+        write_file(&path, "registry=https://registry.npmjs.org/\n");
+        manager.apply(Tool::Npm, "http://127.0.0.1:45726").unwrap();
+        let snapshot_before = fs::read(manager.state_path(Tool::Npm)).unwrap();
+
+        let error = crash_at(TransactionPoint::TargetWritten, || {
+            manager.apply(Tool::Npm, "http://127.0.0.1:45727")
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("模拟工具配置事务"));
+        let mut external = fs::read_to_string(&path).unwrap();
+        assert!(external.contains("45727"));
+        external.push_str("audit=false\n");
+        fs::write(&path, &external).unwrap();
+        let evidence = fs::read(manager.intent_path(Tool::Npm)).unwrap();
+
+        let error = manager.recover_pending(Tool::Npm).unwrap_err();
+        assert!(format!("{error:#}").contains("既不是预期的新内容也不是操作前内容"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), external);
+        assert_eq!(
+            fs::read(manager.state_path(Tool::Npm)).unwrap(),
+            snapshot_before
+        );
+        assert_eq!(fs::read(manager.intent_path(Tool::Npm)).unwrap(), evidence);
+        assert!(matches!(
+            manager.inspect(Tool::Npm).state,
+            ToolchainState::Invalid(_)
+        ));
+
+        assert!(manager.apply(Tool::Npm, "http://127.0.0.1:45728").is_err());
+        assert!(manager.restore(Tool::Npm).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), external);
+        assert_eq!(
+            fs::read(manager.state_path(Tool::Npm)).unwrap(),
+            snapshot_before
+        );
+        assert_eq!(fs::read(manager.intent_path(Tool::Npm)).unwrap(), evidence);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn invalid_pending_intent_is_preserved_and_blocks_apply() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::Npm).to_path_buf();
+        let original = "registry=https://registry.npmjs.org/\n";
+        write_file(&path, original);
+        let intent = manager.intent_path(Tool::Npm);
+        write_file(&intent, "{ not valid json");
+
+        let error = manager.recover_pending(Tool::Npm).unwrap_err();
+        assert!(format!("{error:#}").contains("不是有效的 JSON"));
+        assert_eq!(fs::read_to_string(&intent).unwrap(), "{ not valid json");
+        assert!(manager.apply(Tool::Npm, "http://127.0.0.1:45729").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(fs::read_to_string(&intent).unwrap(), "{ not valid json");
+        assert!(matches!(
+            manager.inspect(Tool::Npm).state,
+            ToolchainState::Invalid(_)
+        ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn atomic_target_replacement_preserves_permissions_and_cleans_temp_files() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::Npm).to_path_buf();
+        let original = "registry=https://registry.npmjs.org/\n";
+        write_file(&path, original);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        }
+
+        manager.apply(Tool::Npm, "http://127.0.0.1:45730").unwrap();
+        assert!(target_temp_names(&path).is_empty());
+        assert!(!manager.intent_path(Tool::Npm).exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o640);
+        }
+        manager.restore(Tool::Npm).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(target_temp_names(&path).is_empty());
         let _ = fs::remove_dir_all(root);
     }
 
