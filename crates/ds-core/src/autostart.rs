@@ -358,8 +358,8 @@ mod tests {
             std::io::ErrorKind::PermissionDenied,
             std::io::ErrorKind::InvalidData,
         ] {
-            let error = check_read_result(Err(std::io::Error::new(kind, "registry denied")))
-                .unwrap_err();
+            let error =
+                check_read_result(Err(std::io::Error::new(kind, "registry denied"))).unwrap_err();
             let rendered = format!("{error:#}");
             assert!(rendered.contains("读取当前用户开机自启值失败"));
             assert!(rendered.contains("registry denied"));

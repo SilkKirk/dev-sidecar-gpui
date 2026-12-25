@@ -17,11 +17,11 @@ use ds_core::{
     ShellFlavor, Stats, StatsSnapshot, TargetProbeReport, Tool, ToolchainManager, ToolchainState,
     ToolchainStatus, apply_autostart, apply_decision, apply_plan, autostart_registry,
     autostart_supported, block_after_failure, blocked_message, command_line, convert_rule_text,
-    default_home, evaluate_recovery, export_config_backup,
-    export_rule_bundle, generate_pac_preview, package_source_environment_snippet,
-    parse_config_backup, parse_rule_bundle, plan_autostart, plan_from_finding,
-    plan_rule_bundle_apply, preview_config_backup, preview_rule_bundle, rule_templates,
-    run_github_diagnostics_blocking, run_routing_probes_blocking, system_proxy, undo_plan,
+    default_home, evaluate_recovery, export_config_backup, export_rule_bundle,
+    generate_pac_preview, package_source_environment_snippet, parse_config_backup,
+    parse_rule_bundle, plan_autostart, plan_from_finding, plan_rule_bundle_apply,
+    preview_config_backup, preview_rule_bundle, rule_templates, run_github_diagnostics_blocking,
+    run_routing_probes_blocking, system_proxy, undo_plan,
 };
 #[cfg(windows)]
 use ds_core::{certutil_store_contains_sha1, parse_certutil_sha1};
@@ -516,11 +516,17 @@ impl DevSidecarApp {
     /// as requiring recovery rather than as "nothing to restore".
     fn restore_owned_state(&mut self) -> RecoveryOutcome {
         let system_owned = self.system_proxy_owned.load(Ordering::SeqCst);
-        let toolchain_owned = self.toolchain.inspect_all().iter().any(|status| match &status.state {
-            ToolchainState::Applied | ToolchainState::Modified => status.applied_proxy.is_some(),
-            ToolchainState::Invalid(_) => true,
-            ToolchainState::NotApplied => false,
-        });
+        let toolchain_owned =
+            self.toolchain
+                .inspect_all()
+                .iter()
+                .any(|status| match &status.state {
+                    ToolchainState::Applied | ToolchainState::Modified => {
+                        status.applied_proxy.is_some()
+                    }
+                    ToolchainState::Invalid(_) => true,
+                    ToolchainState::NotApplied => false,
+                });
         let mut owned = Vec::new();
         let mut results = Vec::new();
         if toolchain_owned {
@@ -559,7 +565,7 @@ impl DevSidecarApp {
         match outcome {
             RecoveryOutcome::NothingToRestore | RecoveryOutcome::Restored => {
                 self.exit_guard = ExitGuardState::Idle;
-                return true;
+                true
             }
             RecoveryOutcome::Failed(reasons) => {
                 self.guard_context = GuardContext::Exit;
@@ -577,32 +583,30 @@ impl DevSidecarApp {
     fn handle_guard_decision(&mut self, decision: ExitDecision, cx: &mut Context<Self>) {
         let (next, should_exit) = apply_decision(&self.exit_guard, decision);
         match decision {
-            ExitDecision::Retry => {
-                match self.restore_owned_state() {
-                    RecoveryOutcome::NothingToRestore | RecoveryOutcome::Restored => {
-                        self.exit_guard = ExitGuardState::Idle;
-                        self.notice = Some(Notice::ok("恢复成功，可安全退出"));
-                        cx.notify();
-                        if self.guard_context == GuardContext::Exit {
-                            cx.quit();
-                        }
-                        return;
+            ExitDecision::Retry => match self.restore_owned_state() {
+                RecoveryOutcome::NothingToRestore | RecoveryOutcome::Restored => {
+                    self.exit_guard = ExitGuardState::Idle;
+                    self.notice = Some(Notice::ok("恢复成功，可安全退出"));
+                    cx.notify();
+                    if self.guard_context == GuardContext::Exit {
+                        cx.quit();
                     }
-                    RecoveryOutcome::Failed(reasons) => {
-                        let attempts = match &next {
-                            ExitGuardState::Blocked { attempts, .. } => *attempts,
-                            _ => 0,
-                        };
-                        self.exit_guard = ExitGuardState::Blocked {
-                            reasons: reasons.clone(),
-                            attempts,
-                        };
-                        self.notice = Some(Notice::error(blocked_message(&reasons)));
-                        cx.notify();
-                        return;
-                    }
+                    return;
                 }
-            }
+                RecoveryOutcome::Failed(reasons) => {
+                    let attempts = match &next {
+                        ExitGuardState::Blocked { attempts, .. } => *attempts,
+                        _ => 0,
+                    };
+                    self.exit_guard = ExitGuardState::Blocked {
+                        reasons: reasons.clone(),
+                        attempts,
+                    };
+                    self.notice = Some(Notice::error(blocked_message(&reasons)));
+                    cx.notify();
+                    return;
+                }
+            },
             ExitDecision::Cancel => {
                 self.notice = Some(Notice::ok("已取消退出，代理与配置保持不变"));
             }
