@@ -1,6 +1,6 @@
 use std::{
     collections::VecDeque,
-    fs::{self, OpenOptions},
+    fs,
     io::Write as _,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -109,6 +109,9 @@ pub struct Stats {
     inner: Mutex<StatsInner>,
     log_file: Option<PathBuf>,
     log_policy: LoggingConfig,
+    /// Serializes sequence assignment, rotation, append and health updates so
+    /// concurrent requests cannot interleave metadata checks or archive renames.
+    log_writer: Mutex<()>,
     log_health: Mutex<LogHealth>,
 }
 
@@ -128,6 +131,7 @@ impl Stats {
             }),
             log_file,
             log_policy,
+            log_writer: Mutex::new(()),
             log_health: Mutex::new(LogHealth::default()),
         }
     }
@@ -143,6 +147,10 @@ impl Stats {
     }
 
     pub fn record(&self, mut record: TrafficRecord) {
+        let _writer = self
+            .log_file
+            .as_ref()
+            .map(|_| self.log_writer.lock().unwrap_or_else(|e| e.into_inner()));
         let logged = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.seq += 1;
@@ -203,6 +211,8 @@ impl Stats {
         inner.recent.clear();
     }
 
+    /// Callers hold `log_writer`, so failures and recovery are observed in the
+    /// same order as the actual append attempts.
     fn persist_log_record(&self, record: &TrafficRecord) {
         let Some(path) = self.log_file.as_deref() else {
             return;
@@ -243,11 +253,7 @@ fn append_bounded_line(path: &Path, line: &[u8], policy: LoggingConfig) -> Resul
     let mut payload = Vec::with_capacity(line.len() + 1);
     payload.extend_from_slice(line);
     payload.push(b'\n');
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .with_context(|| format!("无法打开流量日志 {}", path.display()))?;
+    let mut file = crate::state_file::open_private_append(path)?;
     file.write_all(&payload)
         .with_context(|| format!("无法追加流量日志 {}", path.display()))?;
     file.flush()
@@ -288,7 +294,7 @@ fn enforce_archive_limit(path: &Path, max_archives: usize) -> Result<()> {
         }
         let keep = suffix
             .parse::<usize>()
-            .map(|index| index > 0 && index <= max_archives)
+            .map(|index| index > 0 && index <= max_archives && index.to_string() == suffix)
             .unwrap_or(false);
         if !keep {
             match fs::remove_file(entry.path()) {
