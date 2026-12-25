@@ -84,8 +84,7 @@ mod platform {
                 });
             }
             Err(error) => {
-                return Err(error)
-                    .context("无法读取当前用户 Internet Settings，系统代理状态未知");
+                return Err(error).context("无法读取当前用户 Internet Settings，系统代理状态未知");
             }
         };
         let enabled = match key.get_value::<u32, _>("ProxyEnable") {

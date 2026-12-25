@@ -263,8 +263,8 @@ fn disable_with_backend(
         return clear_ownership(home).context("系统代理已关闭，但清理归属记录失败");
     };
     if let Some(original) = &record.original {
-        let current = status_fn()
-            .context("无法读取系统代理状态，未覆盖或恢复原配置；归属记录已保留")?;
+        let current =
+            status_fn().context("无法读取系统代理状态，未覆盖或恢复原配置；归属记录已保留")?;
         if !ownership_matches(&current, &record) {
             bail!(
                 "系统代理已被外部修改，当前不再指向本应用记录的 {}；未覆盖或恢复原配置，请手动检查系统代理设置",
@@ -390,11 +390,13 @@ mod tests {
             "127.0.0.1:31181",
             &[],
             |_, _| bail!("write failed after setting endpoint"),
-            || Ok(SystemProxyStatus {
-                supported: true,
-                enabled: true,
-                server: Some("127.0.0.1:31181".into()),
-            }),
+            || {
+                Ok(SystemProxyStatus {
+                    supported: true,
+                    enabled: true,
+                    server: Some("127.0.0.1:31181".into()),
+                })
+            },
         );
         assert!(partial.is_err());
         assert!(load_ownership(&home).unwrap().is_some());
@@ -404,11 +406,13 @@ mod tests {
             "127.0.0.1:31181",
             &[],
             |_, _| bail!("permission denied"),
-            || Ok(SystemProxyStatus {
-                supported: true,
-                enabled: false,
-                server: None,
-            }),
+            || {
+                Ok(SystemProxyStatus {
+                    supported: true,
+                    enabled: false,
+                    server: None,
+                })
+            },
         );
         assert!(no_write.is_err());
         assert_eq!(load_ownership(&home).unwrap(), None);
@@ -503,11 +507,13 @@ mod tests {
                 *restored.borrow_mut() = Some(value.clone());
                 Ok(())
             },
-            || Ok(SystemProxyStatus {
-                supported: true,
-                enabled: true,
-                server: Some("127.0.0.1:31181".into()),
-            }),
+            || {
+                Ok(SystemProxyStatus {
+                    supported: true,
+                    enabled: true,
+                    server: Some("127.0.0.1:31181".into()),
+                })
+            },
         )
         .unwrap();
         assert_eq!(restored.borrow().as_ref(), Some(&original));
@@ -554,11 +560,13 @@ mod tests {
                 restored.borrow_mut().replace(value.clone());
                 Ok(())
             },
-            || Ok(SystemProxyStatus {
-                supported: true,
-                enabled: true,
-                server: Some("127.0.0.1:31181".into()),
-            }),
+            || {
+                Ok(SystemProxyStatus {
+                    supported: true,
+                    enabled: true,
+                    server: Some("127.0.0.1:31181".into()),
+                })
+            },
         )
         .unwrap();
         assert_eq!(restored.borrow().as_ref(), Some(&original));
@@ -657,11 +665,13 @@ mod tests {
                 called.set(true);
                 Ok(())
             },
-            || Ok(SystemProxyStatus {
-                supported: true,
-                enabled: true,
-                server: Some("127.0.0.1:8080".into()),
-            }),
+            || {
+                Ok(SystemProxyStatus {
+                    supported: true,
+                    enabled: true,
+                    server: Some("127.0.0.1:8080".into()),
+                })
+            },
         );
         assert!(result.is_err());
         assert!(!called.get());

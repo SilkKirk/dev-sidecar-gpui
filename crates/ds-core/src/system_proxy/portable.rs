@@ -505,8 +505,9 @@ mod macos {
             for service in self.services()? {
                 let web = self.run(&["-getwebproxy", &service])?;
                 let secure = self.run(&["-getsecurewebproxy", &service])?;
-                let web = parse_proxy_output(&web.stdout)
-                    .with_context(|| format!("无法解析 macOS 网络服务 {service} 的 HTTP 代理状态"))?;
+                let web = parse_proxy_output(&web.stdout).with_context(|| {
+                    format!("无法解析 macOS 网络服务 {service} 的 HTTP 代理状态")
+                })?;
                 let secure = parse_proxy_output(&secure.stdout).with_context(|| {
                     format!("无法解析 macOS 网络服务 {service} 的 HTTPS 代理状态")
                 })?;

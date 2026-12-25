@@ -643,10 +643,7 @@ impl DevSidecarApp {
                             )));
                         }
                         Err(error) => {
-                            if !matches!(
-                                system_proxy::load_ownership(&self.home),
-                                Ok(None)
-                            ) {
+                            if !matches!(system_proxy::load_ownership(&self.home), Ok(None)) {
                                 self.system_proxy_owned.store(true, Ordering::SeqCst);
                             }
                             self.notice = Some(Notice::error(format!(
@@ -4131,18 +4128,8 @@ impl DevSidecarApp {
                                 .child(pill(status_label, status_fg, status_bg))
                                 .child(pill(ownership_label, ownership_fg, ownership_bg)),
                         )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(MUTED))
-                                .child(server_line),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .child(help_line),
-                        ),
+                        .child(div().text_sm().text_color(rgb(MUTED)).child(server_line))
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(help_line)),
                 )
                 .child(
                     div()
@@ -4154,13 +4141,17 @@ impl DevSidecarApp {
                             button("设为系统代理", ButtonKind::Primary)
                                 .id("system-enable")
                                 .hover(|style| style.bg(rgb(ACCENT_HOVER)))
-                                .on_click(cx.listener(|this, _, _, cx| this.enable_system_proxy(cx))),
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.enable_system_proxy(cx)),
+                                ),
                         )
                         .child(
                             button("恢复直连", ButtonKind::Secondary)
                                 .id("system-disable")
                                 .hover(|style| style.bg(rgb(PANEL_HOVER)))
-                                .on_click(cx.listener(|this, _, _, cx| this.disable_system_proxy(cx))),
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.disable_system_proxy(cx)),
+                                ),
                         ),
                 ),
         );
