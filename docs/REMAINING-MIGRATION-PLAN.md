@@ -6,7 +6,7 @@
 
 本轮只读核对了 `ds-core`、`ds-gpui`、CI 配置、迁移/配置/安全文档及 GitHub 合并状态；没有在本地编译、运行可执行文件、修改系统代理或证书。本文中的“已合并”不等于“已发布”或“已实机验证”。
 
-> **实施状态（2026-12-25）**：W01–W03 首轮改动已进入 PR #67，run `51739844347` 的 Windows 与 Ubuntu job 全绿（`ds-core` 分别 219/218 passed，差异为一项 Windows 条件测试）。W01 的 Ubuntu portable core 门禁成立；macOS 托管 runner 仍只排队，已从必需 matrix 移除并保留为阻塞。W03 已完成共享私有原子写入与 Windows ACL/Unix 0600 的代码及失败注入测试，仍不等同于跨用户 ACL 实机验收或 CA 两文件的崩溃事务。W02 已同步当前状态；以下工作包和设计门保持有效。
+> **实施状态（2026-12-25）**：W01–W03 首轮已合并 `main`（`d7d8bff`，原验证 run `51739844347` 的 Windows/Ubuntu 为 219/218 passed；最终文档 run `51741241381` 全绿）。W01 的 Ubuntu portable core 门禁成立；macOS 托管 runner 连续三轮无法启动，已从必需 matrix 移除并保留为外部阻塞，不代表 macOS 已验证。W03 已完成共享私有原子写入与 Windows ACL/Unix 0600 的代码及失败注入测试，仍不等同于跨用户 ACL 实机验收或 CA 两文件崩溃事务。W02 已同步当前状态。**W04 首步（PR #69）完成状态类型化与失败可见**：run `51744488591` Windows 223 / Ubuntu 222 passed；完整事务、macOS 原值、异步取消仍待后续，以下工作包和设计门保持有效。
 
 ## 1. 结论与执行顺序
 
