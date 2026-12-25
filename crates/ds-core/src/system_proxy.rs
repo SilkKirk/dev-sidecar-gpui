@@ -41,8 +41,11 @@ pub struct GnomeOriginalProxy {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct OriginalSystemProxy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_enable: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_override: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gnome: Option<GnomeOriginalProxy>,
