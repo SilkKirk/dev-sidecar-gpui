@@ -8,7 +8,7 @@
 
 > 这是一个可编译、可运行、可持续演进的**原生重写基线（MVP）**，不是对上游所有插件和平台能力的逐行等价移植。完整的迁移对照与边界见[迁移说明](docs/MIGRATION.md)。
 >
-> 下面描述的是 `main` 分支的最新源码，已包含 `v0.7.0` 的全部能力及发布后合并的可靠性修复（系统代理原值恢复、证书安装核验/Windows 当前用户 Root 移除、请求限流与传输边界、规则包显式应用、完整配置备份等）。**最新正式发布仍是 `v0.7.0`**（发布提交 `d19f7dcdbf847c2b4180a0e3fe24017c03c33fc8`），其 exe 不包含这些后续修复；实机验收应使用目标提交的新 CI 产物。未迁移项仍以本文、迁移说明和[剩余迁移与调整方案](docs/REMAINING-MIGRATION-PLAN.md)为准。
+> 下面描述的是 `main` 分支的最新源码，**最新正式发布是 `v0.7.1`**（Windows x64 未签名单文件 exe）。`v0.7.1` 累积发布 `v0.7.0` 后合并的系统代理/证书/传输/日志/工具链可靠性修复与安全边界收紧；`v0.7.0` 继续保留用于追溯。未迁移项仍以本文、迁移说明和[剩余迁移与调整方案](docs/REMAINING-MIGRATION-PLAN.md)为准。
 
 ## 为什么是 Rust + GPUI
 
@@ -101,14 +101,13 @@
 
 ## 下载已发布版本
 
-最新版本：[**DevSidecar GPUI v0.7.0 · Windows x64（DNS 优选 / 流式转发 / 规则与跨平台增强）**](https://github.com/SilkKirk/dev-sidecar-gpui/releases/tag/v0.7.0)。
+最新版本：[**DevSidecar GPUI v0.7.1 · Windows x64（可靠性收口：系统代理/证书/传输/日志/工具链事务）**](https://github.com/SilkKirk/dev-sidecar-gpui/releases/tag/v0.7.1)。
 
-直接下载：[`dev-sidecar-gpui-windows-x64.exe`](https://github.com/SilkKirk/dev-sidecar-gpui/releases/download/v0.7.0/dev-sidecar-gpui-windows-x64.exe)（**18,842,112 字节**，无需安装 Rust 或 Node.js，也无需 GitHub 登录）。
+直接下载：[`dev-sidecar-gpui-windows-x64.exe`](https://github.com/SilkKirk/dev-sidecar-gpui/releases/download/v0.7.1/dev-sidecar-gpui-windows-x64.exe)（Windows x64 原生单文件，无需安装 Rust 或 Node.js，也无需 GitHub 登录；文件大小与 SHA-256 以 Release 附件校验值为准，并记录在发布验证台账中）。
 
-`v0.7.0` 累积发布 `v0.6.0` 后的功能：自动 DNS 优选与用户态上游路由（默认关闭，手动测速、显式应用最快 IP，失败回退系统 DNS）；响应头跨首读分块与上游连接池资格解耦；可选固定长度/chunked 有界流式请求体转发（默认关闭）；WebSocket 可选空闲超时（默认关闭）；包源临时环境片段安全复制（仅当前 shell）；静态 PAC 只读预览/复制；Xget GitHub 静态下载模板（默认停用）；macOS/Linux GNOME 系统代理命令后端（fake runner 测试、未实机验证）；本地规则包严格 JSON 导出与只读差异预览（不自动应用）；HTTP/2/3 与持久环境变量自动化设计门（No-Go for now）。同时保留 `v0.6.0` 的客户端 keep-alive、规则模板/JSON5 导入/审计修复、退出恢复保护、开机自启、应用图标与版本元数据等全部能力。旧版本继续保留用于追溯，Windows 用户请下载 `v0.7.0`。
+`v0.7.1` 累积发布 `v0.7.0` 后的可靠性修复，并保留 `v0.7.0` 全部功能（DNS 优选、流式请求体、WebSocket 空闲超时、PAC/规则包、macOS/Linux GNOME 命令后端等）：系统代理归属持久化与 Windows 三值/Linux GNOME 六字段原值恢复、状态读取失败可见与未知值失败关闭；证书叶缓存 TTL/LRU、Windows `certutil` 有界等待与 SHA-1 Root 列表成员核验、显式确认移除当前用户 Root、CA reset 回滚；全进程连接/请求速率/流式上传/缓冲请求体并发上限，流式传输总墙钟预算、各路径读写/响应头/本地响应/请求体总期限与 framing 错误脱敏；配置原子保存/未知版本拒绝/保存失败回滚、完整配置备份显式恢复、规则包显式合并/替换、规则审计预算可见；开机自启与退出恢复缺失结果失败关闭；流量 JSONL 有界轮转/串行写入/私有权限/健康告警；工具链跨进程锁、私有原子快照及 W10 待完成意图/原子目标替换/启动恢复。旧版本继续保留用于追溯，Windows 用户请下载 `v0.7.1`。
 
-`v0.7.0` SHA-256：`9c599da190f0cfcd3faa67ea35c197016a61d26ca375048e8a023824f53e127d`。
-> 仓库为公开仓库，Release 附件可直接下载。可执行文件未做代码签名，Windows SmartScreen 可能提示未知发布者；请核对下文 SHA-256。
+`v0.7.1` 为累积可靠性版本，不包含每目标并发配额、不透明 CONNECT/默认 WebSocket 总寿命上限或统一剩余总预算；macOS/Linux 后端仍为 fake runner 验证、未目标平台实机验证。可执行文件未签名，SHA-256 与发布验证信息见 Release 说明及[后续迁移开发文档](docs/MIGRATION-FOLLOWUP.md)。
 
 ## 获取构建产物
 
@@ -243,7 +242,7 @@ GPUI 依赖通过 crates.io 的 `gpui = "0.3.0"` 与 `gpui_platform = "0.3.0"` �
 - 规则审计：默认规则零误报；通配全主机与常见全匹配正则仅对启用的非 `pass` 动作报警；`pass`/停用/限定子域不误报；`rewrite_host.insecure` 报警；静态 `Authorization`/`Cookie`/`X-API-Key`/`X-Auth-Token` 非空设置仅按头名报警且消息不泄露任何值，删除头与非敏感头不误报；`redirect.to` 内嵌用户名/密码触发凭据风险且消息不含凭据，普通查询参数不误报。重叠/可达性分析：精确/通配 host 与路径前缀/子串的包含可判不可达或部分重叠，宿主正则无法证明但路径可证明重叠时标记人工审查，复杂正则路径与不相交集合不提示；详见[配置参考](docs/CONFIGURATION.md)的当前预算/限制说明。交互式修复：只从只读提示生成计划，仅 `Shadowed` 可规划“停用”，应用/撤销是纯内存变更且幂等，缺失/已停用规则不产生修改，复制建议不改配置。
 - 退出/停止恢复保护：跟踪本应用拥有的系统代理与已应用工具链代理状态；停止/退出前尝试恢复，恢复失败或仍有归属时显示阻塞式可操作面板（失败原因、重试恢复、手工恢复指引、明确强制退出），不静默退出或假成功；窗口关闭被拦截直到用户决策。状态机纯逻辑测试（无需恢复/成功/失败/重试/取消/强制退出/幂等），已拥有资源缺少恢复结果判为失败而不是成功；生产停止/重试/退出共用 `evaluate_recovery`，不可读/无效的工具链快照按需恢复处理。恢复结果可注入 fake，不触碰真实注册表或工具链配置，真实系统恢复由用户实机验收。
 - 开机自启：仅在 Windows 当前用户 `HKCU\...\Run` 写 `DevSidecarGPUI` 值（无管理员/UAC/服务），默认关闭；设置页开关显式触发、成功/失败提示；读取时只把明确的 NotFound 视为未设置，权限/解码等错误显示失败而不当成关闭；保存前校验可执行路径与参数，删除只删本应用值，检测指向其他路径的同名旧项并提示而不静默覆盖；注册表经可注入后端，测试用内存 fake 与纯结果解析，不触碰真实注册表，真实登录启动由用户实机验收。
-- 应用图标与版本元数据：Windows release 构建通过 `crates/ds-gpui/build.rs` + `winresource` 嵌入 ICO 图标（用户提供的插画裁剪为 360×360 源图，圆角蒙版导出 16–256 多尺寸）与 VERSIONINFO（FileVersion/ProductVersion 取工作区版本 `CARGO_PKG_VERSION`，当前 `0.7.0`；FileDescription/ProductName 为 `DevSidecar GPUI`，OriginalFilename 为 `dev-sidecar-gpui.exe`）；窗口标题与“关于与迁移”页显示版本。CI 在 release 构建后读取 `FileVersionInfo` 校验版本与描述字段，并解析 PE 资源目录确认 `RT_ICON`、`RT_GROUP_ICON`、`RT_VERSION` 存在。图标/版本资源是构建期静态资产，不联网、不改运行时权限。
+- 应用图标与版本元数据：Windows release 构建通过 `crates/ds-gpui/build.rs` + `winresource` 嵌入 ICO 图标（用户提供的插画裁剪为 360×360 源图，圆角蒙版导出 16–256 多尺寸）与 VERSIONINFO（FileVersion/ProductVersion 取工作区版本 `CARGO_PKG_VERSION`，当前 `0.7.1`；FileDescription/ProductName 为 `DevSidecar GPUI`，OriginalFilename 为 `dev-sidecar-gpui.exe`）；窗口标题与“关于与迁移”页显示版本。CI 在 release 构建后读取 `FileVersionInfo` 校验版本与描述字段，并解析 PE 资源目录确认 `RT_ICON`、`RT_GROUP_ICON`、`RT_VERSION` 存在。图标/版本资源是构建期静态资产，不联网、不改运行时权限。
 - 规则模板库：11 个内置静态模板 key/id 唯一、默认停用，可逐一单独编译并在启用状态下通过规则审计零发现；语义匹配按 host/path/action 识别已有规则（忽略 id、名称、描述与启用状态），同 ID 不同规则不误判；实例化对已占用 ID 生成 `-2`、`-3` 唯一后缀并保持停用与动作不变。
 - 本地 JSON5 规则安全导入：合法 `server.intercepts` 中的静态 `redirect`/`proxy` 转为默认停用规则（`redirect` 缺 scheme 时补 `https://` 并解析校验，拒绝内嵌凭据；`proxy` 仅允许静态主机+可选端口，拒绝路径/查询/片段/凭据）；脚本、`tampermonkeyScript`、`sni`、`unVerifySsl`/`rejectUnauthorized`、头/内容替换、`exclusions` 等未知字段与动态 `${...}`/空白/换行一律拒绝且原因不回显值；畸形 JSON5、超过 512 KiB 或超过 256 条规则终止导入、零写入；生成的规则 ID 与既有规则去重（`-2`/`-3`…），非规则段逐项标记为已跳过；6 项单元测试用哨兵值确认拒绝原因不泄露脚本 URL/凭据。
 - CA 生成、持久化重载、指纹稳定性、叶证书缓存与重置；
