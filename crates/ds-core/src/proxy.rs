@@ -1788,7 +1788,7 @@ where
             body_timeout,
         )
         .await;
-        match body_result {
+        let body = match body_result {
             Ok(body) => body,
             Err(message) => {
                 let _ = write_simple_response_with_timeout(
@@ -4003,8 +4003,7 @@ where
             if size_text.is_empty() || !size_text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 bail!("无效的 chunked 分块长度");
             }
-            let size = usize::from_str_radix(size_text, 16)
-                .context("chunked 分块长度溢出")?;
+            let size = usize::from_str_radix(size_text, 16).context("chunked 分块长度溢出")?;
             if size == 0 {
                 let mut trailer_bytes = 0usize;
                 loop {
@@ -5038,10 +5037,14 @@ mod tests {
         body_test_runtime().block_on(async {
             let (mut writer, _reader) = tokio::io::duplex(1);
             let bytes = vec![b'x'; 128];
-            let error =
-                write_and_flush_with_timeout(&mut writer, &bytes, Duration::from_millis(30), "测试上游写入")
-                    .await
-                    .unwrap_err();
+            let error = write_and_flush_with_timeout(
+                &mut writer,
+                &bytes,
+                Duration::from_millis(30),
+                "测试上游写入",
+            )
+            .await
+            .unwrap_err();
             assert!(error.contains("测试上游写入超时（30 ms"));
         });
     }
