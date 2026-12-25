@@ -77,7 +77,7 @@ pub fn evaluate_recovery(
         let Some(result) = restore_results
             .iter()
             .find(|(candidate, _)| candidate == resource)
-            .map(|(_, result)| result);
+            .map(|(_, result)| result)
         else {
             reasons.push(format!(
                 "{resource:?}: 恢复操作未返回结果，无法确认已恢复"
