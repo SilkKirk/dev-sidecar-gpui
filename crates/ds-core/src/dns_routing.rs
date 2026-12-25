@@ -367,11 +367,11 @@ pub async fn probe_target(target: &str, timeout_duration: Duration) -> Result<Ta
     }
     if !system_considered && !budget.is_full() {
         for address in budget.probe_next(&[], &system_addresses) {
-            candidates.push(probe_candidate(address, canonical, timeout_duration, &connector).await);
+            candidates
+                .push(probe_candidate(address, canonical, timeout_duration, &connector).await);
         }
     }
-    let doh = doh_stage
-        .unwrap_or_else(|| failed_doh_stage(&doh_errors, elapsed_ms(doh_started)));
+    let doh = doh_stage.unwrap_or_else(|| failed_doh_stage(&doh_errors, elapsed_ms(doh_started)));
     let fastest = best_verified_candidate(&candidates)
         .map(|candidate| (candidate.address, candidate.tls_latency_ms));
     Ok(TargetProbeReport {
@@ -1010,10 +1010,7 @@ mod tests {
     #[test]
     fn candidate_budget_backfills_from_a_later_doh_provider() {
         let mut budget = CandidateBudget::default();
-        let first = budget.probe_next(
-            &[ipv4("57.155.223.240")],
-            &[ipv4("57.155.223.240")],
-        );
+        let first = budget.probe_next(&[ipv4("57.155.223.240")], &[ipv4("57.155.223.240")]);
         assert_eq!(first, vec![ipv4("57.155.223.240")]);
         assert!(!budget.is_full());
 
@@ -1525,15 +1522,18 @@ mod tests {
             auto_refresh: true,
             ..DnsRoutingConfig::default()
         });
-        let updated = router.apply_auto_reports(vec![report(
-            "github.com",
-            vec![candidate("140.82.112.4", 5, Some(60))],
-            now,
-        ), report(
-            "api.github.com",
-            vec![candidate("140.82.113.4", 4, Some(55))],
-            now,
-        )]);
+        let updated = router.apply_auto_reports(vec![
+            report(
+                "github.com",
+                vec![candidate("140.82.112.4", 5, Some(60))],
+                now,
+            ),
+            report(
+                "api.github.com",
+                vec![candidate("140.82.113.4", 4, Some(55))],
+                now,
+            ),
+        ]);
         assert_eq!(updated, 0);
         assert!(router.route_for("api.github.com").is_none());
         assert!(router.route_for("github.com").is_some());
