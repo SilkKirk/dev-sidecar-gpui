@@ -1,5 +1,6 @@
 use std::{
     env,
+    ffi::OsString,
     fs::{self, File, OpenOptions},
     net::IpAddr,
     path::{Path, PathBuf},
@@ -10,12 +11,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::rules::{Rule, RuleSet};
 
-pub const APP_DIR_NAME: &str = ".dev-sidecar";
+pub const APP_DIR_NAME: &str = ".dev-sidecar-gpui";
 pub const CONFIG_VERSION: u32 = 1;
 pub const MAX_CONFIG_RULES: usize = 1024;
 pub const DEFAULT_CONFIG_SOURCE: &str = include_str!("../resources/default-config.json");
 
-/// Root configuration persisted as JSON5 in the dev-sidecar home directory.
+/// Root configuration persisted as JSON5 in the DevSidecar GPUI home directory.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Config {
     #[serde(default = "default_version")]
@@ -308,13 +309,29 @@ impl DnsRoutingConfig {
     }
 }
 
-/// The dev-sidecar home directory, overridable with `DEVSIDECAR_HOME`.
+/// The DevSidecar GPUI home directory, overridable with `DEVSIDECAR_HOME`.
+///
+/// The default is intentionally separate from the upstream Electron app's
+/// `~/.dev-sidecar` so both applications can keep their own config, CA and
+/// logs without overwriting each other.
 pub fn default_home() -> PathBuf {
-    if let Some(custom) = env::var_os("DEVSIDECAR_HOME") {
+    home_from(
+        env::var_os("DEVSIDECAR_HOME"),
+        env::var_os("USERPROFILE"),
+        env::var_os("HOME"),
+    )
+}
+
+fn home_from(
+    custom: Option<OsString>,
+    user_profile: Option<OsString>,
+    home: Option<OsString>,
+) -> PathBuf {
+    if let Some(custom) = custom {
         return PathBuf::from(custom);
     }
-    env::var_os("USERPROFILE")
-        .or_else(|| env::var_os("HOME"))
+    user_profile
+        .or(home)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
         .join(APP_DIR_NAME)
@@ -422,6 +439,35 @@ mod tests {
         assert_eq!(config.server.host, "127.0.0.1");
         assert!(config.rules.len() >= 7);
         assert!(config.enabled_rule_count() >= 5);
+    }
+
+    #[test]
+    fn default_home_is_app_specific_and_can_be_overridden() {
+        assert_eq!(APP_DIR_NAME, ".dev-sidecar-gpui");
+
+        let profile = PathBuf::from("profile-dir");
+        assert_eq!(
+            home_from(None, Some(profile.clone().into_os_string()), None),
+            profile.join(APP_DIR_NAME)
+        );
+        let home = PathBuf::from("home-dir");
+        assert_eq!(
+            home_from(None, None, Some(home.clone().into_os_string())),
+            home.join(APP_DIR_NAME)
+        );
+        let custom = PathBuf::from("custom-dir");
+        assert_eq!(
+            home_from(
+                Some(custom.clone().into_os_string()),
+                Some(profile.into_os_string()),
+                Some(home.into_os_string()),
+            ),
+            custom
+        );
+        assert_eq!(
+            home_from(None, None, None),
+            PathBuf::from(".").join(APP_DIR_NAME)
+        );
     }
 
     #[test]

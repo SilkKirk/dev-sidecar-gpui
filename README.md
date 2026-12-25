@@ -8,7 +8,7 @@
 
 > 这是一个可编译、可运行、可持续演进的**原生重写基线（MVP）**，不是对上游所有插件和平台能力的逐行等价移植。完整的迁移对照与边界见[迁移说明](docs/MIGRATION.md)。
 >
-> 下面描述的是 `main` 分支的最新源码，**最新正式发布是 `v0.7.1`**（Windows x64 未签名单文件 exe）。`v0.7.1` 累积发布 `v0.7.0` 后合并的系统代理/证书/传输/日志/工具链可靠性修复与安全边界收紧；`v0.7.0` 继续保留用于追溯。未迁移项仍以本文、迁移说明和[剩余迁移与调整方案](docs/REMAINING-MIGRATION-PLAN.md)为准。
+> 下面描述的是 `main` 分支的最新源码，**最新正式发布是 `v0.7.1`**（Windows x64 未签名单文件 exe）。`v0.7.1` 累积发布 `v0.7.0` 后合并的系统代理/证书/传输/日志/工具链可靠性修复与安全边界收紧；`v0.7.0` 继续保留用于追溯。**注意：默认数据目录独立为 `.dev-sidecar-gpui` 属于 `v0.7.1` 之后 `main` 的后续变更，现有 `v0.7.1` 附件仍使用旧的 `.dev-sidecar` 目录；升级到包含该隔离改动的新构建时请按配置参考迁移或设置 `DEVSIDECAR_HOME`。** 未迁移项仍以本文、迁移说明和[剩余迁移与调整方案](docs/REMAINING-MIGRATION-PLAN.md)为准。
 
 ## 为什么是 Rust + GPUI
 
@@ -16,7 +16,7 @@
 |---|---|---|
 | 桌面界面 | Electron + Vue | GPUI 0.3.0，原生 GPU 渲染 |
 | 代理内核 | Node.js + 第三方 MITM 库 | Rust：Tokio + rustls + rcgen + httparse |
-| 配置 | JSON5 | JSON5（沿用 `~/.dev-sidecar/config.json5`） |
+| 配置 | JSON5 | JSON5（独立 `~/.dev-sidecar-gpui/config.json5`，不读写上游目录） |
 | 默认端口 | 31181 | 31181 |
 | 运行形态 | Node/Electron 多进程 | 单个原生可执行文件 |
 | 构建 | 本地/CI 的 Node 工具链 | **只在 GitHub Actions 编译，本地不安装 Rust 工具链** |
@@ -109,7 +109,7 @@
 
 `v0.7.1` 累积发布 `v0.7.0` 后的可靠性修复，并保留 `v0.7.0` 全部功能（DNS 优选、流式请求体、WebSocket 空闲超时、PAC/规则包、macOS/Linux GNOME 命令后端等）：系统代理归属持久化与 Windows 三值/Linux GNOME 六字段原值恢复、状态读取失败可见与未知值失败关闭；证书叶缓存 TTL/LRU、Windows `certutil` 有界等待与 SHA-1 Root 列表成员核验、显式确认移除当前用户 Root、CA reset 回滚；全进程连接/请求速率/流式上传/缓冲请求体并发上限，流式传输总墙钟预算、各路径读写/响应头/本地响应/请求体总期限与 framing 错误脱敏；配置原子保存/未知版本拒绝/保存失败回滚、完整配置备份显式恢复、规则包显式合并/替换、规则审计预算可见；开机自启与退出恢复缺失结果失败关闭；流量 JSONL 有界轮转/串行写入/私有权限/健康告警；工具链跨进程锁、私有原子快照及 W10 待完成意图/原子目标替换/启动恢复。旧版本继续保留用于追溯，Windows 用户请下载 `v0.7.1`。
 
-`v0.7.1` 为累积可靠性版本，不包含每目标并发配额、不透明 CONNECT/默认 WebSocket 总寿命上限或统一剩余总预算；macOS/Linux 后端仍为 fake runner 验证、未目标平台实机验证。构建提交 `e29f6cdf40ca8f6cc5a4964e43825df86f5c27b2`（`main`，tag `v0.7.1`）的 CI run [`51815775664`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51815775664) 全绿，Windows `ds-core` 241 passed / Ubuntu portable core 242 passed；发布记录见[后续迁移开发文档](docs/MIGRATION-FOLLOWUP.md)。
+`v0.7.1` 为累积可靠性版本，不包含每目标并发配额、不透明 CONNECT/默认 WebSocket 总寿命上限或统一剩余总预算；macOS/Linux 后端仍为 fake runner 验证、未目标平台实机验证。构建提交 `e29f6cdf40ca8f6cc5a4964e43825df86f5c27b2`（`main`，tag `v0.7.1`）的 CI run [`51815775664`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51815775664) 全绿，Windows `ds-core` 241 passed / Ubuntu portable core 242 passed；发布记录见[后续迁移开发文档](docs/MIGRATION-FOLLOWUP.md)。**`v0.7.1` 附件早于默认目录隔离改动，仍读写 `%USERPROFILE%\.dev-sidecar`；包含独立 `.dev-sidecar-gpui` 目录的构建尚需后续版本发布。**
 
 ## 获取构建产物
 
@@ -118,7 +118,7 @@
 1. 打开 [Actions · CI](https://github.com/SilkKirk/dev-sidecar-gpui/actions/workflows/ci.yml)。
 2. 选择最近一次 `main` 分支的成功运行。
 3. 在 Artifacts 中下载 `dev-sidecar-gpui-windows-x64`，解压得到 `dev-sidecar-gpui.exe`。
-4. 运行可执行文件。首次启动会在 `%USERPROFILE%\.dev-sidecar\` 生成 `config.json5` 与 `ca/`。
+4. 运行可执行文件。首次启动会在 `%USERPROFILE%\.dev-sidecar-gpui\` 生成 `config.json5` 与 `ca/`。
 
 也可以点击 Actions 页面的 **Run workflow** 手动触发构建。仓库根目录的 `Cargo.lock` 来自成功构建上传的 `cargo-lock` 产物，已回写到源码仓库，后续 CI 使用它进行可复现的依赖解析。
 
@@ -134,7 +134,7 @@
 
 ## 配置
 
-配置文件：`%USERPROFILE%\.dev-sidecar\config.json5`（可用环境变量 `DEVSIDECAR_HOME` 覆盖数据目录）。首次启动从内置默认配置生成；之后界面修改会写回该文件，也可以手工编辑后重启应用。`server.host` 当前仅接受回环 IP；由于没有代理认证或来源白名单，`0.0.0.0`、`::` 或局域网/公网地址会在启动前被配置校验拒绝。
+配置文件：`%USERPROFILE%\.dev-sidecar-gpui\config.json5`（可用环境变量 `DEVSIDECAR_HOME` 覆盖数据目录）。默认数据目录独立于上游 Electron 版的 `~/.dev-sidecar`，本应用不读取也不写入旧目录；如需沿用旧配置，可手动复制 `config.json5` 与 `ca/`，或把 `DEVSIDECAR_HOME` 指向旧目录。首次启动从内置默认配置生成；之后界面修改会写回该文件，也可以手工编辑后重启应用。`server.host` 当前仅接受回环 IP；由于没有代理认证或来源白名单，`0.0.0.0`、`::` 或局域网/公网地址会在启动前被配置校验拒绝。
 
 最小结构：
 
@@ -345,6 +345,7 @@ CI 日志是测试结果的权威来源。
 - **2026-12-25 · W10：工具链跨文件崩溃事务与启动恢复（未发布，PR #74）**：分支提交 `4794635f944789ee0ef8428a1d0281739cf4c727` 的 GitHub Actions run [`51811730497`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51811730497) **全绿**：Windows fmt/clippy/test（`ds-core` **241 passed / 0 failed**，新增 8 项；其他目标 0 项）、release 构建、PE GUI 子系统/图标/版本校验及上传成功；Ubuntu portable core **242 passed / 0 failed**（新增 8 项）。每次 apply/restore/clear 先在私有 `<tool>.intent.json` 保存操作前目标内容、首次基线、预期新内容哈希、下一快照字段与 `prepared`/`target_written` 阶段，目标文本经同目录临时文件同步后原子替换并保留权限（Git 也先在临时副本生成结果），快照提交或清理完成后才删除意图。启动调用 `recover_pending_all`，所有写操作在双锁下先恢复：目标等于预期则补齐/清理快照，等于操作前内容则清意图，其他内容视为外部冲突，原样保留目标、快照与意图证据并阻断后续写入；`inspect` 保持只读并显示 Invalid。同步失败尝试回滚目标并清理意图，回滚失败保留意图。新增 8 项回归覆盖 apply 目标写入后/阶段后/快照后、操作前崩溃保留旧 Applied、restore、clear、clear 含包源、外部冲突证据、损坏意图、目标权限保留与临时文件清理；`formatted-source`（`17858432697`）中全部 26 个 Rust 文件与本地一致，`cargo-lock`（`17859280871`）与仓库一致。仍不等同于断电/硬件损坏下绝对持久性，不防止其他工具并发写同一配置；真实 Git/npm/pip、GPUI 启动恢复提示和 Windows ACL 拒绝由用户实机确认。
 - **2026-12-26 · W11 首增量：POSIX shell 包源临时片段（v0.7.1 后 main，未发布，PR #76）**：分支提交 `093e6758f69f18404bc968ed952f24632517ca18` 的 GitHub Actions run [`51817627107`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51817627107) **全绿**：Windows fmt/clippy/test（`ds-core` **242 passed / 0 failed**，新增 1 项；其他目标 0 项）、release 构建、PE GUI 子系统/图标/版本校验及上传成功；Ubuntu portable core **243 passed / 0 failed**（新增 1 项）。`ShellFlavor::Posix` 为 npm/pip 输出 `export NPM_CONFIG_REGISTRY='...'` / `export PIP_INDEX_URL='...'`，工具卡片新增稳定 id `toolchain-env-posix-<tool>` 的复制按钮；继续复用 HTTPS/无凭据/无查询串/2048 上限与 `[A-Za-z0-9:/._~+-]` 白名单，单引号按 `'\''` 转义作为纵深防御。只复制文本，不执行 shell、不写文件/环境变量/注册表；持久环境变量自动化仍冻结。真实 sh/bash/zsh、GUI 按钮与剪贴板需用户实机验证；Yarn/Berry 与更多工具预设未在本增量实现。`formatted-source`（`17860134398`）26 个 Rust 文件与本地一致，`cargo-lock`（`17860174724`）与仓库一致。
 - **2026-12-26 · W12：规则包限额与配置对齐（v0.7.1 后 main，未发布，PR #77）**：分支提交 `a2dc3ebbbd7b33afe1aac83739f14140267dec64` 的 GitHub Actions run [`51820455196`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51820455196) **全绿**：Windows fmt/clippy/test（`ds-core` **245 passed / 0 failed**，新增 3 项；其他目标 0 项）、release 构建、PE GUI 子系统/图标/版本校验及上传成功；Ubuntu portable core **246 passed / 0 failed**（新增 3 项）。`RULE_BUNDLE_MAX_RULES` 对齐 `MAX_CONFIG_RULES`（1024），`RULE_BUNDLE_MAX_BYTES` 校准为 4 MiB；导出在序列化后强制检查 4 MiB，超限拒绝导出，v1 格式/合并/替换语义保持不变。新增 1024 条完整往返、1025 条导出与导入拒绝、超限导出拒绝、精确 4 MiB 可读/加 1 字节拒绝，以及超限 apply 不修改输入且最大规模同 ID 合并测试；`formatted-source`（`17860859810`）26 个 Rust 文件与本地一致，`cargo-lock`（`17862615389`）与仓库一致。真实大包剪贴板/GUI 交互未实机验证；合法配置若序列化后本身超过 4 MiB 仍会被规则包导出拒绝，规则匹配语义与远程信任未改动。
+- **2026-12-26 · 默认数据目录隔离为 `.dev-sidecar-gpui`（v0.7.1 后 main，未发布，PR #79）**：分支提交 `851556a824a0c3a8b957ab9ff4f9d8486bc22bfb` 的 GitHub Actions run [`51823159771`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51823159771) **全绿**：Windows fmt/clippy/test（`ds-core` **246 passed / 0 failed**，新增 1 项；其他目标 0 项）、release 构建、PE GUI 子系统/图标/版本校验及上传成功；Ubuntu portable core **247 passed / 0 failed**（新增 1 项）。`APP_DIR_NAME` 改为 `.dev-sidecar-gpui`，默认数据目录独立于上游 Electron 版 `.dev-sidecar`；`DEVSIDECAR_HOME` 仍最优先，其次 `USERPROFILE`/`HOME`，新增 `home_from` 纯 helper 与目录/优先级单测；设置页关于文案、README、AGENTS、CONFIGURATION、SECURITY、MIGRATION、方案均已同步。不读取、不写入、不自动迁移或删除旧目录；如需沿用旧配置可手动复制 `config.json5` 与 `ca/` 或设置 `DEVSIDECAR_HOME`。现有 `v0.7.1` 正式附件早于该变更，仍使用旧 `.dev-sidecar` 目录；包含独立目录的构建尚需后续版本发布。`formatted-source`（`17863192933`）26 个 Rust 文件与本地一致，`cargo-lock`（`17863193524`）与仓库一致。GUI 路径显示与真实旧配置迁移需用户实机验证。
 
 ## 许可证与致谢
 
