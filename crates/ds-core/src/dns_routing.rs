@@ -1019,8 +1019,14 @@ mod tests {
 
         let second = budget.probe_next(&[ipv4("20.205.243.166")], &[ipv4("57.155.223.240")]);
         assert_eq!(second, vec![ipv4("20.205.243.166")]);
+        assert!(!budget.is_full());
+        let remaining = budget.probe_next(&[ipv4("20.205.243.170"), ipv4("20.205.243.171")], &[]);
+        assert_eq!(
+            remaining,
+            vec![ipv4("20.205.243.170"), ipv4("20.205.243.171")]
+        );
         assert!(budget.is_full());
-        assert!(budget.probe_next(&[ipv4("20.205.243.170")], &[]).is_empty());
+        assert!(budget.probe_next(&[ipv4("20.205.243.172")], &[]).is_empty());
     }
 
     #[test]
@@ -1337,6 +1343,11 @@ mod tests {
                 now,
             ),
             report(
+                "api.github.com",
+                vec![candidate("140.82.112.4", 5, Some(60))],
+                now,
+            ),
+            report(
                 "codeload.github.com",
                 vec![candidate("140.82.114.4", 3, Some(50))],
                 now,
@@ -1515,6 +1526,10 @@ mod tests {
             ..DnsRoutingConfig::default()
         });
         let updated = router.apply_auto_reports(vec![report(
+            "github.com",
+            vec![candidate("140.82.112.4", 5, Some(60))],
+            now,
+        ), report(
             "api.github.com",
             vec![candidate("140.82.113.4", 4, Some(55))],
             now,
