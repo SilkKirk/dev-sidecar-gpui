@@ -187,7 +187,8 @@ enum TransactionPoint {
 
 #[cfg(test)]
 thread_local! {
-    static CRASH_AT: std::cell::Cell<Option<TransactionPoint>> = std::cell::Cell::new(None);
+    static CRASH_AT: std::cell::Cell<Option<TransactionPoint>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[derive(Debug, Deserialize)]
