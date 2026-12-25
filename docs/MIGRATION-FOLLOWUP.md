@@ -248,3 +248,11 @@
 - 工具卡片规则包说明、README、AGENTS、CONFIGURATION、SECURITY 已同步为 1024 条 / 4 MiB，并明确导出序列化超限拒绝。未改动规则匹配、审计、远程信任或配置规则数量上限。
 - 分支提交 `a2dc3ebbbd7b33afe1aac83739f14140267dec64` 的 run [`51820455196`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51820455196) 全绿：Windows `ds-core` **245 passed**（新增 3 项；其他目标 0），Ubuntu portable core **246 passed**（新增 3 项）；release/PE/图标/版本资源校验与上传成功。`formatted-source`（`17860859810`）26 个 Rust 文件与本地一致，`cargo-lock`（`17862615389`）与仓库一致。开发期间首轮 run `51820064701` 的格式化产物仅 `rule_bundle.rs` 有一处排版差异，已回写为提交 `0af3460`/远端 `a2dc3eb` 后全绿。
 - 边界：4 MiB 是规则包文本上限而非配置字段上限；一个合法的 1024 条配置若因超大描述/头值序列化后超过 4 MiB，导出会被明确拒绝，不承诺任意合法配置均可装入规则包。真实大包剪贴板复制/粘贴与 GPUI 提示需用户实机验证；本增量在 `v0.7.1` 正式发布之后合并，不包含在 `v0.7.1` 附件中。
+
+## 21. 2026-12-26 默认数据目录隔离为 `.dev-sidecar-gpui`（v0.7.1 后，未发布）
+
+- PR [#79](https://github.com/SilkKirk/dev-sidecar-gpui/pull/79) 将 `config.rs` 的 `APP_DIR_NAME` 从 `.dev-sidecar` 改为 `.dev-sidecar-gpui`，使 DevSidecar GPUI 的默认配置、CA、日志、工具链快照与系统代理归属目录独立于上游 Electron 版 `~/.dev-sidecar`，避免两个应用共用目录时互相覆盖。默认数据目录为 `%USERPROFILE%\.dev-sidecar-gpui`（Unix 为 `$HOME/.dev-sidecar-gpui`）。
+- 环境解析抽为纯函数 `home_from(custom, user_profile, home)`：`DEVSIDECAR_HOME` 仍最优先且整体覆盖数据目录；否则使用 `USERPROFILE` 或 `HOME` 加 `APP_DIR_NAME`；均缺失时回退 `./.dev-sidecar-gpui`。新增 `default_home_is_app_specific_and_can_be_overridden` 单测覆盖应用目录常量、USERPROFILE、HOME、自定义覆盖及最末回退，不读写真实用户目录。
+- 应用不会自动迁移、读取、写入或删除旧 `.dev-sidecar` 目录；已有用户需要沿用旧配置时可手动复制 `config.json5` 与 `ca/`，或设置 `DEVSIDECAR_HOME` 指向旧目录。旧目录中的证书不会自动被新目录信任，需按证书中心说明重新安装或显式使用旧目录。设置页“关于与迁移”、README、AGENTS、CONFIGURATION、SECURITY、MIGRATION 与剩余方案文案同步为独立目录及发布边界。
+- 分支提交 `851556a824a0c3a8b957ab9ff4f9d8486bc22bfb` 的 run [`51823159771`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51823159771) 全绿：Windows `ds-core` **246 passed**（新增 1 项；其他目标 0），Ubuntu portable core **247 passed**（新增 1 项）；release/PE GUI 子系统/图标/版本校验与上传成功。`formatted-source`（`17863192933`）26 个 Rust 文件与本地一致，`cargo-lock`（`17863193524`）与仓库一致。
+- 边界：该变更是行为/目录默认值变更，但 `Cargo.toml` 工作区版本仍为 `0.7.1` 且未重打或修改 `v0.7.1` tag/Release；现有 `v0.7.1` 附件仍使用旧 `.dev-sidecar`，包含独立目录的构建有待后续版本发布。未在本机运行 exe/GUI 或执行真实旧目录迁移；界面路径显示、旧配置复制、证书重新安装与 `DEVSIDECAR_HOME` 覆盖由用户实机确认。
