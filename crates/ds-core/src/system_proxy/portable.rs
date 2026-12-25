@@ -322,7 +322,7 @@ mod gnome {
         }
     }
 
-    fn validate_gnome_original(original: &GnomeOriginalProxy) -> Result<()> {
+    pub(super) fn validate_gnome_original(original: &GnomeOriginalProxy) -> Result<()> {
         if !matches!(original.mode.as_str(), "none" | "manual" | "auto") {
             bail!("GNOME 系统代理原 mode 无效");
         }
@@ -398,7 +398,7 @@ mod gnome {
         raw.parse::<u16>().context("gsettings 端口输出无效")
     }
 
-    fn parse_gvariant_string_array(raw: &str) -> Result<Vec<String>> {
+    pub(super) fn parse_gvariant_string_array(raw: &str) -> Result<Vec<String>> {
         let raw = raw.trim();
         let raw = raw.strip_prefix("@as").unwrap_or(raw).trim();
         let inner = raw
