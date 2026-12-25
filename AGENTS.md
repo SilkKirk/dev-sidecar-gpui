@@ -172,7 +172,7 @@ cargo build --release -p ds-gpui
 
 ### 6.1 配置（`config.rs`、`default-config.json`）
 
-- 数据目录默认 `%USERPROFILE%\.dev-sidecar`，可用 `DEVSIDECAR_HOME` 覆盖；
+- 数据目录默认 `%USERPROFILE%\.dev-sidecar-gpui`，可用 `DEVSIDECAR_HOME` 覆盖；
   配置文件名为 `config.json5`，允许 JSON5 语法，界面保存时写严格 JSON。
 - 默认 `version = 1`、`server.host = "127.0.0.1"`、`server.port = 31181`。
 - 已存在的配置文件解析失败时**不得覆盖原文件**；UI 会尝试备份为 `config.invalid.json5` 并临时使用默认配置。
@@ -386,7 +386,7 @@ cargo build --release -p ds-gpui
 - 纯逻辑放进 `#[cfg(test)] mod tests`；跨模块/真实 socket 的端到端测试也可放同一模块的测试中，
   但必须使用回环地址和临时端口，不访问外部网络/真实镜像。
 - 测试数据使用 `std::env::temp_dir()` 下带进程 ID 和纳秒值唯一命名的目录，结束后清理。
-  严禁写入用户真实 `%USERPROFILE%\.dev-sidecar`。
+  严禁写入用户真实 `%USERPROFILE%\.dev-sidecar-gpui`。
 - 不依赖固定端口；使用 `127.0.0.1:0` 获取空闲端口。测试里的系统代理配置必须显式关闭
   `auto_enable`，绝不能真实改写测试机系统代理或安装证书。
 - 异步/并发断言必须有超时或最终一致等待（例如轮询 `StatsSnapshot::total`）；
