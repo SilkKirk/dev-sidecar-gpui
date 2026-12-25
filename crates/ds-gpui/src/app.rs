@@ -240,7 +240,7 @@ pub struct DevSidecarApp {
     notice: Option<Notice>,
     ca_fingerprint: Option<String>,
     ca_error: Option<String>,
-    system_status: system_proxy::SystemProxyStatus,
+    system_status: std::result::Result<system_proxy::SystemProxyStatus, String>,
     system_proxy_owned: Arc<AtomicBool>,
     toolchain: ToolchainManager,
     toolchain_statuses: Vec<ToolchainStatus>,
@@ -309,7 +309,7 @@ impl DevSidecarApp {
             Ok(ca) => (Some(ca.fingerprint()), None),
             Err(error) => (None, Some(format!("{error:#}"))),
         };
-        let system_status = system_proxy::status();
+        let system_status = system_proxy::status().map_err(|error| format!("{error:#}"));
         let system_proxy_recovery = match system_proxy::recoverable_ownership(&home) {
             Ok(Some(record)) => {
                 system_proxy_owned.store(true, Ordering::SeqCst);
@@ -320,7 +320,7 @@ impl DevSidecarApp {
             }
             Ok(None) => None,
             Err(error) => Some(format!(
-                "系统代理归属记录异常，无法确认上次设置是否仍生效：{error:#}。请检查“系统与设置”页和系统代理状态。"
+                "无法确认上次系统代理设置是否仍生效：{error:#}。请检查“系统与设置”页、后端权限/命令和系统代理状态；本应用不会把未知状态当作未开启，也不会覆盖无法确认的代理设置。"
             )),
         };
         if let Some(recovery_message) = system_proxy_recovery {
@@ -643,11 +643,7 @@ impl DevSidecarApp {
                             )));
                         }
                         Err(error) => {
-                            if system_proxy::recoverable_ownership(&self.home)
-                                .ok()
-                                .flatten()
-                                .is_some()
-                            {
+                            if !matches!(system_proxy::load_ownership(&self.home), Ok(None)) {
                                 self.system_proxy_owned.store(true, Ordering::SeqCst);
                             }
                             self.notice = Some(Notice::error(format!(
@@ -656,7 +652,7 @@ impl DevSidecarApp {
                         }
                     }
                 }
-                self.system_status = system_proxy::status();
+                self.system_status = system_proxy::status().map_err(|error| format!("{error:#}"));
                 self.snapshot = self.stats.snapshot();
             }
             Err(error) => {
@@ -672,7 +668,7 @@ impl DevSidecarApp {
             proxy.stop();
         }
         let reasons = self.restore_owned_state();
-        self.system_status = system_proxy::status();
+        self.system_status = system_proxy::status().map_err(|error| format!("{error:#}"));
         self.snapshot = self.stats.snapshot();
         if reasons.is_empty() {
             self.exit_guard = ExitGuardState::Idle;
@@ -1014,17 +1010,13 @@ impl DevSidecarApp {
                 self.notice = Some(Notice::ok(format!("系统代理已设为 {address}")));
             }
             Err(error) => {
-                if system_proxy::recoverable_ownership(&self.home)
-                    .ok()
-                    .flatten()
-                    .is_some()
-                {
+                if !matches!(system_proxy::load_ownership(&self.home), Ok(None)) {
                     self.system_proxy_owned.store(true, Ordering::SeqCst);
                 }
                 self.notice = Some(Notice::error(format!("设置系统代理失败：{error:#}")));
             }
         }
-        self.system_status = system_proxy::status();
+        self.system_status = system_proxy::status().map_err(|error| format!("{error:#}"));
         cx.notify();
     }
 
@@ -1038,7 +1030,7 @@ impl DevSidecarApp {
                 self.notice = Some(Notice::error(format!("恢复系统代理失败：{error:#}")));
             }
         }
-        self.system_status = system_proxy::status();
+        self.system_status = system_proxy::status().map_err(|error| format!("{error:#}"));
         cx.notify();
     }
 
@@ -4044,6 +4036,57 @@ impl DevSidecarApp {
         let running = self.running.is_some();
         let owned = self.system_proxy_owned.load(Ordering::SeqCst);
         let addr = self.config.server.client_address();
+        let backend_help = if system_proxy::is_supported() {
+            if cfg!(windows) {
+                "Windows 通过 HKCU Internet Settings 写入并通知 WinINet 刷新；停止代理或退出应用时会尝试恢复直连。"
+            } else if cfg!(target_os = "macos") {
+                "macOS 通过 networksetup 对已启用的网络服务设置 HTTP/HTTPS 代理；停止或退出时尝试关闭代理开关。该后端尚未在 macOS 实机验证，失败时请按提示检查或手动配置。"
+            } else if cfg!(target_os = "linux") {
+                "Linux 通过 GNOME gsettings 设置当前用户 HTTP/HTTPS 手动代理；停止或退出时切回直连。需系统提供 gsettings 与代理 schema，尚未在 Linux 实机验证；非 GNOME 桌面请手动配置。"
+            } else {
+                "当前平台暂不支持自动设置系统代理，请手动将 HTTP 与 HTTPS 代理指向本应用地址。"
+            }
+        } else {
+            "当前平台暂不支持自动设置系统代理，请手动将 HTTP 与 HTTPS 代理指向本应用地址。"
+        };
+        let (status_label, status_fg, status_bg, server_line, help_line) =
+            match &self.system_status {
+                Err(error) => (
+                    "状态未知",
+                    WARN,
+                    WARN_SOFT,
+                    format!(
+                        "无法读取当前用户系统代理状态：{error}。本应用不会把读取失败显示为“未开启”。"
+                    ),
+                    "状态未知时不会自动判断归属、覆盖当前代理或清除归属记录；请检查系统代理后端权限/命令后重试，必要时在系统设置中手动确认。".to_string(),
+                ),
+                Ok(status) if !status.supported => (
+                    "平台不支持",
+                    MUTED,
+                    PANEL_ALT,
+                    "当前平台不支持自动读取系统代理状态，请手动检查系统设置。".to_string(),
+                    backend_help.to_string(),
+                ),
+                Ok(status) => (
+                    if status.enabled { "已开启" } else { "未开启" },
+                    if status.enabled { WARN } else { MUTED },
+                    if status.enabled { WARN_SOFT } else { PANEL_ALT },
+                    format!(
+                        "当前系统代理服务器：{}。本应用目标地址：{addr}。",
+                        status.server.as_deref().unwrap_or("未设置")
+                    ),
+                    backend_help.to_string(),
+                ),
+            };
+        let (ownership_label, ownership_fg, ownership_bg) = if owned {
+            if self.system_status.is_err() {
+                ("归属记录待确认", WARN, WARN_SOFT)
+            } else {
+                ("由本应用设置", ACCENT, ACCENT_SOFT)
+            }
+        } else {
+            ("非本应用接管", MUTED, PANEL_ALT)
+        };
         let mut root = div().flex().flex_col().gap_4().w_full().child(page_header(
             "系统与设置",
             "修改监听端口、HTTPS 解密、上游证书校验和请求体流式选项前，请先停止代理；规则开关不受影响。".into(),
@@ -4082,59 +4125,11 @@ impl DevSidecarApp {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child("当前用户系统代理"),
                                 )
-                                .child(pill(
-                                    if self.system_status.enabled {
-                                        "已开启"
-                                    } else {
-                                        "未开启"
-                                    },
-                                    if self.system_status.enabled {
-                                        WARN
-                                    } else {
-                                        MUTED
-                                    },
-                                    if self.system_status.enabled {
-                                        WARN_SOFT
-                                    } else {
-                                        PANEL_ALT
-                                    },
-                                ))
-                                .child(if owned {
-                                    pill("由本应用设置", ACCENT, ACCENT_SOFT)
-                                } else {
-                                    pill("非本应用接管", MUTED, PANEL_ALT)
-                                }),
+                                .child(pill(status_label, status_fg, status_bg))
+                                .child(pill(ownership_label, ownership_fg, ownership_bg)),
                         )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(MUTED))
-                                .child(format!(
-                                    "当前系统代理服务器：{}。本应用目标地址：{addr}。",
-                                    self.system_status
-                                        .server
-                                        .clone()
-                                        .unwrap_or_else(|| "未设置".to_string())
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .child(if system_proxy::is_supported() {
-                                    if cfg!(windows) {
-                                        "Windows 通过 HKCU Internet Settings 写入并通知 WinINet 刷新；停止代理或退出应用时会尝试恢复直连。"
-                                    } else if cfg!(target_os = "macos") {
-                                        "macOS 通过 networksetup 对已启用的网络服务设置 HTTP/HTTPS 代理；停止或退出时尝试关闭代理开关。该后端尚未在 macOS 实机验证，失败时请按提示检查或手动配置。"
-                                    } else if cfg!(target_os = "linux") {
-                                        "Linux 通过 GNOME gsettings 设置当前用户 HTTP/HTTPS 手动代理；停止或退出时切回直连。需系统提供 gsettings 与代理 schema，尚未在 Linux 实机验证；非 GNOME 桌面请手动配置。"
-                                    } else {
-                                        "当前平台暂不支持自动设置系统代理，请手动将 HTTP 与 HTTPS 代理指向本应用地址。"
-                                    }
-                                } else {
-                                    "当前平台暂不支持自动设置系统代理，请手动将 HTTP 与 HTTPS 代理指向本应用地址。"
-                                }),
-                        ),
+                        .child(div().text_sm().text_color(rgb(MUTED)).child(server_line))
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(help_line)),
                 )
                 .child(
                     div()
@@ -4146,13 +4141,17 @@ impl DevSidecarApp {
                             button("设为系统代理", ButtonKind::Primary)
                                 .id("system-enable")
                                 .hover(|style| style.bg(rgb(ACCENT_HOVER)))
-                                .on_click(cx.listener(|this, _, _, cx| this.enable_system_proxy(cx))),
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.enable_system_proxy(cx)),
+                                ),
                         )
                         .child(
                             button("恢复直连", ButtonKind::Secondary)
                                 .id("system-disable")
                                 .hover(|style| style.bg(rgb(PANEL_HOVER)))
-                                .on_click(cx.listener(|this, _, _, cx| this.disable_system_proxy(cx))),
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.disable_system_proxy(cx)),
+                                ),
                         ),
                 ),
         );

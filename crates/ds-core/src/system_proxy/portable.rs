@@ -246,8 +246,10 @@ mod gnome {
             if mode != "manual" {
                 return Ok(supported_status(false, None));
             }
-            let host = parse_gvariant_string(&self.get(HTTP_SCHEMA, "host")?).unwrap_or_default();
-            let port = parse_gvariant_u16(&self.get(HTTP_SCHEMA, "port")?).unwrap_or(0);
+            let host = parse_gvariant_string(&self.get(HTTP_SCHEMA, "host")?)
+                .context("无法解析 GNOME 系统代理 HTTP 主机")?;
+            let port = parse_gvariant_u16(&self.get(HTTP_SCHEMA, "port")?)
+                .context("无法解析 GNOME 系统代理 HTTP 端口")?;
             let server = if host.is_empty() {
                 None
             } else {
@@ -257,9 +259,8 @@ mod gnome {
         }
 
         #[cfg(target_os = "linux")]
-        pub(super) fn status(&self) -> SystemProxyStatus {
+        pub(super) fn status(&self) -> Result<SystemProxyStatus> {
             self.read_status()
-                .unwrap_or_else(|_| supported_status(false, None))
         }
 
         pub(super) fn enable(&self, address: &str, bypass: &[String]) -> Result<()> {
@@ -504,8 +505,12 @@ mod macos {
             for service in self.services()? {
                 let web = self.run(&["-getwebproxy", &service])?;
                 let secure = self.run(&["-getsecurewebproxy", &service])?;
-                let web = parse_proxy_output(&web.stdout);
-                let secure = parse_proxy_output(&secure.stdout);
+                let web = parse_proxy_output(&web.stdout).with_context(|| {
+                    format!("无法解析 macOS 网络服务 {service} 的 HTTP 代理状态")
+                })?;
+                let secure = parse_proxy_output(&secure.stdout).with_context(|| {
+                    format!("无法解析 macOS 网络服务 {service} 的 HTTPS 代理状态")
+                })?;
                 if web.enabled || secure.enabled {
                     let server = if web.enabled {
                         web.server
@@ -519,9 +524,8 @@ mod macos {
         }
 
         #[cfg(target_os = "macos")]
-        pub(super) fn status(&self) -> SystemProxyStatus {
+        pub(super) fn status(&self) -> Result<SystemProxyStatus> {
             self.read_status()
-                .unwrap_or_else(|_| supported_status(false, None))
         }
 
         pub(super) fn enable(&self, address: &str, bypass: &[String]) -> Result<()> {
@@ -577,8 +581,8 @@ mod macos {
         Ok(services)
     }
 
-    fn parse_proxy_output(stdout: &str) -> ProxyOutput {
-        let mut enabled = false;
+    fn parse_proxy_output(stdout: &str) -> Result<ProxyOutput> {
+        let mut enabled = None;
         let mut server = None;
         let mut port = None;
         for line in stdout.lines() {
@@ -588,18 +592,42 @@ mod macos {
             let key = key.trim().to_ascii_lowercase();
             let value = value.trim();
             match key.as_str() {
-                "enabled" => enabled = value.eq_ignore_ascii_case("yes"),
+                "enabled" => {
+                    enabled = Some(if value.eq_ignore_ascii_case("yes") {
+                        true
+                    } else if value.eq_ignore_ascii_case("no") {
+                        false
+                    } else {
+                        bail!("系统代理 Enabled 字段不是 Yes/No");
+                    });
+                }
                 "server" if !value.is_empty() => server = Some(value.to_string()),
-                "port" => port = value.parse::<u16>().ok(),
+                "port" if !value.is_empty() => {
+                    port = Some(
+                        value
+                            .parse::<u16>()
+                            .context("系统代理 Port 字段不是有效端口")?,
+                    );
+                }
                 _ => {}
             }
         }
-        let server = if enabled {
-            server.map(|server| display_server(&server, port.unwrap_or(0)))
-        } else {
-            None
-        };
-        ProxyOutput { enabled, server }
+        let enabled = enabled.context("系统代理输出缺少 Enabled 字段")?;
+        if !enabled {
+            return Ok(ProxyOutput {
+                enabled: false,
+                server: None,
+            });
+        }
+        let server = server.context("系统代理已启用但输出缺少 Server 字段")?;
+        let port = port.context("系统代理已启用但输出缺少 Port 字段")?;
+        if port == 0 {
+            bail!("系统代理已启用但 Port 字段为 0");
+        }
+        Ok(ProxyOutput {
+            enabled: true,
+            server: Some(display_server(&server, port)),
+        })
     }
 }
 
@@ -614,7 +642,7 @@ impl CommandRunner for SystemCommandRunner {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn native_status() -> SystemProxyStatus {
+pub(super) fn native_status() -> Result<SystemProxyStatus> {
     macos::MacOsProxy::new(SystemCommandRunner).status()
 }
 
@@ -629,7 +657,7 @@ pub(super) fn native_disable() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn native_status() -> SystemProxyStatus {
+pub(super) fn native_status() -> Result<SystemProxyStatus> {
     gnome::GnomeProxy::new(SystemCommandRunner).status()
 }
 
@@ -795,6 +823,19 @@ mod tests {
                 &["set", "org.gnome.system.proxy", "mode", "'none'"]
             )]
         );
+    }
+
+    #[test]
+    fn gnome_status_parse_failures_are_errors_not_disabled() {
+        let runner = FakeRunner::with(vec![
+            ok("'manual'\n"),
+            ok("'127.0.0.1'\n"),
+            ok("not-a-port\n"),
+        ]);
+        let proxy = gnome::GnomeProxy::new(runner);
+        let error = format!("{:#}", proxy.read_status().unwrap_err());
+        assert!(error.contains("HTTP 端口"));
+        assert!(error.contains("gsettings 端口输出无效"));
     }
 
     #[test]
@@ -1019,6 +1060,28 @@ mod tests {
                 .iter()
                 .any(|(_, args)| args.iter().any(|arg| arg == "USB LAN"))
         );
+    }
+
+    #[test]
+    fn macos_status_parse_failures_are_errors_not_disabled() {
+        for output in [
+            "Enabled: perhaps\nServer: 127.0.0.1\nPort: 31181\n",
+            "Enabled: Yes\nServer: 127.0.0.1\nPort: not-a-port\n",
+            "Enabled: Yes\nServer: \nPort: 31181\n",
+            "Enabled: Yes\nServer: 127.0.0.1\nPort: 0\n",
+            "Server: 127.0.0.1\nPort: 31181\n",
+        ] {
+            let runner = FakeRunner::with(vec![
+                ok("An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n"),
+                ok(output),
+                ok(output),
+            ]);
+            let proxy = macos::MacOsProxy::new(runner);
+            assert!(
+                proxy.read_status().is_err(),
+                "malformed networksetup output must not become Disabled: {output:?}"
+            );
+        }
     }
 
     #[test]
