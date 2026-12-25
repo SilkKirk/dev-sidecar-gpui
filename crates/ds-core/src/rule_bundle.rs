@@ -558,9 +558,12 @@ mod tests {
         assert_eq!(incoming, incoming_before);
         let mut update = current[0].clone();
         update.name = "updated-at-limit".into();
-        let merged =
-            plan_rule_bundle_apply(&current, std::slice::from_ref(&update), RuleBundleMode::Merge)
-                .unwrap();
+        let merged = plan_rule_bundle_apply(
+            &current,
+            std::slice::from_ref(&update),
+            RuleBundleMode::Merge,
+        )
+        .unwrap();
         assert_eq!(merged.len(), crate::config::MAX_CONFIG_RULES);
         assert_eq!(merged[0], update);
         let replaced =
