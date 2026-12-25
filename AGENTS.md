@@ -211,6 +211,7 @@ cargo build --release -p ds-gpui
 
 - 单端口同时处理普通 HTTP 代理请求和 `CONNECT`，默认端口 31181。
 - `server.max_connections`（默认 512，允许 1–4096）必须限制 accept 后同时活动的客户端连接总数：每个成功连接任务持有 Semaphore permit 到任务结束；超限连接不得 spawn 新任务，只能非阻塞尝试返回 503 后关闭。等待首个请求头必须有 `default_timeout_ms` 上限。普通转发响应的客户端响应头/已读正文前缀写入及响应体每次上游读取/客户端写入（定长、chunked、close-delimited 重分帧与未改写响应）也必须使用该无进展时限，超时在已写部分后只记 Failed 并关闭、不得伪造终止块；本地 Redirect/Block/Mock、本地错误响应与 100 Continue 的整次写入也必须有同一毫秒数的总完成时限（`write_simple_response_with_timeout`/`write_local_response_with_timeout`），超时按写失败且不进入本地 keep-alive；流式上传另受 `server.max_concurrent_stream_uploads`（默认 4，允许 1–64，旧配置兼容）Semaphore 限制：只在实际进入流式上传时以 `try_acquire_owned` 取额度，额满须在发送 100/连接上游前返回 503/Failed，正文发送或失败后立即释放，不覆盖响应下载、不改为排队；非流式转发请求体（未进入流式上传且声明 `Content-Length`/`Transfer-Encoding`）还受 `server.max_concurrent_buffered_request_bodies`（默认 8，允许 1–64，旧配置兼容）Semaphore 限制：读取正文前 `try_acquire_owned`，额满 503/Failed 不读正文、不连上游、不排队；发送完成或失败并读完首段响应后释放并丢弃原缓冲与发送副本，不得把本地响应或无体请求计入，文档须说明保守最坏约 `2 × max_request_body_bytes × 上限`；普通转发响应体流式中继与流式上传还必须由 `server.transfer_total_timeout_ms`（默认 300000，允许 100–86400000，旧配置兼容）的总墙钟预算约束，持续滴速也要在总预算耗尽后记 Failed 并关闭，上传超时映射 504/Failed 且不重试/放池，响应体超时不得伪造终止块；全进程请求还受 `server.max_requests_per_second`（默认 1000，允许 0–100000，0=关闭，旧配置兼容）令牌桶限制，`CONNECT`/解析目标后的 HTTP 各计一次，桶空返回 429/Failed 不排队不重试；仍无每目标并发配额以及不透明 CONNECT、默认 WebSocket 隧道总寿命限制要在文档中如实保留。
+- 缓冲请求体（固定 Content-Length 或精确 chunked，含 100 Continue 写）必须由 `read_buffered_body_with_deadline` 用 `default_timeout_ms` 包裹从开始到完整缓冲的整次读取；超时返回 400/Failed、释放缓冲额度且不连接上游。内部 framing 错误只输出稳定类别和安全上限，不得把原始 Content-Length/Transfer-Encoding/chunk 长度或行文本拼进响应或日志。带响应头编辑的响应头收集必须先取得 `min(default_timeout_ms, transfer_total_timeout_ms)` 期限，超时在写客户端前返回 504/Failed，其他读取/改写错误为 502。CONNECT 200 回复、上游请求写/flush、WebSocket 升级初始字节统一走 `write_and_flush_with_timeout`；失败收尾的客户端 flush/shutdown 也必须受期限约束。
 - `RunningProxy::start` 绑定监听、加载/创建 CA、创建运行时并启动 accept 循环；
   停止时通过 oneshot 关闭监听并用短 grace period 关闭 Tokio runtime；`Drop` 也必须清理。
 - 规则在运行中通过 `RwLock<Arc<RuleSet>>` 原子热替换；端口和服务级 TLS 选项需要重启生效。
@@ -328,7 +329,7 @@ cargo build --release -p ds-gpui
 - 仅对确认的 WebSocket 升级且上游返回 `101` 后的隧道生效（转发路径与按需 MITM 的同一 HTTP/1.1 升级路径）；不透明 CONNECT、普通非 101 响应和其他 Upgrade 协议不受此超时控制。`default_timeout_ms` 仍只管建连/TLS/首响应；`max_request_body_bytes` 仍只限请求体，均不替代此空闲超时。
 - 开启后必须使用原始字节双向中继：不解析 WebSocket 帧、消息、掩码、opcode 或扩展，不检查消息内容，不设消息大小/速率/并发上限，不把长连接按总寿命截断。共享空闲期限在任一方向成功读取或写入数据时重置；任意原始字节（含协议控制帧）都只按字节计活动。每方向读取缓冲上限 16 KiB，正常 EOF 时沿用半关闭语义（shutdown 对端写方向并等待另一方向）。
 - 超过配置秒数内双向均无数据移动时，立即取消/丢弃中继与两侧连接；不合成 WebSocket Close 帧，不发送额外载荷，不自动重连，不把超时当成功。隧道仍只记一条 `TrafficRecord`：正常/半关闭完成记 `Forwarded`，空闲超时或其他错误记 `Failed`、status 保持 `101`，错误信息包含 `WebSocket 空闲超时`（毫秒数）；不新增握手审计字段或日志内容，原 `TrafficRecord` 格式不变。
-- 测试只能使用回环 socket 与临时目录：覆盖默认/旧配置兼容、边界校验、默认关闭时既有原始双向测试继续通过，以及开启后以非 WebSocket 帧的任意原始字节跨方向活动总时长短于/长于超时仍保持连接、停止活动后约在超时关闭、上游收到全部活动字节、统计 Failed/101/空闲超时。不得声称已做真实公网/TLS MITM 长连接或浏览器实机验证。
+- 空闲超时中继的读写方向必须用 `try_join!`/等价失败即取消语义：任一方向读/写错误立即取消另一方向，不得 `join!` 等到对向自然 EOF；正常两向 EOF 仍等待双方完成半关闭。测试只能使用回环/内存双工 socket 与临时目录：覆盖默认/旧配置兼容、边界校验、默认关闭时既有原始双向测试继续通过、组合任一方向立即失败的即时取消，以及开启后以非 WebSocket 帧的任意原始字节跨方向活动总时长短于/长于超时仍保持连接、停止活动后约在超时关闭、上游收到全部活动字节、统计 Failed/101/空闲超时。不得声称已做真实公网/TLS MITM 长连接或浏览器实机验证。
 
 ### 6.13 HTTP/2 / HTTP/3 预研门（当前不引入）
 

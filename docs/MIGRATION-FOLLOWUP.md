@@ -195,7 +195,15 @@
 
 ## 14. 2026-12-25 W05：自启与退出恢复的未知值失败关闭
 
-- PR [#71](https://github.com/SilkKirk/dev-sidecar-gpui/pull/71)（待合并）修复 Windows `AutostartRegistry::read`：仅 Run 项/值 NotFound 视为未设置，权限/解码等读取错误上抛，UI 已有错误路径不会再把它当已关闭；新增 `check_read_result` 纯 helper 与 NotFound/PermissionDenied/InvalidData 测试。
+- PR [#71](https://github.com/SilkKirk/dev-sidecar-gpui/pull/71)（已合并为 `main` `75f2edbf`，合并后 run `51749402250` 全绿）修复 Windows `AutostartRegistry::read`：仅 Run 项/值 NotFound 视为未设置，权限/解码等读取错误上抛，UI 已有错误路径不会再把它当已关闭；新增 `check_read_result` 纯 helper 与 NotFound/PermissionDenied/InvalidData 测试。
 - `evaluate_recovery` 对每个已拥有资源要求明确恢复结果：缺失结果记录 `未返回结果，无法确认已恢复` 并返回 Failed，不再判 Restored。GPUI `restore_owned_state` 改用统一 `RecoveryOutcome` + `evaluate_recovery`，停止/重试/退出不再各自汇总 reasons；无效工具链快照按需恢复处理，重试失败保留最新原因与实际 attempts。
 - 分支提交 `0eb2d337052313309d8d41d5b9b3ed2f50638637` 的 run [`51748037712`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51748037712) 全绿：Windows `ds-core` 224 passed（新增 1 项；其他目标 0），Ubuntu portable core 223 passed；release/PE/图标/版本/上传成功。`formatted-source`（`17833902674`）与源码一致，`cargo-lock`（`17832934988`）与仓库一致。
 - 边界：真实 HKCU Run 权限错误、登录启动以及 GPUI 弹窗重试/强制退出仍由用户实机验证；未改变自启仅启动窗口、不自动启动代理的现状。
+
+## 15. 2026-12-25 W07 首阶段：传输硬期限、隐私错误与中继取消
+
+- PR [#72](https://github.com/SilkKirk/dev-sidecar-gpui/pull/72) 将缓冲固定长度/精确 chunked 请求体（含 `Expect: 100-continue` 写）由 `read_buffered_body_with_deadline` 用 `default_timeout_ms` 包裹整次读取，超时返回 400/Failed，缓冲额度随失败返回释放且不连上游。请求 framing 错误不再拼接原始 Content-Length、Transfer-Encoding、chunk 长度或行文本，只输出稳定类别/安全上限。
+- 带响应头编辑的 `read_rewritten_response_head` 使用 `min(default_timeout_ms, transfer_total_timeout_ms)`；超时在写客户端前映射 504/Gateway Timeout，其他读取/改写失败仍为 502。新增 `write_and_flush_with_timeout` 接入 CONNECT 200 回复、上游请求发送与 WebSocket 升级初始字节；失败收尾的客户端 flush/shutdown 也受期限约束。
+- WebSocket 空闲中继由 `join!` 改为 `try_join!`，任一方向错误立即取消另一方向；双向正常 EOF/半关闭仍等待双方完成后返回。新增内存双工停读、哨兵不泄露、写/flush 超时、单向错误即时取消 4 项测试。
+- 分支提交 `c7179c9b9ab8c45d95155dfbacc3e6a8d22d5118` 的 run [`51751278607`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51751278607) 全绿：Windows `ds-core` 228 passed（新增 4 项；其他目标 0），Ubuntu 227 passed；release/PE/图标/版本/上传成功。`formatted-source`（`17834898793`）与源码一致，`cargo-lock`（`17835685897`）与仓库一致。
+- 边界：每目标并发配额、不透明 CONNECT/默认关闭空闲超时 WebSocket 的总寿命未在本增量实现；部分收尾/清理期限使用 `min(default_timeout_ms, transfer_total_timeout_ms)`，尚未统一改为从请求开始扣减的剩余总预算。真实公网、真实 TLS MITM 长连接与 GUI 仍需实机/专项验证。
