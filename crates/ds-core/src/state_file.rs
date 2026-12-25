@@ -41,8 +41,7 @@ fn write_private_atomic_with(
         file.sync_all()
             .with_context(|| format!("无法同步临时状态文件 {}", temp.display()))?;
         drop(file);
-        commit(&temp, path)
-            .with_context(|| format!("无法原子替换状态文件 {}", path.display()))?;
+        commit(&temp, path).with_context(|| format!("无法原子替换状态文件 {}", path.display()))?;
         sync_parent_directory(parent);
         Ok(())
     })();

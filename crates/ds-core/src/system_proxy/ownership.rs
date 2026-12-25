@@ -127,8 +127,7 @@ fn save_record(home: &Path, record: &SystemProxyOwnership) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(record).context("无法序列化系统代理归属记录")?;
     // The old marker must survive every failed write: deleting it first would
     // turn an ordinary replace failure into a lost crash-recovery record.
-    crate::state_file::write_private_atomic(&path, &bytes)
-        .context("无法提交系统代理归属记录")
+    crate::state_file::write_private_atomic(&path, &bytes).context("无法提交系统代理归属记录")
 }
 
 /// Whether the live system state is still the exact value this application

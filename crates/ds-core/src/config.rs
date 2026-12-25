@@ -354,8 +354,8 @@ impl ConfigStore {
         if path.exists() {
             // Keep the last complete file for manual rollback; the actual
             // replacement is a same-directory temp file + atomic rename.
-            let previous = fs::read(&path)
-                .with_context(|| format!("无法读取当前配置 {}", path.display()))?;
+            let previous =
+                fs::read(&path).with_context(|| format!("无法读取当前配置 {}", path.display()))?;
             crate::state_file::write_private_atomic(&self.backup_path(), &previous)
                 .with_context(|| format!("无法备份当前配置到 {}", self.backup_path().display()))?;
         }

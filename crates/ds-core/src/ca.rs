@@ -121,16 +121,17 @@ impl CertificateAuthority {
         let parsed = Self::from_pem(cert_pem.clone(), key_pem.clone(), paths.clone())
             .context("生成的新根证书无法加载，未修改现有证书")?;
         let old_key = read_optional_private(&paths.key)?;
-        if let Err(error) =
-            crate::state_file::write_private_atomic(&paths.key, key_pem.as_bytes())
+        if let Err(error) = crate::state_file::write_private_atomic(&paths.key, key_pem.as_bytes())
         {
             return Err(error).context("无法写入根证书私钥；原证书未修改");
         }
         if let Err(error) =
             crate::state_file::write_private_atomic(&paths.cert, cert_pem.as_bytes())
         {
-            let rollback = restore_optional_private(&paths.key, old_key.as_deref())
-                .with_context(|| format!("提交新根证书失败，且无法恢复原私钥 {}", paths.key.display()));
+            let rollback =
+                restore_optional_private(&paths.key, old_key.as_deref()).with_context(|| {
+                    format!("提交新根证书失败，且无法恢复原私钥 {}", paths.key.display())
+                });
             return match rollback {
                 Ok(()) => Err(error).context("无法写入根证书；已恢复原私钥"),
                 Err(rollback_error) => Err(error).context(format!(

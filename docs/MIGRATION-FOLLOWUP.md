@@ -1,10 +1,12 @@
 # DevSidecar GPUI 后续迁移开发文档
 
 > 审查基线：`v0.7.0`（2026-12-23）
-> 文档状态：审查完成，后续工作待排期
+> 文档状态：历史审查 + 实施台账；当前执行计划与未完成项以[剩余迁移与调整方案](REMAINING-MIGRATION-PLAN.md)为准
 > 关联文档：[迁移说明](MIGRATION.md)、[配置参考](CONFIGURATION.md)、[安全说明](SECURITY.md)、[HTTP/2 与 HTTP/3 RFC](RFC-4.5-HTTP2-HTTP3.md)、[持久环境变量 RFC](RFC-5.4-ENV-AUTOMATION.md)
 
 本文是 `v0.7.0` 之后的**审查结论与执行台账**。历史路线图及版本记录仍保留在 [MIGRATION.md](MIGRATION.md) 和 [README.md](../README.md)；两者与本文冲突时，状态以本文及当前源码/CI 为准，本文没有取代仓库的开发规范或安全底线。
+
+最新剩余工作、依赖顺序与验收口径见 [剩余功能迁移与功能调整方案](REMAINING-MIGRATION-PLAN.md)（2026-12-25 复核）；本文保留原始审查与本轮进展记录，二者对计划范围冲突时以新方案为准，实际完成状态仍须以当前源码、CI 与实机记录核实。
 
 本次只做只读审查与文档交付，**没有修改业务源码、没有在本地编译或运行可执行文件**。
 
@@ -164,7 +166,7 @@
 | FUP-13 | 核心与 UI 回滚已实现 | PR #23 原子写/备份/未知版本门（合并提交 `e6e5925`，run `51305633236` 全绿，新增 2 个临时目录测试）；PR #24 保存失败回滚规则/端口/HTTPS 解密/上游校验/请求流式/系统代理自动开关并重载旧规则（合并提交 `f236a1d`，run `51306666777` 全绿）。 | UI 失败路径是状态编排代码审查 + CI 编译通过，尚无 GPUI 失败注入自动化；真实只读磁盘/写失败由用户实机验证。 |
 | FUP-20 | 部分修复 | PR #20 修复 Applied 但无 `applied_source` 时对自定义/脱敏 `observed_source` 错导出官方片段的问题。PR #35（合并提交 `91c62f29`，run `51496409129` 全绿）为 `toolchain` 快照读-检查-写事务加 `.operations.lock` 跨进程锁，快照改用同目录私有临时文件+同步+原子 rename，Unix 从创建起 0600，失败清理临时文件；新增 2 项锁阻塞/原子写测试。 | Windows ACL 收紧与快照加密仍未实现；跨进程锁只串行协作的本应用实例，外部工具直接修改目标文件仍由既有哈希冲突检查拒绝覆盖。 |
 | FUP-21 | 部分修复 | PR #37（合并提交 `d4c3a0ad`，run `51500782087` 全绿）新增 `server.max_connections`（默认 512，允许 1–4096，旧配置/默认配置兼容）；accept 以 Semaphore 限制同时活动客户端连接，超限 socket 非阻塞尝试 503 后关闭且不 spawn 任务；初始请求头读取受 `default_timeout_ms` 限制；新增配置边界测试与回环集成测试。PR #39（合并提交 `22bcea07`，run `51506451809` 全绿）为响应体读写应用无进展时限；PR #41（合并提交 `00c46726`，run `51509629135` 全绿）将普通转发客户端响应头/前缀及上游池 HEAD 写入也纳入同一时限，补停滞/阻塞回归。PR #43（合并提交 `784b57b0`，run `51513654792` 全绿）新增 `server.max_concurrent_stream_uploads`（默认 4，允许 1–64，旧配置兼容）Semaphore：仅实际进入流式正文转发的请求在发100/连上游前 `try_acquire_owned`，额满 503/Failed 不排队；正文发送/失败结束即释放，不占响应下载，补配置边界与暂停上传503/释放恢复回环测试。PR #45（合并提交 `9ded40de`，run `51516775478` 全绿）将本地 Redirect/Block/Mock、本地错误响应及 100 Continue 的整次写入纳入 `default_timeout_ms` 总完成时限，写超时按失败处理且不进入本地 keep-alive，扩展阻塞客户端本地响应回归。PR #49（合并提交 `de01f225`，run `51523955272` 全绿）新增 `server.transfer_total_timeout_ms`（默认 300000 ms，允许 100–86400000）为普通转发响应体流式中继及流式上传设置总墙钟截止，慢滴速也会失败；新增配置边界、慢滴速响应、暂停上传 504/Failed 单条统计测试；runner rustfmt 已回写、cargo-lock 一致。PR #53（合并提交 `7bc0bc59`，run `51529083767` 全绿，格式无 diff、cargo-lock 一致）新增 `server.max_requests_per_second`（默认 1000 次/秒，0 关闭，允许 0–100000）全进程令牌桶：CONNECT/有效 HTTP 各计一次，桶空在规则/上游前返回 429/Failed，不排队重试；补配置边界与确定性突发/补充测试。PR #57（合并提交 `c183425f`，run `51542677325` 全绿；rustfmt 回写、cargo-lock 一致）新增 `server.max_concurrent_buffered_request_bodies`（默认 8，允许 1–64，旧配置兼容）Semaphore：未进入流式上传且声明 Content-Length/Transfer-Encoding 的转发请求在读正文前取许可，额满 503/Failed 不读正文/不连上游/不排队；构造 outbound 后丢弃原 body，发送完成/失败并读完首段响应后释放并丢弃 outbound；补配置边界与暂停缓冲请求503/完成释放回环测试，文档保守最坏约 2×32MiB×8=512MiB。 | 仍无每目标连接配额或非流式请求体总字节预算（仅并发许可上限）；限速为全进程而非按客户端/IP/目标；不透明 CONNECT、默认关闭空闲超时的 WebSocket 隧道及长期占用 permit 的连接仍无总寿命上限；本地响应为整次完成时限而非分段重置，总连接、流式上传与缓冲请求体额满只报错/503，不能承诺优雅排队或按目标隔离。 |
-| FUP-03 | 已实现，CI 外部阻塞 | PR #18（未合并）。纠正 `is_supported` 断言、停止测试触碰真实 Unix 后端、启用 `ds-core` 的 `serde_json/preserve_order` 并解除测试对 map 顺序的依赖。Windows 与 Ubuntu `ds-core` 检查通过（run `51291562900`）。 | `macos-latest` 在 attempt 2 与 attempt 3 均排队约 15 分钟后由托管 runner 取消（无 runner/steps），不是代码失败；待 macOS runner 可用后重跑再合并。 |
+| FUP-03 | 待合入，不能计入当前 `main` | PR #18（open）准备了 `is_supported` 断言、Unix fake 隔离与跨平台 CI 修正。该分支未合入；当前 `main` 仍只有 Windows CI。新一轮 `feat/w01-w03`/PR #67 从最新 `main` 重放测试修复并加入 `core-portability` 矩阵；是否通过以该 PR 的 CI 为准。 | 若 `macos-latest` 仍因托管 runner 排队被取消，拆出/合并 Ubuntu 门禁并单独记录 macOS 阻塞；不得把排队写成代码失败或实机验证。 |
 
 其他 P0/P1/P2 项仍按第 4–7 节状态执行；本表只记录已有合并提交或 PR 证据的进展，不把“下一步计划”写成已完成。
 

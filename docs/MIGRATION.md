@@ -1,6 +1,6 @@
 # 从 dev-sidecar 到 Rust + GPUI 的迁移说明
 
-> **2026-12-23 复核提示**：本页保留上游映射、设计差异与历史路线图；其中部分完成状态、测试计数和上游子模块指针已过时。后续执行请以[后续迁移开发文档](MIGRATION-FOLLOWUP.md)为入口；两者冲突时，以该文档的审查结论和当前源码/CI 为准。
+> **2026-12-25 复核提示**：本页“功能状态”按当前源码更新；下方阶段路线图保留为历史规划快照，不再逐项回写。当前剩余工作与执行顺序见[剩余迁移与调整方案](REMAINING-MIGRATION-PLAN.md)，原始审查与逐项进展见[后续迁移开发文档](MIGRATION-FOLLOWUP.md)；冲突时以当前源码、真实 CI 与用户实机记录为准。
 
 ## 对照的上游版本
 
@@ -40,30 +40,30 @@
 | HTTPS MITM | ✅ 已实现（按需） | 与上游默认“广泛拦截”不同 |
 | HTTP/HTTPS 单端口代理 | ✅ 已实现 | 默认 `127.0.0.1:31181` |
 | 规则热更新 | ✅ 已实现 | 切换开关时原子替换规则表 |
-| 流量统计 / 最近请求 / JSONL 日志 | ✅ 已实现 | 查询串与请求头不落盘 |
+| 流量统计 / 最近请求 / JSONL 日志 | ✅ 已实现；可靠性待补 | 查询串与请求头不落盘；写失败静默、无轮转等限制见新方案 W08 |
 | 原生桌面 UI | ✅ 已实现 | 八个页面；无 Vue/WebView |
-| Windows 当前用户系统代理 | ✅ 已实现 | 启动自动/手动设置，停止/退出恢复 |
-| Git / npm / pip 本地代理配置 | ✅ 已实现（工具链迁移第一增量） | 显式应用、状态检查与快照恢复；代理动作只写用户级代理键，不关闭 TLS 校验、不写环境变量或包源（包源有独立显式预设） |
+| Windows 当前用户系统代理 | ✅ 已实现（老版本可恢复性仍有边界） | 启动自动/手动设置，停止/退出恢复；原值快照/恢复仅 fake 与静态核对，真实注册表重启仍待用户实机；读取错误、事务完整性见新方案 W04 |
+| Git / npm / pip 本地代理配置 | ✅ 已实现（工具链迁移第一增量） | 显式应用、状态检查与快照恢复；代理动作只写用户级代理键，不关闭 TLS 校验、不写环境变量或包源（包源有独立显式预设）；应用私有快照用原子私有写入，Windows ACL 已实现但真实工具配置/崩溃恢复仍见新方案 W10 |
 | npm / pip HTTPS 包源预设切换 | ✅ 已实现（工具链迁移第二增量） | 官方/npmmirror（npm）、官方/清华（pip）；显式按钮、HTTPS-only、与代理共用原文快照；仅管理 `registry`/`[global] index-url`，不清理其他范围或 extra 源；代理停止/退出只清除代理，显式包源持久保留至手动整体恢复；开发工具卡片只读脱敏展示当前文件实际源（区别于已应用快照） |
 | DoH 解析、候选 IP 延迟测速、GitHub 分层诊断 | ✅ 已实现（只读诊断） | 固定 `github.com:443`，手动触发；系统 DNS + DoH A 记录（AliDNS / DNSPod / 360 地区优先，Google / Cloudflare 国际回退）+ 最多 4 个候选 TCP 延迟 + TLS + HTTP；结果仅存内存 |
-| GitHub Actions 格式化/检查/测试/构建 | ✅ 已实现 | 本地不安装 Rust |
+| GitHub Actions 格式化/检查/测试/构建 | ✅ 已实现 | Windows fmt/clippy/test/build；另有 Ubuntu `ds-core` portable clippy/test（仅 fake/回环）；macOS 因托管 runner 排队不列当前必需门禁，本地不安装 Rust |
 | 自动 DNS 优选与上游路由切换 | ✅ 已实现（opt-in，默认关闭） | 固定 7 个 GitHub 白名单目标；系统 DNS + DoH 候选、逐候选 TCP + 可信 TLS + 最小 HTTP `HEAD /` 响应校验、30 分钟内存缓存；显式“应用最快 IP”后仅用于未被 `rewrite_host` 改写的原始目标，保留 Host/SNI 与证书校验；失败淘汰并回退一次系统 DNS；自动刷新仅在显式开启且代理运行时生效；不改系统 DNS/hosts |
 | 远程配置拉取与合并 | ❌ 未迁移 | 不自动信任远程规则 |
 | Tampermonkey / 响应脚本注入 | ❌ 未迁移 | 不做 JS 执行 |
 | npm 镜像环境变量自动化与 xget / free-eye 等插件 | 🟡 部分已迁移 | npm/pip 的 PowerShell/cmd 临时包源环境片段安全导出已完成（仅复制，不落盘不执行），Xget GitHub Release/archive 静态规则模板已完成（默认停用）；持久环境变量自动化、free-eye、远程插件/脚本与 Node 运行时未实现 |
 | P2P / 共享节点 | ❌ 未迁移（当前不立项） | 上游已有受解锁门控的完整子系统；本地缺少鉴权、密钥库、滥用治理与合规评估 |
-| ECH / Cloudflare 优选路由 | ❌ 未迁移 | 依赖较新的 TLS 扩展与网络探测 |
+| ECH / Cloudflare 优选路由 | ❌ 未迁移 | 依赖较新的 TLS 扩展与网络探测；DNS 扩展边界见新方案 W18 |
 | 增强/Overwall 模式、PAC | 🚧 部分迁移 | 仅静态 PAC host 级只读预览/复制；不读 gfwlist/ABP、不写系统设置、不驱动 Overwall，增强模式未迁移 |
-| macOS / Linux 自动系统代理 | 🚧 部分迁移（未实机验证） | 已有 networksetup/GNOME gsettings 命令后端与 fake runner 测试；不还原应用前原生设置，其他桌面未支持，CI 仅 Windows |
+| macOS / Linux 自动系统代理 | 🚧 部分迁移（未实机验证） | 已有 networksetup/GNOME gsettings 命令后端与 fake runner 测试；GNOME 保存/恢复六字段但冲突检测只覆盖 mode 与 HTTP host/port，macOS 仍不保存/恢复原端点或绕过列表；命令同步阻塞且无整次取消，其他桌面未支持；核心 Ubuntu/macOS 测试不等同于真实命令验证 |
 | 开机自启 | ✅ 已实现（Windows 用户级，未实机验证） | 只管理 HKCU Run 的 `DevSidecarGPUI` 显式开关；非 Windows、托盘与登录后自动启代理未实现 |
 | 托盘、自动更新、安装包签名 | ❌ 未迁移 | 当前产物为单个未签名 `.exe`；Windows 用户级开机自启见上一行 |
 | HTTP/2、HTTP/3 | ❌ 未实现（RFC 4.5 预研完成，暂缓实现） | CONNECT 不透明 TCP 隧道可承载客户端到目标的 h2（不解析）；h3 为 QUIC/UDP，不能由当前 TCP CONNECT 承载。MITM 内层只解析 HTTP/1.1；未引入 h2/hyper/quinn，未广告 ALPN h2/h3。详见 `docs/RFC-4.5-HTTP2-HTTP3.md` |
-| WebSocket 升级穿透（HTTP/1.1 Upgrade） | ✅ 已实现（按需 MITM 与转发路径） | 仅标准无请求体 `GET` + `Connection: Upgrade` + 唯一 `Upgrade: websocket`；上游受控升级头，`101` 后双向原始字节，非 101 按普通响应；不解析帧或限制长连接 |
+| WebSocket 升级穿透（HTTP/1.1 Upgrade） | ✅ 已实现；可选空闲超时 | 仅标准无请求体 `GET` + `Connection: Upgrade` + 唯一 `Upgrade: websocket`；上游受控升级头，`101` 后双向原始字节，非 101 按普通响应；`server.websocket_idle_timeout_secs` 默认 0，开启仅按双向原始字节活动计时，不解析帧、不设总寿命上限 |
 | 分块请求体（`Transfer-Encoding: chunked`） | ✅ 已实现（有界缓冲） | 支持分块扩展与 trailers；解码后的正文受 `max_request_body_bytes` 限制，向上游改发准确 `Content-Length`；其他传输编码与 TE+CL 冲突明确拒绝 |
 | `rewrite_host` 请求/响应头编辑 | ✅ 已实现（静态键值） | `request_headers` / `response_headers` 可设置或删除头；拒绝 Host、Content-Length、Transfer-Encoding、Connection、Expect、Content-Encoding 等受保护头；响应正文仍流式转发 |
 | 本地动作静态响应头 | ✅ 已实现（静态键值） | `redirect`/`block`/`mock` 的 `headers` 可补充 CORS/Cache-Control/Retry-After 等；拒绝 Content-Type、帧/逐跳/编码/升级/WebSocket 握手头，Redirect 另禁 Location；Content-Length 始终由实际正文生成 |
 | 规则安全审计（只读） | ✅ 已实现（规则生态第一增量） | 提示明确全主机模式触发宽泛 TLS 拦截、`rewrite_host.insecure`、静态敏感认证请求头、`redirect.to` URL 用户信息与可证明的同范围后项遮蔽；凭据提示不回显值，不修改规则，不做完整正则重叠/语言包含分析 |
-| 规则模板库（本地静态） | ✅ 已实现（规则生态第二增量，后扩展 Xget 示例） | “代理规则”页现有 11 个内置静态模板：原 9 个（GitHub Release/archive/raw、Google Fonts/AJAX、reCAPTCHA、遥测 Mock、阻断示例、HuggingFace 示例）加 5.3 的 Xget GitHub Release/archive 两个示例。展示 host/path/动作详情；不联网、不执行脚本；语义相同（host/path/action）已有规则显示“已存在”；添加即生成默认停用且唯一 ID（已占用则 `-2`/`-3`）的规则，编译/热更新/保存失败回滚；默认配置仍只含原 9 条规则，两个 Xget 示例需用户显式添加且默认停用。仅静态模板，不含上游 JSON5 导入转换器、复杂重叠分析或模板自动应用 |
+| 规则模板库（本地静态） | ✅ 已实现（规则生态第二增量，后扩展 Xget 示例） | “代理规则”页现有 11 个内置静态模板：原 9 个（GitHub Release/archive/raw、Google Fonts/AJAX、reCAPTCHA、遥测 Mock、阻断示例、HuggingFace 示例）加 5.3 的 Xget GitHub Release/archive 两个示例。展示 host/path/动作详情；不联网、不执行脚本；语义相同（host/path/action）已有规则显示“已存在”；添加即生成默认停用且唯一 ID（已占用则 `-2`/`-3`）的规则，编译/热更新/保存失败回滚；默认配置仍只含原 9 条规则，两个 Xget 示例需用户显式添加且默认停用。另有本地 JSON5 安全导入与保守重叠/可达性审计；仍不是上游全量规则目录、完整重叠证明或模板自动应用 |
 | 客户端顺序 keep-alive | ✅ 已实现（本地、定长、chunked 与 close-delimited 重分帧转发响应） | Redirect/Block/Mock 成功响应，完整响应头（可跨首读有界聚合）、单一定长 Content-Length、无 TE 的转发响应，完整头、唯一 `Transfer-Encoding: chunked`、无 CL 的 200–599 转发响应，以及完整头、无 CL/TE 的 HTTP/1.1 200–599（非 204/205/304）close-delimited 转发响应可复用同一客户端连接；chunked 原样流式转发帧/扩展/trailer 并有界校验边界；close-delimited 响应重写为 chunked 分帧并按读取块流式转发，上游干净 EOF 后写终止块；无流水线，不符合条件仍关闭；跨首读聚合超限/提前 EOF/畸形按 502/Failed 关闭；上游池资格与客户端复用解耦：非 WebSocket、未命中 DNS 路由且无请求体 framing 的 HTTP/1.1 上游安全无体方法 GET/HEAD/OPTIONS/TRACE 在完整无多余字节定长/chunked（或 HEAD 无正文头）响应后可将上游连接放回空闲池，即使客户端 Connection: close 或 HTTP/1.0；POST/PUT/PATCH/DELETE、带请求体或非安全方法仍不池化 |
 | 上游连接池与 keep-alive | ✅ 已实现（上游池资格已与客户端复用解耦） | 仅对非 WebSocket、未命中 DNS 路由、无 Content-Length/Transfer-Encoding/Expect/Upgrade 的 HTTP/1.1 上游安全无体方法 GET/HEAD/OPTIONS/TRACE 发送 `Connection: keep-alive`，即使客户端 Connection: close 或 HTTP/1.0；POST/PUT/PATCH/DELETE、带请求体/Expect/Upgrade/非幂等请求仍发送 close 且不池化、不重试。HTTP/1.1、Connection/Proxy-Connection token 仅 keep-alive 或缺失、响应为完整无多余字节的定长或合法 chunked（HEAD 无正文且头后无额外字节）时放入有界池（30 秒、每 key 4 条、总量 16；key 含 scheme/host/port/有效 SNI/insecure）。池中陈旧连接失败只丢弃并仅对同一安全无体请求重试一次新连接；close-delimited、多余字节、错误或非安全/带体请求不池化，不实现 HTTP/2、后台清理或预建连接。非复用客户端的可池化定长/chunked/HEAD 响应强制 Connection: close 并关闭 |
 
@@ -79,6 +79,8 @@
 8. **头编辑只做静态、经过校验的替换**：只有 `rewrite_host` 动作支持 `request_headers` / `response_headers`（写死 ASCII 文本或 `null` 删除），本地 `redirect`/`block`/`mock` 支持只追加的静态 `headers`（写死文本）；不支持模板、变量、正则或脚本，不允许修改影响消息帧、连接语义、内容编码或升级握手的受保护头，本地动作另禁止用 `headers` 覆盖 `Content-Type`，Redirect 还禁止覆盖生成的 `Location`。用户配置删除/覆盖何种非受保护头由其自己负责，默认规则不携带任何头编辑。
 
 ## 后续完整开发计划
+
+> **历史规划快照（2026-12-23）**：以下阶段、版本标签、测试计数与“未实现”描述记录的是当时状态，不能作为当前完成度。当前执行以[剩余迁移与调整方案](REMAINING-MIGRATION-PLAN.md)及[后续迁移开发文档](MIGRATION-FOLLOWUP.md)的合并/CI 记录为准。
 
 > 基线（2026-12-23）：当前最近发布 **`v0.7.0`**，发布提交 `d19f7dcdbf847c2b4180a0e3fe24017c03c33fc8`（tag `v0.7.0`），成功 run `51275672653`，`ds-core` 159 passed。`main` 已包含 `v0.7.0` 全部能力：保留 `v0.6.0` 的客户端顺序 keep-alive、规则模板/JSON5 导入/重叠审计/交互式修复、退出恢复保护、开机自启与应用图标/版本元数据，并新增 opt-in 自动 DNS 优选/用户态上游路由、响应头跨首读分块与上游池资格解耦、可选固定长度/chunked 请求体流式转发、WebSocket 可选空闲超时、包源临时环境片段安全导出、静态 PAC 只读预览、Xget GitHub 静态模板、macOS/Linux GNOME 系统代理命令后端（未实机验证）、本地规则包严格 JSON 导出/只读差异预览，以及 HTTP/2/3 与持久环境变量自动化设计门（No-Go for now）。下表把“功能状态”中的 ❌ 未迁移/未实现项与剩余工程缺口继续纳入，区分当前安全约束内可实施、需设计门和当前非目标；建议版本号是滚动路线图标签，不表示 v0.7.0 之外的阶段已完成。
 
