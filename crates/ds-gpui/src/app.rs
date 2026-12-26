@@ -24,7 +24,9 @@ use ds_core::{
     run_routing_probes_blocking, system_proxy, undo_plan,
 };
 #[cfg(windows)]
-use ds_core::{certutil_store_contains_sha1, parse_certutil_sha1};
+use ds_core::{
+    SystemCertutilRunner, install_certutil_root, prepare_certutil_removal, remove_certutil_root,
+};
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement, PathPromptOptions, Render,
     SharedString, Styled, Window, div, prelude::*, px, rgb,
@@ -142,92 +144,6 @@ impl Notice {
             kind: NoticeKind::Error,
         }
     }
-}
-
-#[cfg(windows)]
-fn certutil_sha1(cert_path: &Path) -> Result<String, String> {
-    let hash_output = Command::new("certutil")
-        .arg("-hashfile")
-        .arg(cert_path)
-        .arg("SHA1")
-        .output()
-        .map_err(|error| format!("无法运行 certutil -hashfile：{error}"))?;
-    if !hash_output.status.success() {
-        return Err(format!(
-            "certutil -hashfile 退出码为 {:?}",
-            hash_output.status.code()
-        ));
-    }
-    let hash_text = String::from_utf8_lossy(&hash_output.stdout);
-    let sha1 = parse_certutil_sha1(hash_text.as_ref())
-        .ok_or_else(|| "无法从 certutil -hashfile 输出解析证书 SHA-1 指纹".to_string())?;
-    Ok(sha1)
-}
-
-#[cfg(windows)]
-fn certutil_root_contains(sha1: &str) -> Result<bool, String> {
-    let store_output = Command::new("certutil")
-        .arg("-user")
-        .arg("-store")
-        .arg("Root")
-        .output()
-        .map_err(|error| format!("无法运行 certutil -user -store Root：{error}"))?;
-    if !store_output.status.success() {
-        return Err(format!(
-            "certutil -user -store Root 退出码为 {:?}",
-            store_output.status.code()
-        ));
-    }
-    let store_text = String::from_utf8_lossy(&store_output.stdout);
-    Ok(certutil_store_contains_sha1(store_text.as_ref(), sha1))
-}
-
-#[cfg(windows)]
-fn verify_certutil_install(cert_path: &Path) -> Result<bool, String> {
-    let sha1 = certutil_sha1(cert_path)?;
-    certutil_root_contains(&sha1)
-}
-
-#[cfg(windows)]
-fn remove_certutil_root(sha1: &str, cert_path: &Path) -> Result<bool, String> {
-    let current_sha1 = certutil_sha1(cert_path)?;
-    if current_sha1 != sha1 {
-        return Err("当前根证书指纹已变化，未执行移除；请重新准备移除".to_string());
-    }
-    if !certutil_root_contains(sha1)? {
-        return Ok(true);
-    }
-    let mut child = Command::new("certutil")
-        .arg("-user")
-        .arg("-delstore")
-        .arg("Root")
-        .arg(sha1)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|error| format!("无法启动 certutil 移除证书：{error}"))?;
-    let deadline = Instant::now() + Duration::from_secs(300);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("等待 certutil 移除证书超过 300 秒，已结束该进程".to_string());
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("等待 certutil 移除证书失败：{error}"));
-            }
-        }
-    };
-    if !status.success() {
-        return Err(format!("certutil 移除证书退出码为 {:?}", status.code()));
-    }
-    Ok(!certutil_root_contains(sha1)?)
 }
 
 pub struct DevSidecarApp {
@@ -2001,70 +1917,27 @@ impl DevSidecarApp {
                 .cert_install_slot
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-            match Command::new("certutil")
-                .arg("-user")
-                .arg("-addstore")
-                .arg("Root")
-                .arg(&cert_path)
-                .spawn()
-            {
-                Ok(mut child) => {
-                    let slot = self.cert_install_slot.clone();
-                    let verify_path = cert_path.clone();
-                    let waited = std::thread::Builder::new()
-                        .name("ds-certutil".to_string())
-                        .spawn(move || {
-                            let deadline = Instant::now() + Duration::from_secs(300);
-                            let result = loop {
-                                match child.try_wait() {
-                                    Ok(Some(status)) if status.success() => break Ok(()),
-                                    Ok(Some(status)) => {
-                                        break Err(format!(
-                                            "certutil 退出码为 {:?}",
-                                            status.code()
-                                        ));
-                                    }
-                                    Ok(None) if Instant::now() >= deadline => {
-                                        let _ = child.kill();
-                                        let _ = child.wait();
-                                        break Err(
-                                            "等待 certutil 超过 300 秒，已结束该进程".to_string()
-                                        );
-                                    }
-                                    Ok(None) => {
-                                        std::thread::sleep(Duration::from_millis(100));
-                                    }
-                                    Err(error) => {
-                                        break Err(format!("等待 certutil 失败：{error}"));
-                                    }
-                                }
-                            };
-                            let result = match result {
-                                Ok(()) => verify_certutil_install(&verify_path),
-                                Err(error) => Err(error),
-                            };
-                            if let Ok(mut slot) = slot.lock() {
-                                *slot = Some(result);
-                            }
-                        });
-                    if let Err(error) = waited {
-                        self.notice = Some(Notice::error(format!(
-                            "无法启动证书安装等待线程：{error}。请在系统证书管理器中确认或手动导入 {}",
-                            cert_path.display()
-                        )));
-                    } else {
-                        self.cert_install_running = true;
-                        self.notice = Some(Notice::info(
-                            "已启动 certutil 安装流程，请在系统窗口确认；本应用会等待进程退出，并尝试用 SHA-1 指纹核对当前用户 Root 证书存储列表。",
-                        ));
+            let slot = self.cert_install_slot.clone();
+            let verify_path = cert_path.clone();
+            let waited = std::thread::Builder::new()
+                .name("ds-certutil".to_string())
+                .spawn(move || {
+                    let result = install_certutil_root(&SystemCertutilRunner, &verify_path)
+                        .map_err(|error| format!("{error:#}"));
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(result);
                     }
-                }
-                Err(error) => {
-                    self.notice = Some(Notice::error(format!(
-                        "无法启动 certutil：{error}。可手动导入 {}",
-                        cert_path.display()
-                    )));
-                }
+                });
+            if let Err(error) = waited {
+                self.notice = Some(Notice::error(format!(
+                    "无法启动证书安装等待线程：{error}。请在系统证书管理器中确认或手动导入 {}",
+                    cert_path.display()
+                )));
+            } else {
+                self.cert_install_running = true;
+                self.notice = Some(Notice::info(
+                    "已启动 certutil 安装流程，请在系统窗口确认；本应用会等待进程退出，并尝试用 SHA-1 指纹核对当前用户 Root 证书存储列表。",
+                ));
             }
         }
         #[cfg(not(windows))]
@@ -2114,11 +1987,9 @@ impl DevSidecarApp {
             let spawned = std::thread::Builder::new()
                 .name("ds-certutil-remove-check".to_string())
                 .spawn(move || {
-                    let result: Result<CertRemovalOutcome, String> = (|| {
-                        let sha1 = certutil_sha1(&cert_path)?;
-                        let present = certutil_root_contains(&sha1)?;
-                        Ok(CertRemovalOutcome::Preview { sha1, present })
-                    })();
+                    let result = prepare_certutil_removal(&SystemCertutilRunner, &cert_path)
+                        .map(|(sha1, present)| CertRemovalOutcome::Preview { sha1, present })
+                        .map_err(|error| format!("{error:#}"));
                     if let Ok(mut slot) = slot.lock() {
                         *slot = Some(result);
                     }
@@ -2189,8 +2060,10 @@ impl DevSidecarApp {
             let spawned = std::thread::Builder::new()
                 .name("ds-certutil-remove".to_string())
                 .spawn(move || {
-                    let result = remove_certutil_root(&sha1_for_thread, &cert_path)
-                        .map(|verified_absent| CertRemovalOutcome::Removed { verified_absent });
+                    let result =
+                        remove_certutil_root(&SystemCertutilRunner, &sha1_for_thread, &cert_path)
+                            .map(|verified_absent| CertRemovalOutcome::Removed { verified_absent })
+                            .map_err(|error| format!("{error:#}"));
                     if let Ok(mut slot) = slot.lock() {
                         *slot = Some(result);
                     }
