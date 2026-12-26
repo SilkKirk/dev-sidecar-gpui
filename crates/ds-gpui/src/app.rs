@@ -1,4 +1,5 @@
 use std::{
+    io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
     process::Command,
@@ -13,17 +14,17 @@ use ds_core::{
     Action, AutostartPlan, CertificateAuthority, CheckStatus, Config, ConfigBackupPreview,
     ConfigStore, DIAGNOSTIC_PORT, DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage,
     DiagnosticStageKind, DiagnosticsOptions, DnsRouter, ExitDecision, ExitGuardState,
-    ImportFindingKind, ImportOutcome, Outcome, OwnedResource, PacDomainImport, ROUTING_TARGETS,
-    RecoveryOutcome, RepairPlan, Rule, RuleAuditKind, RuleBundleMode, RuleBundlePreview, RuleSet,
-    RunningProxy, ShellFlavor, Stats, StatsSnapshot, TargetProbeReport, Tool, ToolchainManager,
-    ToolchainState, ToolchainStatus, apply_autostart, apply_decision, apply_plan,
-    autostart_registry, autostart_supported, block_after_failure, blocked_message, command_line,
-    convert_rule_text, default_home, evaluate_recovery, export_config_backup, export_rule_bundle,
-    generate_pac_preview_with_extra_patterns, package_source_environment_snippet,
-    package_source_presets, parse_config_backup, parse_pac_domain_import, parse_rule_bundle,
-    plan_autostart, plan_from_finding, plan_rule_bundle_apply, preview_config_backup,
-    preview_rule_bundle, rule_templates, run_github_diagnostics_blocking,
-    run_routing_probes_blocking, system_proxy, undo_plan,
+    ImportFindingKind, ImportOutcome, Outcome, OwnedResource, PAC_IMPORT_MAX_BYTES,
+    PacDomainImport, ROUTING_TARGETS, RecoveryOutcome, RepairPlan, Rule, RuleAuditKind,
+    RuleBundleMode, RuleBundlePreview, RuleSet, RunningProxy, ShellFlavor, Stats, StatsSnapshot,
+    TargetProbeReport, Tool, ToolchainManager, ToolchainState, ToolchainStatus, apply_autostart,
+    apply_decision, apply_plan, autostart_registry, autostart_supported, block_after_failure,
+    blocked_message, command_line, convert_rule_text, default_home, evaluate_recovery,
+    export_config_backup, export_rule_bundle, generate_pac_preview_with_extra_patterns,
+    package_source_environment_snippet, package_source_presets, parse_config_backup,
+    parse_pac_domain_import, parse_rule_bundle, plan_autostart, plan_from_finding,
+    plan_rule_bundle_apply, preview_config_backup, preview_rule_bundle, rule_templates,
+    run_github_diagnostics_blocking, run_routing_probes_blocking, system_proxy, undo_plan,
 };
 #[cfg(windows)]
 use ds_core::{
@@ -801,32 +802,86 @@ impl DevSidecarApp {
         cx.notify();
     }
 
-    fn import_pac_domains(&mut self, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            let error = "剪贴板为空或不含可读文本";
-            self.pac_import_error = Some(error.to_string());
-            self.notice = Some(Notice::error(format!(
-                "PAC 域名导入失败：{error}；当前导入保持不变"
-            )));
-            cx.notify();
-            return;
-        };
-        self.notice = Some(match parse_pac_domain_import(&text) {
+    fn apply_pac_domain_import_result(
+        &mut self,
+        result: std::result::Result<PacDomainImport, String>,
+        origin: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.notice = Some(match result {
             Ok(import) => {
                 let summary = pac_import_summary(&import);
                 self.pac_import = Some(import);
                 self.pac_import_error = None;
                 Notice::ok(format!(
-                    "PAC 域名源已导入内存：{summary}。仅合并到 PAC 预览，不修改规则、配置或系统代理"
+                    "PAC 域名源已从{origin}导入内存：{summary}。仅合并到 PAC 预览，不修改规则、配置或系统代理"
                 ))
             }
             Err(error) => {
-                let error = format!("{error:#}");
                 self.pac_import_error = Some(error.clone());
-                Notice::error(format!("PAC 域名导入失败：{error}；当前导入保持不变"))
+                Notice::error(format!(
+                    "PAC 域名导入失败（{origin}）：{error}；当前导入保持不变"
+                ))
             }
         });
         cx.notify();
+    }
+
+    fn import_pac_domains(&mut self, cx: &mut Context<Self>) {
+        let result = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .ok_or_else(|| "剪贴板为空或不含可读文本".to_string())
+            .and_then(|text| parse_pac_domain_import(&text).map_err(|error| format!("{error:#}")));
+        self.apply_pac_domain_import_result(result, "剪贴板", cx);
+    }
+
+    fn import_pac_domains_from_file(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择本地 PAC 域名源文件（≤ 1 MiB）".into()),
+        });
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(paths))) => {
+                let result = paths
+                    .first()
+                    .ok_or_else(|| "未选择文件".to_string())
+                    .and_then(|path| {
+                        let text = read_pac_import_file(path)?;
+                        parse_pac_domain_import(&text).map_err(|error| format!("{error:#}"))
+                    });
+                this.update(cx, |this, cx| {
+                    this.apply_pac_domain_import_result(result, "本地文件", cx)
+                })
+                .ok();
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) => {
+                let error = format!("选择文件失败：{error}");
+                this.update(cx, |this, cx| {
+                    this.pac_import_error = Some(error.clone());
+                    this.notice = Some(Notice::error(format!(
+                        "PAC 域名导入失败（本地文件）：{error}；当前导入保持不变"
+                    )));
+                    cx.notify();
+                })
+                .ok();
+            }
+            Err(error) => {
+                let error = format!("文件选择通道关闭：{error}");
+                this.update(cx, |this, cx| {
+                    this.pac_import_error = Some(error.clone());
+                    this.notice = Some(Notice::error(format!(
+                        "PAC 域名导入失败（本地文件）：{error}；当前导入保持不变"
+                    )));
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     fn clear_pac_domains(&mut self, cx: &mut Context<Self>) {
@@ -3236,12 +3291,25 @@ impl DevSidecarApp {
                             .text_color(rgb(MUTED))
                             .child("从当前启用的规则和本地导入域名生成静态 JavaScript 文本。PAC 只在 host 粒度判断：命中的 host 返回 PROXY，未命中返回 DIRECT；path 粒度不参与 PAC，可能比代理规则多路由但不会漏掉启用规则的 host。所有启用动作（含 pass）都按走代理处理，不为命中项提供 DIRECT 回退。若存在无法保守转换的 host 正则，则整个 PAC 回退为所有 URL 走 PROXY。"),
                     );
-                let mut import_buttons = div().flex().items_center().gap_2().child(
-                    button("从剪贴板导入域名源", ButtonKind::Secondary)
-                        .id("pac-import-clipboard")
-                        .hover(|style| style.bg(rgb(PANEL_HOVER)))
-                        .on_click(cx.listener(|this, _, _, cx| this.import_pac_domains(cx))),
-                );
+                let mut import_buttons = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        button("从本地文件导入…", ButtonKind::Secondary)
+                            .id("pac-import-file")
+                            .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.import_pac_domains_from_file(cx);
+                            })),
+                    )
+                    .child(
+                        button("从剪贴板导入", ButtonKind::Secondary)
+                            .id("pac-import-clipboard")
+                            .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| this.import_pac_domains(cx))),
+                    );
                 if self.pac_import.is_some() {
                     import_buttons = import_buttons.child(
                         button("清除导入", ButtonKind::Secondary)
@@ -3264,7 +3332,7 @@ impl DevSidecarApp {
                         div()
                             .text_xs()
                             .text_color(rgb(MUTED))
-                            .child("本地域名源导入（仅内存）：从剪贴板读取 GFWList（base64/明文）或 ABP 风格的简单域名行，只抽取 `||域名^`（域名及子域）与裸域名（精确主机）；例外 @@、路径、通配符、正则、选项和其他语法会跳过。不会下载更新、修改规则、保存导入或写入系统设置。"),
+                            .child("本地域名源导入（仅内存）：从用户显式选择的本地 UTF-8 文件（≤ 1 MiB）或剪贴板读取 GFWList（base64/明文）或 ABP 风格的简单域名行，只抽取 `||域名^`（域名及子域）与裸域名（精确主机）；例外 @@、路径、通配符、正则、选项和其他语法会跳过。不会自动读取、下载更新、修改规则、保存导入或写入系统设置。"),
                     )
                     .child(import_buttons);
                 if let Some(import) = &self.pac_import {
@@ -6072,6 +6140,28 @@ fn toggle_text(enabled: bool) -> &'static str {
     if enabled { "开启" } else { "关闭" }
 }
 
+fn read_pac_import_file(path: &Path) -> std::result::Result<String, String> {
+    let file = std::fs::File::open(path).map_err(|_| "无法打开所选文件".to_string())?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| "无法读取所选文件信息".to_string())?;
+    if !metadata.is_file() {
+        return Err("所选路径不是普通文件".to_string());
+    }
+    if metadata.len() > PAC_IMPORT_MAX_BYTES as u64 {
+        return Err("PAC 域名源文件超过 1 MiB 上限".to_string());
+    }
+    let mut bytes = Vec::new();
+    let mut limited = file.take(PAC_IMPORT_MAX_BYTES as u64 + 1);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|_| "无法读取所选文件".to_string())?;
+    if bytes.len() > PAC_IMPORT_MAX_BYTES {
+        return Err("PAC 域名源文件超过 1 MiB 上限".to_string());
+    }
+    String::from_utf8(bytes).map_err(|_| "PAC 域名源文件不是有效的 UTF-8 文本".to_string())
+}
+
 fn pac_import_summary(import: &PacDomainImport) -> String {
     format!(
         "{} 个去重 host 模式（接受 {} 行，跳过 {} 条其他规则；{}）",
@@ -6416,6 +6506,42 @@ mod tests {
             "3 个去重 host 模式（接受 2 行，跳过 4 条其他规则；Base64 解码）"
         );
         assert!(!summary.contains("||"));
+    }
+
+    #[test]
+    fn pac_import_file_read_is_bounded_and_requires_utf8() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "dev-sidecar-gpui-pac-file-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+
+        let valid = directory.join("valid.txt");
+        std::fs::write(&valid, "||Example.COM.^\n").unwrap();
+        assert_eq!(read_pac_import_file(&valid).unwrap(), "||Example.COM.^\n");
+
+        let oversized = directory.join("oversized-sentinel.txt");
+        std::fs::write(&oversized, vec![b'a'; PAC_IMPORT_MAX_BYTES + 1]).unwrap();
+        let error = read_pac_import_file(&oversized).unwrap_err();
+        assert!(error.contains("1 MiB"));
+        assert!(!error.contains("oversized-sentinel"));
+
+        let invalid = directory.join("invalid-utf8.txt");
+        std::fs::write(&invalid, [0xff, 0xfe, 0xfd]).unwrap();
+        assert!(
+            read_pac_import_file(&invalid)
+                .unwrap_err()
+                .contains("UTF-8")
+        );
+
+        let nested = directory.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert!(read_pac_import_file(&nested).is_err());
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]
