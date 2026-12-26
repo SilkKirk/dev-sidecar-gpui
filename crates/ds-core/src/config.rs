@@ -120,6 +120,12 @@ impl Config {
         if self.server.websocket_idle_timeout_secs > 3600 {
             bail!("server.websocket_idle_timeout_secs 必须为 0（关闭）或 1..=3600");
         }
+        if self.server.opaque_connect_idle_timeout_secs > 3600 {
+            bail!("server.opaque_connect_idle_timeout_secs 必须为 0（关闭）或 1..=3600");
+        }
+        if self.server.tunnel_total_timeout_secs > 86_400 {
+            bail!("server.tunnel_total_timeout_secs 必须为 0（关闭）或 1..=86400");
+        }
         if self.rules.len() > MAX_CONFIG_RULES {
             bail!("规则数量不能超过 {MAX_CONFIG_RULES}");
         }
@@ -189,6 +195,11 @@ pub struct ServerConfig {
     pub stream_request_body: bool,
     /// Opt-in idle timeout for confirmed WebSocket 101 tunnels. Zero disables it.
     pub websocket_idle_timeout_secs: u64,
+    /// Opt-in idle timeout for opaque CONNECT tunnels. Zero disables it.
+    pub opaque_connect_idle_timeout_secs: u64,
+    /// Opt-in total lifetime for opaque CONNECT and confirmed WebSocket 101
+    /// tunnels, measured from tunnel establishment. Zero disables it.
+    pub tunnel_total_timeout_secs: u64,
 }
 
 impl Default for ServerConfig {
@@ -209,6 +220,8 @@ impl Default for ServerConfig {
             max_requests_per_second: 1_000,
             stream_request_body: false,
             websocket_idle_timeout_secs: 0,
+            opaque_connect_idle_timeout_secs: 0,
+            tunnel_total_timeout_secs: 0,
         }
     }
 }
@@ -678,6 +691,41 @@ mod tests {
         }
         let mut invalid = Config::default();
         invalid.server.websocket_idle_timeout_secs = 3601;
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn opaque_connect_idle_timeout_is_opt_in_bounded_and_legacy_compatible() {
+        assert_eq!(
+            Config::default().server.opaque_connect_idle_timeout_secs,
+            0
+        );
+        let legacy =
+            parse_config_text(r#"{"version":1,"server":{"port":31200},"rules":[]}"#).unwrap();
+        assert_eq!(legacy.server.opaque_connect_idle_timeout_secs, 0);
+        for seconds in [0, 1, 3600] {
+            let mut config = Config::default();
+            config.server.opaque_connect_idle_timeout_secs = seconds;
+            config.validate().unwrap();
+        }
+        let mut invalid = Config::default();
+        invalid.server.opaque_connect_idle_timeout_secs = 3601;
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn tunnel_total_timeout_is_opt_in_bounded_and_legacy_compatible() {
+        assert_eq!(Config::default().server.tunnel_total_timeout_secs, 0);
+        let legacy =
+            parse_config_text(r#"{"version":1,"server":{"port":31200},"rules":[]}"#).unwrap();
+        assert_eq!(legacy.server.tunnel_total_timeout_secs, 0);
+        for seconds in [0, 1, 86_400] {
+            let mut config = Config::default();
+            config.server.tunnel_total_timeout_secs = seconds;
+            config.validate().unwrap();
+        }
+        let mut invalid = Config::default();
+        invalid.server.tunnel_total_timeout_secs = 86_401;
         assert!(invalid.validate().is_err());
     }
 
