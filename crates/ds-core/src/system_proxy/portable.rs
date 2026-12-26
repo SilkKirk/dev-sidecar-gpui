@@ -132,22 +132,13 @@ fn display_server(host: &str, port: u16) -> String {
     }
 }
 
-fn supported_status(enabled: bool, server: Option<String>) -> SystemProxyStatus {
-    SystemProxyStatus {
-        supported: true,
-        enabled,
-        server,
-        observed: None,
-    }
-}
-
 #[cfg(any(test, target_os = "linux"))]
 mod gnome {
     use anyhow::{Context, Result, bail};
 
     use super::{
         CommandOutput, CommandRunner, GnomeOriginalProxy, ObservedSystemProxy, SystemProxyStatus,
-        display_server, proxy_host_port, run_ok, supported_status, validate_bypass,
+        display_server, proxy_host_port, run_ok, validate_bypass,
     };
 
     const PROXY_SCHEMA: &str = "org.gnome.system.proxy";
@@ -179,9 +170,6 @@ mod gnome {
 
         pub(super) fn read_status(&self) -> Result<SystemProxyStatus> {
             let mode = parse_gvariant_string(&self.get(PROXY_SCHEMA, "mode")?)?;
-            if mode != "manual" {
-                return Ok(supported_status(false, None));
-            }
             let http_host = parse_gvariant_string(&self.get(HTTP_SCHEMA, "host")?)
                 .context("无法解析 GNOME 系统代理 HTTP 主机")?;
             let http_port = parse_gvariant_u16(&self.get(HTTP_SCHEMA, "port")?)
@@ -201,14 +189,15 @@ mod gnome {
                 ignore_hosts,
             };
             validate_gnome_original(&observed)?;
-            let server = if observed.http_host.is_empty() {
+            let manual = observed.mode == "manual";
+            let server = if !manual || observed.http_host.is_empty() {
                 None
             } else {
                 Some(display_server(&observed.http_host, observed.http_port))
             };
             Ok(SystemProxyStatus {
                 supported: true,
-                enabled: true,
+                enabled: manual,
                 server,
                 observed: Some(ObservedSystemProxy::Gnome(observed)),
             })
@@ -962,9 +951,25 @@ mod tests {
             }))
         );
 
-        let runner = FakeRunner::with(vec![ok("'none'\n")]);
+        let runner = FakeRunner::with(vec![
+            ok("'none'\n"),
+            ok("''\n"),
+            ok("uint32 0\n"),
+            ok("''\n"),
+            ok("uint32 0\n"),
+            ok("@as []\n"),
+        ]);
         let proxy = gnome::GnomeProxy::new(runner);
-        assert!(!proxy.read_status().unwrap().enabled);
+        let status = proxy.read_status().unwrap();
+        assert!(status.supported && !status.enabled);
+        assert_eq!(status.server, None);
+        assert_eq!(
+            status.observed,
+            Some(ObservedSystemProxy::Gnome(GnomeOriginalProxy {
+                mode: "none".into(),
+                ..Default::default()
+            }))
+        );
 
         let runner = FakeRunner::with(vec![ok("")]);
         let proxy = gnome::GnomeProxy::new(runner);
@@ -989,6 +994,49 @@ mod tests {
         let error = format!("{:#}", proxy.read_status().unwrap_err());
         assert!(error.contains("HTTP 端口"));
         assert!(error.contains("gsettings 端口输出无效"));
+    }
+
+    #[test]
+    fn gnome_non_manual_status_observes_all_six_fields_without_enabling() {
+        for mode in ["none", "auto"] {
+            let runner = FakeRunner::with(vec![
+                ok(&format!("'{mode}'\n")),
+                ok("'proxy.corp'\n"),
+                ok("uint32 8080\n"),
+                ok("'secure.corp'\n"),
+                ok("uint32 8443\n"),
+                ok("['localhost', '*.local']\n"),
+            ]);
+            let proxy = gnome::GnomeProxy::new(runner);
+            let status = proxy.read_status().unwrap();
+            assert!(status.supported && !status.enabled);
+            assert_eq!(status.server, None);
+            assert_eq!(
+                status.observed,
+                Some(ObservedSystemProxy::Gnome(GnomeOriginalProxy {
+                    mode: mode.into(),
+                    http_host: "proxy.corp".into(),
+                    http_port: 8080,
+                    https_host: "secure.corp".into(),
+                    https_port: 8443,
+                    ignore_hosts: vec!["localhost".into(), "*.local".into()],
+                }))
+            );
+            assert_eq!(proxy.runner.calls().len(), 6);
+        }
+
+        let runner = FakeRunner::with(vec![
+            ok("'auto'\n"),
+            ok("'proxy.corp'\n"),
+            ok("uint32 8080\n"),
+            ok("'secure.corp'\n"),
+            ok("not-a-port\n"),
+            ok("['localhost']\n"),
+        ]);
+        let proxy = gnome::GnomeProxy::new(runner);
+        let error = format!("{:#}", proxy.read_status().unwrap_err());
+        assert!(error.contains("HTTPS 端口"));
+        assert_eq!(proxy.runner.calls().len(), 5);
     }
 
     #[test]
