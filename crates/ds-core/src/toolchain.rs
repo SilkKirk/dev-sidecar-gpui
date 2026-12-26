@@ -3125,8 +3125,12 @@ mod tests {
                     ShellFlavor::Cmd,
                     ShellFlavor::Posix,
                 ] {
-                    let snippet = package_source_environment_snippet(tool, url, shell).unwrap();
-                    assert!(snippet.contains(url));
+                    let snippet = package_source_environment_snippet(tool, url, shell);
+                    if matches!(tool, Tool::Npm | Tool::Pip) {
+                        assert!(snippet.unwrap().contains(url));
+                    } else {
+                        assert!(snippet.is_err());
+                    }
                 }
                 assert!(!slugs.contains(&slug));
                 assert!(!urls.contains(&url));
