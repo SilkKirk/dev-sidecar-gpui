@@ -15,7 +15,7 @@
 ├─ logs\
 │  └─ traffic.jsonl      # 每次请求一行 JSON
 ├─ system_proxy\
-│  └─ ownership.json     # 系统代理归属记录及 Windows 原代理值快照（仅应用后存在）
+│  └─ ownership.json     # 系统代理归属记录：endpoint、原值快照与 v3 applied 预期受管字段（仅应用后存在）
 └─ toolchain\
    ├─ git.json           # Git 配置的应用前快照（仅应用后存在）
    ├─ npm.json           # npm 配置的应用前快照
