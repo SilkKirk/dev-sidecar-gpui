@@ -682,13 +682,9 @@ impl ToolchainManager {
     ) -> Result<String> {
         match tool {
             Tool::Git => match setting {
-                SettingValue::Proxy(url) => render_git_target(
-                    path,
-                    before,
-                    url,
-                    git_no_proxy,
-                    previous_git_no_proxy,
-                ),
+                SettingValue::Proxy(url) => {
+                    render_git_target(path, before, url, git_no_proxy, previous_git_no_proxy)
+                }
                 SettingValue::PackageSource(_) => bail!("Git 集成不管理包源"),
             },
             Tool::Npm => Ok(match setting {
@@ -1034,9 +1030,7 @@ pub fn normalize_git_no_proxy(entries: &[String]) -> Result<Vec<String>> {
                 || label.starts_with('-')
                 || label.ends_with('-')
             {
-                bail!(
-                    "toolchain.git_no_proxy 仅接受主机标签或以整段 * 作为通配：{raw:?}"
-                );
+                bail!("toolchain.git_no_proxy 仅接受主机标签或以整段 * 作为通配：{raw:?}");
             }
         }
         if !normalized.contains(&value) {
@@ -2868,10 +2862,7 @@ mod tests {
         assert!(!manager.state_path(Tool::Git).exists());
 
         manager
-            .apply_git(
-                proxy,
-                &["Example.COM.".into(), "*.internal.test".into()],
-            )
+            .apply_git(proxy, &["Example.COM.".into(), "*.internal.test".into()])
             .unwrap();
         let applied = fs::read_to_string(&path).unwrap();
         assert!(applied.contains("[http \"https://example.com/\"]"));
@@ -2889,14 +2880,9 @@ mod tests {
         assert!(state_text.contains("\"git_no_proxy\""));
         assert!(state_text.contains("example.com"));
         assert!(state_text.contains("*.internal.test"));
-        assert_eq!(
-            manager.inspect(Tool::Git).state,
-            ToolchainState::Applied
-        );
+        assert_eq!(manager.inspect(Tool::Git).state, ToolchainState::Applied);
 
-        manager
-            .apply_git(proxy, &["*.other.test".into()])
-            .unwrap();
+        manager.apply_git(proxy, &["*.other.test".into()]).unwrap();
         assert_eq!(effective_proxy("https://example.com/repo.git"), proxy);
         assert_eq!(effective_proxy("https://api.internal.test/repo.git"), proxy);
         assert_eq!(effective_proxy("https://svc.other.test/repo.git"), "");
@@ -2932,10 +2918,7 @@ mod tests {
             ToolchainState::Invalid(_)
         ));
         manager.recover_pending(Tool::Git).unwrap();
-        assert_eq!(
-            manager.inspect(Tool::Git).state,
-            ToolchainState::Applied
-        );
+        assert_eq!(manager.inspect(Tool::Git).state, ToolchainState::Applied);
         let state_text = fs::read_to_string(manager.state_path(Tool::Git)).unwrap();
         assert!(state_text.contains("*.corp.example.test"));
         let output = Command::new("git")
