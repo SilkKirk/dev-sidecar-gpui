@@ -9516,39 +9516,15 @@ mod tests {
         let first = limiter.try_acquire(key()).unwrap();
         let second = limiter.try_acquire(key()).unwrap();
         assert!(limiter.try_acquire(key()).is_none());
-        assert_eq!(
-            limiter
-                .active
-                .lock()
-                .unwrap()
-                .get(&key())
-                .copied(),
-            Some(2)
-        );
+        assert_eq!(limiter.active.lock().unwrap().get(&key()).copied(), Some(2));
 
         let other_permit = limiter.try_acquire(other.clone()).unwrap();
-        assert_eq!(
-            limiter
-                .active
-                .lock()
-                .unwrap()
-                .get(&other)
-                .copied(),
-            Some(1)
-        );
+        assert_eq!(limiter.active.lock().unwrap().get(&other).copied(), Some(1));
 
         drop(first);
         let replacement = limiter.try_acquire(key()).unwrap();
         assert!(limiter.try_acquire(key()).is_none());
-        assert_eq!(
-            limiter
-                .active
-                .lock()
-                .unwrap()
-                .get(&key())
-                .copied(),
-            Some(2)
-        );
+        assert_eq!(limiter.active.lock().unwrap().get(&key()).copied(), Some(2));
 
         drop(second);
         drop(replacement);
@@ -9585,13 +9561,7 @@ mod tests {
                 );
                 socket.write_all(response.as_bytes()).unwrap();
                 socket.flush().unwrap();
-                requests.push(
-                    request
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .to_string(),
-                );
+                requests.push(request.lines().next().unwrap_or_default().to_string());
             }
             requests
         });
@@ -9608,11 +9578,7 @@ mod tests {
                 )
                 .unwrap();
             socket.flush().unwrap();
-            request
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .to_string()
+            request.lines().next().unwrap_or_default().to_string()
         });
 
         let mut config = test_config(vec![
@@ -9671,7 +9637,10 @@ mod tests {
             other_response.starts_with("HTTP/1.1 200 OK\r\n"),
             "{other_response}"
         );
-        assert!(other_response.ends_with("\r\n\r\nother"), "{other_response}");
+        assert!(
+            other_response.ends_with("\r\n\r\nother"),
+            "{other_response}"
+        );
 
         let excess_response = raw_http(
             proxy_addr,
@@ -9681,14 +9650,13 @@ mod tests {
             excess_response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
             "{excess_response}"
         );
-        let expected_limit = format!(
-            "目标 127.0.0.1:{origin_port} 的并发连接数已达上限（1），请稍后重试"
-        );
+        let expected_limit =
+            format!("目标 127.0.0.1:{origin_port} 的并发连接数已达上限（1），请稍后重试");
         assert!(
             excess_response.contains(&expected_limit),
             "{excess_response}"
         );
-        let mut rejected_attempts = 1usize;
+        let mut rejected_attempts = 1u64;
 
         release_tx.send(()).unwrap();
         let mut first_response = Vec::new();
@@ -9837,14 +9805,13 @@ mod tests {
             excess_response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
             "{excess_response}"
         );
-        let expected_limit = format!(
-            "目标 127.0.0.1:{upstream_port} 的并发连接数已达上限（1），请稍后重试"
-        );
+        let expected_limit =
+            format!("目标 127.0.0.1:{upstream_port} 的并发连接数已达上限（1），请稍后重试");
         assert!(
             excess_response.contains(&expected_limit),
             "{excess_response}"
         );
-        let mut rejected_attempts = 1usize;
+        let mut rejected_attempts = 1u64;
 
         let _ = first.shutdown(std::net::Shutdown::Both);
         drop(first);
