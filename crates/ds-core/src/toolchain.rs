@@ -1,10 +1,10 @@
 //! Explicit, reversible proxy and package-source configuration for local developer tools.
 //!
 //! Only user-level configuration is managed: `~/.gitconfig` (through `git config
-//! --file`), `~/.npmrc`, the per-user pip INI file, and Yarn Classic `~/.yarnrc`.
-//! Every apply stores a snapshot in the dev-sidecar home directory so restore can
-//! put back exactly what existed before. If a managed file is edited after apply,
-//! restore refuses to overwrite it.
+//! --file`), `~/.npmrc`, the per-user pip INI file, Yarn Classic `~/.yarnrc`, and
+//! Yarn Berry `~/.yarnrc.yml`. Every apply stores a snapshot in the dev-sidecar
+//! home directory so restore can put back exactly what existed before. If a
+//! managed file is edited after apply, restore refuses to overwrite it.
 
 use std::{
     env,
@@ -35,10 +35,17 @@ pub enum Tool {
     Npm,
     Pip,
     YarnClassic,
+    YarnBerry,
 }
 
 impl Tool {
-    pub const ALL: [Self; 4] = [Self::Git, Self::Npm, Self::Pip, Self::YarnClassic];
+    pub const ALL: [Self; 5] = [
+        Self::Git,
+        Self::Npm,
+        Self::Pip,
+        Self::YarnClassic,
+        Self::YarnBerry,
+    ];
 
     pub const fn key(self) -> &'static str {
         match self {
@@ -46,6 +53,7 @@ impl Tool {
             Self::Npm => "npm",
             Self::Pip => "pip",
             Self::YarnClassic => "yarn-classic",
+            Self::YarnBerry => "yarn-berry",
         }
     }
 }
@@ -97,6 +105,7 @@ struct ToolchainPaths {
     npmrc: PathBuf,
     pip_config: PathBuf,
     yarnrc: PathBuf,
+    yarnrc_yml: PathBuf,
 }
 
 impl ToolchainPaths {
@@ -128,6 +137,7 @@ impl ToolchainPaths {
             npmrc: home.join(".npmrc"),
             pip_config,
             yarnrc: home.join(".yarnrc"),
+            yarnrc_yml: home.join(".yarnrc.yml"),
         }
     }
 }
@@ -208,7 +218,8 @@ enum SettingValue {
     PackageSource(String),
 }
 
-/// Manages user-level proxy settings for Git, npm, pip and Yarn Classic, plus npm/pip package sources.
+/// Manages user-level proxy settings for Git, npm, pip, Yarn Classic and Yarn Berry,
+/// plus npm/pip package sources.
 #[derive(Debug, Clone)]
 pub struct ToolchainManager {
     state_dir: PathBuf,
@@ -244,6 +255,7 @@ impl ToolchainManager {
             Tool::Npm => &self.paths.npmrc,
             Tool::Pip => &self.paths.pip_config,
             Tool::YarnClassic => &self.paths.yarnrc,
+            Tool::YarnBerry => &self.paths.yarnrc_yml,
         }
     }
 
@@ -386,7 +398,7 @@ impl ToolchainManager {
     /// This shares the original snapshot with proxy settings: applying one never removes
     /// the other, and `restore` returns the whole file to its pre-application content.
     pub fn set_package_source(&self, tool: Tool, source_url: &str) -> Result<()> {
-        if matches!(tool, Tool::Git | Tool::YarnClassic) {
+        if matches!(tool, Tool::Git | Tool::YarnClassic | Tool::YarnBerry) {
             bail!("{} 集成当前仅管理本地代理，不支持切换包源", tool.key());
         }
         let source_url = normalize_package_source_url(source_url)?;
@@ -589,6 +601,10 @@ impl ToolchainManager {
             Tool::YarnClassic => match setting {
                 SettingValue::Proxy(url) => Ok(set_yarnrc_proxy(before.unwrap_or(""), url)),
                 SettingValue::PackageSource(_) => bail!("Yarn Classic 集成当前不管理包源"),
+            },
+            Tool::YarnBerry => match setting {
+                SettingValue::Proxy(url) => Ok(set_yarn_berry_proxy(before.unwrap_or(""), url)),
+                SettingValue::PackageSource(_) => bail!("Yarn Berry 集成当前不管理包源"),
             },
         }
     }
@@ -958,6 +974,7 @@ pub fn package_source_environment_snippet(
         Tool::Pip => "PIP_INDEX_URL",
         Tool::Git => bail!("Git 不使用包源环境变量片段"),
         Tool::YarnClassic => bail!("Yarn Classic 当前不生成包源环境变量片段"),
+        Tool::YarnBerry => bail!("Yarn Berry 当前不生成包源环境变量片段"),
     };
     Ok(match shell {
         ShellFlavor::PowerShell => format!("$env:{variable} = '{normalized}'"),
@@ -977,6 +994,7 @@ fn observe_package_source(tool: Tool, current: Option<&str>) -> Option<String> {
         Tool::Npm => npmrc_registry(text)?,
         Tool::Pip => pip_global_index_url(text)?,
         Tool::YarnClassic => return None,
+        Tool::YarnBerry => return None,
     };
     display_package_source(raw)
 }
@@ -1396,7 +1414,7 @@ fn set_yarnrc_values(original: &str, entries: &[(&str, &str)]) -> String {
             if !seen[index] {
                 output.push_str(entries[index].0);
                 output.push(' ');
-                output.push_str(&yarnrc_quoted(entries[index].1));
+                output.push_str(&quoted_yarn_value(entries[index].1));
                 output.push_str(ending);
                 seen[index] = true;
             }
@@ -1412,14 +1430,84 @@ fn set_yarnrc_values(original: &str, entries: &[(&str, &str)]) -> String {
             }
             output.push_str(key);
             output.push(' ');
-            output.push_str(&yarnrc_quoted(value));
+            output.push_str(&quoted_yarn_value(value));
             output.push_str(eol);
         }
     }
     output
 }
 
-fn yarnrc_quoted(value: &str) -> String {
+fn set_yarn_berry_proxy(original: &str, proxy_url: &str) -> String {
+    set_yarn_berry_values(
+        original,
+        &[("httpProxy", proxy_url), ("httpsProxy", proxy_url)],
+    )
+}
+
+fn set_yarn_berry_values(original: &str, entries: &[(&str, &str)]) -> String {
+    let eol = if original.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut seen = vec![false; entries.len()];
+    let mut output = String::with_capacity(original.len() + 128);
+
+    for line in original.split_inclusive('\n') {
+        let (content, ending) = split_line_ending(line);
+        let trimmed = content.trim_start();
+        let managed =
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.len() != content.len() {
+                None
+            } else {
+                yaml_top_level_key(content)
+                    .and_then(|key| entries.iter().position(|(candidate, _)| *candidate == key))
+            };
+        if let Some(index) = managed {
+            // Berry uses top-level YAML mappings. Keep one canonical entry and
+            // replace only the matched top-level line, leaving nested settings
+            // and all unrelated YAML/comments untouched.
+            if !seen[index] {
+                output.push_str(entries[index].0);
+                output.push_str(": ");
+                output.push_str(&quoted_yarn_value(entries[index].1));
+                output.push_str(ending);
+                seen[index] = true;
+            }
+        } else {
+            output.push_str(line);
+        }
+    }
+
+    for (index, (key, value)) in entries.iter().enumerate() {
+        if !seen[index] {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push_str(eol);
+            }
+            output.push_str(key);
+            output.push_str(": ");
+            output.push_str(&quoted_yarn_value(value));
+            output.push_str(eol);
+        }
+    }
+    output
+}
+
+fn yaml_top_level_key(content: &str) -> Option<&str> {
+    let (key, _) = content.split_once(':')?;
+    let key = key.trim();
+    let key = if key.len() >= 2
+        && ((key.starts_with('"') && key.ends_with('"'))
+            || (key.starts_with('\'') && key.ends_with('\'')))
+    {
+        &key[1..key.len() - 1]
+    } else {
+        key
+    };
+    (!key.is_empty()).then_some(key)
+}
+
+fn quoted_yarn_value(value: &str) -> String {
     let mut quoted = String::with_capacity(value.len() + 2);
     quoted.push('"');
     for character in value.chars() {
@@ -1548,6 +1636,7 @@ mod tests {
                 npmrc: root.join(".npmrc"),
                 pip_config: root.join("AppData").join("pip").join("pip.ini"),
                 yarnrc: root.join(".yarnrc"),
+                yarnrc_yml: root.join(".yarnrc.yml"),
             },
         )
     }
@@ -1742,6 +1831,151 @@ mod tests {
             ToolchainState::NotApplied
         );
         assert!(!manager.state_path(Tool::YarnClassic).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn yarn_berry_preserves_yaml_nested_settings_and_restores_exact_original() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::YarnBerry).to_path_buf();
+        assert!(path.ends_with(".yarnrc.yml"));
+        let original = "# keep this comment\r\nnodeLinker: node-modules\r\nhttpProxy: \"http://old.proxy:8080\"\r\nnetworkSettings:\r\n  \"registry.example\":\r\n    httpProxy: \"http://nested.proxy:1\"\r\n# httpProxy: \"commented\"\r\n'httpsProxy': 'http://old.secure:8443'\r\nhttpProxy: \"http://duplicate:1\"\r\nnpmRegistryServer: \"https://registry.example\"\r\n";
+        write_file(&path, original);
+
+        let proxy = "http://127.0.0.1:45693";
+        manager.apply(Tool::YarnBerry, proxy).unwrap();
+        let applied = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            applied
+                .lines()
+                .filter(|line| line.starts_with("httpProxy: "))
+                .count(),
+            1
+        );
+        assert_eq!(
+            applied
+                .lines()
+                .filter(|line| line.starts_with("httpsProxy: "))
+                .count(),
+            1
+        );
+        assert!(applied.contains(&format!("httpProxy: \"{proxy}\"\r\n")));
+        assert!(applied.contains(&format!("httpsProxy: \"{proxy}\"\r\n")));
+        assert!(applied.contains("    httpProxy: \"http://nested.proxy:1\"\r\n"));
+        assert!(applied.contains("nodeLinker: node-modules\r\n"));
+        assert!(applied.contains("npmRegistryServer: \"https://registry.example\"\r\n"));
+        assert!(applied.contains("# httpProxy: \"commented\"\r\n"));
+        assert!(!applied.contains("old.proxy"));
+        assert!(!applied.contains("old.secure"));
+        assert!(!applied.contains("duplicate:1"));
+        assert!(matches!(
+            manager.inspect(Tool::YarnBerry).state,
+            ToolchainState::Applied
+        ));
+        assert!(
+            manager
+                .state_path(Tool::YarnBerry)
+                .ends_with("yarn-berry.json")
+        );
+
+        manager.restore(Tool::YarnBerry).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(
+            manager.inspect(Tool::YarnBerry).state,
+            ToolchainState::NotApplied
+        );
+        assert!(!manager.state_path(Tool::YarnBerry).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn yarn_berry_only_manages_proxy_and_rejects_package_source_or_external_edits() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::YarnBerry).to_path_buf();
+        let original = "nodeLinker: pnp\nnpmRegistryServer: \"https://registry.yarnpkg.com\"\n";
+        write_file(&path, original);
+
+        assert!(
+            manager
+                .set_package_source(Tool::YarnBerry, "https://registry.npmmirror.com/")
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(
+            manager.inspect(Tool::YarnBerry).state,
+            ToolchainState::NotApplied
+        );
+        assert!(!manager.state_path(Tool::YarnBerry).exists());
+
+        let proxy = "http://127.0.0.1:45694";
+        manager.apply(Tool::YarnBerry, proxy).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{original}httpProxy: \"{proxy}\"\nhttpsProxy: \"{proxy}\"\n")
+        );
+        assert_eq!(manager.inspect(Tool::YarnBerry).observed_source, None);
+        assert!(
+            package_source_environment_snippet(
+                Tool::YarnBerry,
+                "https://registry.yarnpkg.com/",
+                ShellFlavor::Posix
+            )
+            .is_err()
+        );
+
+        let externally_modified = format!(
+            "{}# manual external edit\n",
+            fs::read_to_string(&path).unwrap()
+        );
+        write_file(&path, &externally_modified);
+        let error = manager.restore(Tool::YarnBerry).unwrap_err();
+        assert!(format!("{error:#}").contains("已被修改"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), externally_modified);
+        assert!(matches!(
+            manager.inspect(Tool::YarnBerry).state,
+            ToolchainState::Modified
+        ));
+        assert!(manager.clear_proxy(Tool::YarnBerry).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), externally_modified);
+        assert!(manager.state_path(Tool::YarnBerry).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn interrupted_yarn_berry_apply_recovers_and_clear_restores_original() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::YarnBerry).to_path_buf();
+        let original = "nodeLinker: node-modules\n";
+        write_file(&path, original);
+        let proxy = "http://127.0.0.1:45695";
+
+        let failed = crash_at(TransactionPoint::TargetWritten, || {
+            manager.apply(Tool::YarnBerry, proxy)
+        });
+        assert!(failed.is_err());
+        assert!(matches!(
+            manager.inspect(Tool::YarnBerry).state,
+            ToolchainState::Invalid(_)
+        ));
+        manager.recover_pending(Tool::YarnBerry).unwrap();
+        assert!(matches!(
+            manager.inspect(Tool::YarnBerry).state,
+            ToolchainState::Applied
+        ));
+        let applied = fs::read_to_string(&path).unwrap();
+        assert!(applied.contains(&format!("httpProxy: \"{proxy}\"\n")));
+        assert!(applied.contains(&format!("httpsProxy: \"{proxy}\"\n")));
+
+        assert!(manager.clear_proxy(Tool::YarnBerry).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(
+            manager.inspect(Tool::YarnBerry).state,
+            ToolchainState::NotApplied
+        );
+        assert!(!manager.state_path(Tool::YarnBerry).exists());
         let _ = fs::remove_dir_all(root);
     }
 
