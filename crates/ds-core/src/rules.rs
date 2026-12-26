@@ -1008,9 +1008,10 @@ mod tests {
         let set = RuleSet::compile(&rules).unwrap();
         assert_eq!(set.match_request("Example.com.", "/").unwrap().id, "exact");
         assert_eq!(
-            set.match_request("Api.Example.COM.", "/").unwrap().id,
+            set.match_request("Sub.Api.Example.COM.", "/").unwrap().id,
             "wildcard"
         );
+        assert!(set.match_request("api.example.com", "/").is_none());
         assert!(set.match_request("bare.example.com", "/").is_none());
         assert!(RuleSet::compile(&[sample_rule("dot-only", ".", ".*", Action::Pass)]).is_err());
     }
