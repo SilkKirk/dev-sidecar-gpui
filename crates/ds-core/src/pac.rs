@@ -111,8 +111,7 @@ pub fn generate_pac_preview(rules: &[Rule], proxy_endpoint: &str) -> Result<PacP
                     || character == '.'
                     || character == '_'
                     || character == '-'
-            })
-            {
+            }) {
                 unsupported.push(rule.id.clone());
                 continue;
             }
