@@ -152,6 +152,9 @@
     auto_enable: true,
     bypass: ["localhost", "127.*", "<local>"],
   },
+  toolchain: {
+    git_no_proxy: [],
+  },
   rules: [
     {
       id: "github-release-mirror",
@@ -183,7 +186,7 @@
 
 ### 开发工具代理配置
 
-启动代理后，在**开发工具**页可分别把 Git（`http.proxy`、`https.proxy`）、npm（`proxy`、`https-proxy`）、pip（`[global] proxy`）、Yarn 1.x Classic（`~/.yarnrc` 的 `proxy`、`https-proxy`）或 Yarn 2+ Berry（`~/.yarnrc.yml` 顶层 `httpProxy`、`httpsProxy`）的默认用户级配置指向 `http://127.0.0.1:<端口>`。Yarn Classic 使用独立的 `key "value"` 语法；Yarn Berry 使用顶层 YAML 映射并保留嵌套设置/注释，只修改用户主目录文件，项目级 `.yarnrc.yml` 可能覆盖该设置。两种 Yarn 也支持按显式预设切换各自包源键（Classic `registry`、Berry 顶层 `npmRegistryServer`），但仍不生成 Yarn 环境变量片段。同一页还可为 npm 显式选择官方 registry、npmmirror、腾讯云或华为云镜像，为 pip 选择官方 PyPI、清华、阿里云、腾讯云或华为云镜像；包源只接受 HTTPS，不需要本地代理已启动，也不写环境变量。代理和包源共用 `toolchain/` 中的第一份原文快照，可任意顺序更新。停止代理或退出应用只清除本应用写入且未被外部修改的本地代理键，显式应用的包源会继续保留；点击“恢复应用前配置”才把整个文件还原到第一次操作前。如果应用后手工改过受管文件，自动清理和手动恢复都会拒绝覆盖并提示检查。该功能不会关闭 `sslVerify` / `strict-ssl`，不会自动安装根证书；第三方镜像的可用性与隐私策略需自行评估。npm/pip 工具卡片还可预览并复制当前包源（或官方默认/已识别的内置预设）对应的 PowerShell、cmd 与 POSIX shell 临时环境片段，只设置当前 shell 的 `NPM_CONFIG_REGISTRY` 或 `PIP_INDEX_URL`；应用只写剪贴板，不执行片段、不落盘、不修改用户/系统环境变量或注册表。路径、冲突处理和限制见[配置参考](docs/CONFIGURATION.md#开发工具代理与包源配置)。
+启动代理后，在**开发工具**页可分别把 Git（`http.proxy`、`https.proxy`）、npm（`proxy`、`https-proxy`）、pip（`[global] proxy`）、Yarn 1.x Classic（`~/.yarnrc` 的 `proxy`、`https-proxy`）或 Yarn 2+ Berry（`~/.yarnrc.yml` 顶层 `httpProxy`、`httpsProxy`）的默认用户级配置指向 `http://127.0.0.1:<端口>`。Yarn Classic 使用独立的 `key "value"` 语法；Yarn Berry 使用顶层 YAML 映射并保留嵌套设置/注释，只修改用户主目录文件，项目级 `.yarnrc.yml` 可能覆盖该设置。两种 Yarn 也支持按显式预设切换各自包源键（Classic `registry`、Berry 顶层 `npmRegistryServer`），但仍不生成 Yarn 环境变量片段。Git 可在配置 `toolchain.git_no_proxy` 中列精确主机或单标签 `*` 模式；点击 Git“应用本地代理”时写入 HTTP/HTTPS URL 级空代理覆盖实现主机/域级 no-proxy，修改列表后需重新应用以清理旧覆盖，不读取项目配置或环境变量。同一页还可为 npm 显式选择官方 registry、npmmirror、腾讯云或华为云镜像，为 pip 选择官方 PyPI、清华、阿里云、腾讯云或华为云镜像；包源只接受 HTTPS，不需要本地代理已启动，也不写环境变量。代理和包源共用 `toolchain/` 中的第一份原文快照，可任意顺序更新。停止代理或退出应用只清除本应用写入且未被外部修改的本地代理键，显式应用的包源会继续保留；点击“恢复应用前配置”才把整个文件还原到第一次操作前。如果应用后手工改过受管文件，自动清理和手动恢复都会拒绝覆盖并提示检查。该功能不会关闭 `sslVerify` / `strict-ssl`，不会自动安装根证书；第三方镜像的可用性与隐私策略需自行评估。npm/pip 工具卡片还可预览并复制当前包源（或官方默认/已识别的内置预设）对应的 PowerShell、cmd 与 POSIX shell 临时环境片段，只设置当前 shell 的 `NPM_CONFIG_REGISTRY` 或 `PIP_INDEX_URL`；应用只写剪贴板，不执行片段、不落盘、不修改用户/系统环境变量或注册表。路径、冲突处理和限制见[配置参考](docs/CONFIGURATION.md#开发工具代理与包源配置)。
 
 ### GitHub 连通性诊断
 
@@ -366,6 +369,8 @@ CI 日志是测试结果的权威来源。
 - **2026-12-26 · W11 增量：经核验的 npm/pip 包源预设扩展（v0.7.1 后 main，未发布，PR #92）**：分支提交 `6509a38bfe23a07ca8590a6990477302bc896155` 的 GitHub Actions run [`51938627886`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51938627886) **全绿**：Windows fmt/clippy/test（`ds-core` **295 passed / 0 failed**，新增 1 项；其他目标 0 项）、release 构建、PE GUI 子系统/图标/版本校验及上传成功；Ubuntu portable core **297 passed / 0 failed**（新增 1 项）。预设表集中到 `ds-core::package_source_presets`：npm 增加腾讯云、华为云（共 4 个）；pip 增加阿里云、腾讯云、华为云（共 5 个），UI 删除本地副本。开发机以 HTTPS GET 核对新增镜像的真实包索引端点均返回 200；中科大 PyPI 候选返回 403，未加入。新增 1 项测试逐条验证标签/slug/URL 唯一、HTTPS/无凭据/无查询串校验与三种 shell 片段可用。`formatted-source`（`17908272813`）仅 `toolchain.rs`/`app.rs` 有 rustfmt 差异并已回写，`cargo-lock`（`17908831631`）与仓库一致；下载 Windows 可执行产物静态核验：`19,611,136` 字节、PE 魔数 `4D 5A`、SHA-256 `112076229A1955DC5CA8A7FC21F049CE9A70F79F599A8E283A23AC51A03E02E1`，未在本机运行。静态预设不代表镜像当前可用性、内容完整性或长期存续；真实 npm/pip 下载、剪贴板/GUI 未实机验证；Yarn 包源、Git no-proxy 与持久环境变量自动化仍未实现。
 
 - **2026-12-26 · W11 增量：Yarn Classic/Berry 包源与脱敏观察（v0.7.1 后 main，未发布，PR #93）**：分支提交 `9f9ebf9f363813362a4d4b82f83d6773accaa8e0` 的 GitHub Actions run [`51940829348`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51940829348) **全绿**：Windows fmt/clippy/test（`ds-core` **298 passed / 0 failed**，新增 3 项；其他目标 0 项）、release 构建、PE GUI 子系统/图标/版本校验及上传成功；Ubuntu portable core **300 passed / 0 failed**（新增 3 项）。Yarn Classic `registry` 与 Berry 顶层 `npmRegistryServer` 支持显式包源预设（复用 npm 官方/npmmirror/腾讯云/华为云表）、与代理共享快照、任意顺序应用、`clear_proxy` 保留包源与整体恢复；只读观察经统一脱敏函数隐藏凭据/查询串/片段；Yarn 仍拒绝环境变量片段，不改项目级 Berry rc。新增/调整 3 项测试覆盖两工具共享快照与清理/恢复、非法 URL 拒绝和哨兵脱敏观察；既有外部修改/崩溃恢复保持通过。首轮 run `51940499373` 因旧预设测试仍对 Yarn 调用环境片段失败，调整测试并提交修复后全绿。`formatted-source`（`17908937647`）仅 `toolchain.rs` 有 rustfmt 差异并已回写，`cargo-lock`（`17909731388`）与仓库一致；下载 Windows 可执行产物静态核验：`19,628,544` 字节、PE 魔数 `4D 5A`、SHA-256 `37F60C4330957C1069C782586F79F95598F8B09AEE0A9CEB223FDAD6B78CED52`，未在本机运行。真实 Yarn CLI/包源下载、项目 rc 覆盖与 GUI/权限未实机验证；Git no-proxy 与持久环境变量自动化仍未实现。
+
+- **2026-12-26 · W11 增量：Git URL 级 no-proxy 覆盖（v0.7.1 后 main，未发布，PR #94）**：分支提交 `49979857875ef2f82c47d6ceb1b245e45e8ed439` 的 GitHub Actions run [`51947073527`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51947073527) **全绿**：Windows fmt/clippy/test（`ds-core` **302 passed / 0 failed**，新增 4 项；其他目标 0 项）、release 构建、PE GUI 子系统/图标/版本校验及上传成功；Ubuntu portable core **304 passed / 0 failed**（新增 4 项）。新增 `toolchain.git_no_proxy` 配置（默认空、最多 64 个 ASCII 精确主机/组件级 `*` 模式，拒绝部分通配/端口/路径/IPv6/空白），Git 应用代理时写 `http.<scheme>://<pattern>/.proxy` 空值覆盖 HTTP/HTTPS 匹配主机；重应用清理上一快照旧模式，恢复/`clear_proxy` 整体还原原文，配置/意图/快照校验拒绝非 Git 携带、未规范化或篡改模式。UI Git 卡片显示该列表；测试覆盖配置校验、真实 `git config --get-urlmatch` 匹配、多标签不匹配、重应用清理、崩溃恢复与篡改快照拒绝。`formatted-source`（`17911448382`）仅 `toolchain.rs` 有 rustfmt 差异并已回写，`cargo-lock`（`17912220178`）与仓库一致；下载 Windows 可执行产物静态核验：`19,637,248` 字节、PE 魔数 `4D 5A`、SHA-256 `45C2CCBD43BB78AE03180112041C87E1221DA85F5C917F244988F34CA9C67DE3`，未在本机运行。未执行真实远程 Git 网络请求验证代理绕过；仅默认端口主机模式，不支持自定义端口/路径、多标签递归通配、IPv6、项目级配置或环境变量自动化，真实 GUI 未实机验证。
 
 ## 许可证与致谢
 
