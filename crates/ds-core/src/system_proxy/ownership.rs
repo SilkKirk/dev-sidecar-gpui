@@ -102,6 +102,15 @@ fn validate_original(original: &OriginalSystemProxy) -> Result<()> {
     if let Some(macos) = &original.macos {
         validate_macos_original(macos)?;
     }
+    let windows_fields_present = original.proxy_enable.is_some()
+        || original.proxy_server.is_some()
+        || original.proxy_override.is_some();
+    let platform_snapshots = usize::from(windows_fields_present)
+        + usize::from(original.gnome.is_some())
+        + usize::from(original.macos.is_some());
+    if platform_snapshots > 1 {
+        bail!("系统代理原配置快照不能同时包含多个平台字段");
+    }
     Ok(())
 }
 
@@ -847,6 +856,12 @@ mod tests {
         assert_eq!(restored.borrow().as_ref(), Some(&original));
         assert_eq!(load_ownership(&home).unwrap(), None);
 
+        let mut mixed = original.clone();
+        mixed.gnome = Some(GnomeOriginalProxy {
+            mode: "none".into(),
+            ..Default::default()
+        });
+        assert!(SystemProxyOwnership::with_original(endpoint, Some(mixed)).is_err());
         let mut invalid = original;
         if let Some(macos) = invalid.macos.as_mut() {
             macos.services[0].bypass_domains = vec!["bad\nvalue".into()];
