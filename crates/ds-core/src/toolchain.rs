@@ -387,10 +387,7 @@ impl ToolchainManager {
     /// the other, and `restore` returns the whole file to its pre-application content.
     pub fn set_package_source(&self, tool: Tool, source_url: &str) -> Result<()> {
         if matches!(tool, Tool::Git | Tool::YarnClassic) {
-            bail!(
-                "{} 集成当前仅管理本地代理，不支持切换包源",
-                tool.key()
-            );
+            bail!("{} 集成当前仅管理本地代理，不支持切换包源", tool.key());
         }
         let source_url = normalize_package_source_url(source_url)?;
         self.apply_setting(tool, SettingValue::PackageSource(source_url))
@@ -1642,7 +1639,11 @@ mod tests {
             manager.inspect(Tool::YarnClassic).state,
             ToolchainState::Applied
         ));
-        assert!(manager.state_path(Tool::YarnClassic).ends_with("yarn-classic.json"));
+        assert!(
+            manager
+                .state_path(Tool::YarnClassic)
+                .ends_with("yarn-classic.json")
+        );
 
         manager.restore(Tool::YarnClassic).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
@@ -1678,9 +1679,7 @@ mod tests {
         manager.apply(Tool::YarnClassic, proxy).unwrap();
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            format!(
-                "{original}proxy \"{proxy}\"\nhttps-proxy \"{proxy}\"\n"
-            )
+            format!("{original}proxy \"{proxy}\"\nhttps-proxy \"{proxy}\"\n")
         );
         assert_eq!(manager.inspect(Tool::YarnClassic).observed_source, None);
         assert!(
@@ -1692,7 +1691,10 @@ mod tests {
             .is_err()
         );
 
-        let externally_modified = format!("{}# manual external edit\n", fs::read_to_string(&path).unwrap());
+        let externally_modified = format!(
+            "{}# manual external edit\n",
+            fs::read_to_string(&path).unwrap()
+        );
         write_file(&path, &externally_modified);
         let error = manager.restore(Tool::YarnClassic).unwrap_err();
         assert!(format!("{error:#}").contains("已被修改"));
