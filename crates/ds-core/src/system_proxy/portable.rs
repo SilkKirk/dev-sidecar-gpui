@@ -14,6 +14,11 @@ use std::{
 
 #[cfg(any(test, target_os = "linux"))]
 use super::GnomeOriginalProxy;
+#[cfg(any(test, target_os = "macos"))]
+use super::{
+    MacOsOriginalProxy, MacOsProxyEndpoint, MacOsServiceProxy, format_macos_endpoint,
+    validate_macos_original,
+};
 use super::{ObservedSystemProxy, SystemProxyStatus, proxy_host_port, validate_bypass};
 
 #[derive(Debug, Clone)]
@@ -411,8 +416,9 @@ mod macos {
     use anyhow::{Context, Result, bail};
 
     use super::{
-        CommandOutput, CommandRunner, SystemProxyStatus, display_server, proxy_host_port, run_ok,
-        supported_status, validate_bypass,
+        CommandOutput, CommandRunner, MacOsOriginalProxy, MacOsProxyEndpoint, MacOsServiceProxy,
+        ObservedSystemProxy, SystemProxyStatus, format_macos_endpoint, proxy_host_port, run_ok,
+        validate_bypass, validate_macos_original,
     };
 
     const NETWORKSETUP: &str = "networksetup";
@@ -421,6 +427,7 @@ mod macos {
     struct ProxyOutput {
         enabled: bool,
         server: Option<String>,
+        port: Option<u16>,
     }
 
     pub(super) struct MacOsProxy<R> {
@@ -452,26 +459,60 @@ mod macos {
             non_empty_services(parse_service_lines(lines))
         }
 
-        pub(super) fn read_status(&self) -> Result<SystemProxyStatus> {
-            for service in self.services()? {
+        fn read_snapshot(&self) -> Result<MacOsOriginalProxy> {
+            let services = self.services()?;
+            let mut snapshots = Vec::with_capacity(services.len());
+            for service in services {
                 let web = self.run(&["-getwebproxy", &service])?;
                 let secure = self.run(&["-getsecurewebproxy", &service])?;
+                let bypass = self.run(&["-getproxybypassdomains", &service])?;
                 let web = parse_proxy_output(&web.stdout).with_context(|| {
                     format!("无法解析 macOS 网络服务 {service} 的 HTTP 代理状态")
                 })?;
                 let secure = parse_proxy_output(&secure.stdout).with_context(|| {
                     format!("无法解析 macOS 网络服务 {service} 的 HTTPS 代理状态")
                 })?;
-                if web.enabled || secure.enabled {
-                    let server = if web.enabled {
-                        web.server
-                    } else {
-                        secure.server
-                    };
-                    return Ok(supported_status(true, server));
+                let bypass_domains = parse_bypass_output(&bypass.stdout).with_context(|| {
+                    format!("无法解析 macOS 网络服务 {service} 的代理绕过列表")
+                })?;
+                snapshots.push(MacOsServiceProxy {
+                    service,
+                    web: web.into_endpoint(),
+                    secure: secure.into_endpoint(),
+                    bypass_domains,
+                });
+            }
+            let snapshot = MacOsOriginalProxy {
+                services: snapshots,
+            };
+            validate_macos_original(&snapshot)?;
+            Ok(snapshot)
+        }
+
+        pub(super) fn capture_original(&self) -> Result<MacOsOriginalProxy> {
+            self.read_snapshot()
+        }
+
+        pub(super) fn read_status(&self) -> Result<SystemProxyStatus> {
+            let snapshot = self.read_snapshot()?;
+            let mut server = None;
+            for service in &snapshot.services {
+                for endpoint in [&service.web, &service.secure] {
+                    if endpoint.enabled
+                        && server.is_none()
+                        && let (Some(host), Some(port)) = (endpoint.server.as_deref(), endpoint.port)
+                    {
+                        server = Some(format_macos_endpoint(host, port));
+                    }
                 }
             }
-            Ok(supported_status(false, None))
+            let enabled = server.is_some();
+            Ok(SystemProxyStatus {
+                supported: true,
+                enabled,
+                server,
+                observed: Some(ObservedSystemProxy::Macos(snapshot)),
+            })
         }
 
         #[cfg(target_os = "macos")]
@@ -512,6 +553,61 @@ mod macos {
             }
             if let Some(error) = first_error {
                 return Err(error).context("未能关闭全部 macOS 网络服务的系统代理");
+            }
+            Ok(())
+        }
+
+        pub(super) fn restore_original(&self, original: &MacOsOriginalProxy) -> Result<()> {
+            validate_macos_original(original)?;
+            let live_services = self.services()?;
+            let services_unchanged = live_services.len() == original.services.len()
+                && original
+                    .services
+                    .iter()
+                    .all(|saved| live_services.iter().any(|live| live == &saved.service));
+            if !services_unchanged {
+                bail!(
+                    "macOS 网络服务列表已变化，未恢复原配置且保留归属记录；请手动检查系统代理设置"
+                );
+            }
+            for service in &original.services {
+                if service.bypass_domains.is_empty() {
+                    self.run(&["-setproxybypassdomains", &service.service, "Empty"])?;
+                } else {
+                    let mut args = vec!["-setproxybypassdomains", service.service.as_str()];
+                    args.extend(service.bypass_domains.iter().map(String::as_str));
+                    self.run(&args)?;
+                }
+                self.restore_endpoint(&service.service, &service.web, false)?;
+                self.restore_endpoint(&service.service, &service.secure, true)?;
+            }
+            Ok(())
+        }
+
+        fn restore_endpoint(
+            &self,
+            service: &str,
+            endpoint: &MacOsProxyEndpoint,
+            secure: bool,
+        ) -> Result<()> {
+            let (set_command, state_command) = if secure {
+                ("-setsecurewebproxy", "-setsecurewebproxystate")
+            } else {
+                ("-setwebproxy", "-setwebproxystate")
+            };
+            if endpoint.enabled {
+                let server = endpoint
+                    .server
+                    .as_deref()
+                    .context("macOS 系统代理原配置缺少已启用端点服务器")?;
+                let port = endpoint
+                    .port
+                    .context("macOS 系统代理原配置缺少已启用端点端口")?
+                    .to_string();
+                self.run(&[set_command, service, server, &port])?;
+                self.run(&[state_command, service, "on"])?;
+            } else {
+                self.run(&[state_command, service, "off"])?;
             }
             Ok(())
         }
@@ -568,6 +664,7 @@ mod macos {
             return Ok(ProxyOutput {
                 enabled: false,
                 server: None,
+                port: None,
             });
         }
         let server = server.context("系统代理已启用但输出缺少 Server 字段")?;
@@ -577,8 +674,46 @@ mod macos {
         }
         Ok(ProxyOutput {
             enabled: true,
-            server: Some(display_server(&server, port)),
+            server: Some(server),
+            port: Some(port),
         })
+    }
+
+    fn parse_bypass_output(stdout: &str) -> Result<Vec<String>> {
+        let mut domains = Vec::new();
+        for line in stdout.lines() {
+            let domain = line.trim();
+            if domain.is_empty() {
+                continue;
+            }
+            if domain
+                .to_ascii_lowercase()
+                .starts_with("there aren't any bypass domains set on ")
+            {
+                if domains.is_empty() {
+                    return Ok(domains);
+                }
+                bail!("macOS 绕过列表输出同时包含提示和域名");
+            }
+            if domain.len() > 1024 || domain.chars().any(char::is_control) {
+                bail!("macOS 绕过列表输出包含无效域名");
+            }
+            domains.push(domain.to_string());
+            if domains.len() > 128 {
+                bail!("macOS 绕过列表超过 128 项");
+            }
+        }
+        Ok(domains)
+    }
+
+    impl ProxyOutput {
+        fn into_endpoint(self) -> MacOsProxyEndpoint {
+            MacOsProxyEndpoint {
+                enabled: self.enabled,
+                server: self.server,
+                port: self.port,
+            }
+        }
     }
 }
 
@@ -605,6 +740,16 @@ pub(super) fn native_enable(address: &str, bypass: &[String]) -> Result<()> {
 #[cfg(target_os = "macos")]
 pub(super) fn native_disable() -> Result<()> {
     macos::MacOsProxy::new(SystemCommandRunner).disable()
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn native_capture_original() -> Result<MacOsOriginalProxy> {
+    macos::MacOsProxy::new(SystemCommandRunner).capture_original()
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn native_restore_original(original: &MacOsOriginalProxy) -> Result<()> {
+    macos::MacOsProxy::new(SystemCommandRunner).restore_original(original)
 }
 
 #[cfg(target_os = "linux")]
@@ -692,6 +837,38 @@ mod tests {
             program.to_string(),
             args.iter().map(|arg| arg.to_string()).collect(),
         )
+    }
+
+    fn mac_proxy_output(enabled: bool, server: &str, port: u16) -> CommandOutput {
+        ok(&format!(
+            "Enabled: {}\nServer: {server}\nPort: {port}\nAuthenticated Proxy Enabled: 0\n",
+            if enabled { "Yes" } else { "No" }
+        ))
+    }
+
+    fn mac_service(
+        service: &str,
+        web: (bool, &str, u16),
+        secure: (bool, &str, u16),
+        bypass: &[&str],
+    ) -> MacOsServiceProxy {
+        let endpoint = |(enabled, server, port): (bool, &str, u16)| {
+            if enabled {
+                MacOsProxyEndpoint {
+                    enabled: true,
+                    server: Some(server.to_string()),
+                    port: Some(port),
+                }
+            } else {
+                MacOsProxyEndpoint::default()
+            }
+        };
+        MacOsServiceProxy {
+            service: service.to_string(),
+            web: endpoint(web),
+            secure: endpoint(secure),
+            bypass_domains: bypass.iter().map(|domain| (*domain).to_string()).collect(),
+        }
     }
 
     #[test]
@@ -996,16 +1173,41 @@ mod tests {
     }
 
     #[test]
-    fn macos_status_parses_enabled_proxy_and_disable_continues_after_failure() {
+    fn macos_status_exposes_complete_snapshot_and_disable_continues_after_failure() {
         let runner = FakeRunner::with(vec![
             ok("An asterisk (*) denotes that a network service is disabled.\nWi-Fi\nUSB LAN\n"),
-            ok("Enabled: No\nServer: \nPort: 0\nAuthenticated Proxy Enabled: 0\n"),
-            ok("Enabled: Yes\nServer: 127.0.0.1\nPort: 31181\nAuthenticated Proxy Enabled: 0\n"),
+            mac_proxy_output(false, "", 0),
+            mac_proxy_output(true, "127.0.0.1", 31181),
+            ok("There aren't any bypass domains set on Wi-Fi.\n"),
+            mac_proxy_output(true, "127.0.0.1", 31181),
+            mac_proxy_output(false, "", 0),
+            ok("localhost\n*.local\n"),
         ]);
         let proxy = macos::MacOsProxy::new(runner);
         let status = proxy.read_status().unwrap();
         assert!(status.supported && status.enabled);
         assert_eq!(status.server.as_deref(), Some("127.0.0.1:31181"));
+        assert_eq!(
+            status.observed,
+            Some(ObservedSystemProxy::Macos(MacOsOriginalProxy {
+                services: vec![
+                    mac_service("Wi-Fi", (false, "", 0), (true, "127.0.0.1", 31181), &[]),
+                    mac_service(
+                        "USB LAN",
+                        (true, "127.0.0.1", 31181),
+                        (false, "", 0),
+                        &["localhost", "*.local"]
+                    ),
+                ],
+            }))
+        );
+        let calls = proxy.runner.calls();
+        assert_eq!(calls.len(), 7);
+        assert_eq!(calls[0], call("networksetup", &["-listallnetworkservices"]));
+        assert_eq!(
+            calls[6],
+            call("networksetup", &["-getproxybypassdomains", "USB LAN"])
+        );
 
         let runner = FakeRunner::with(vec![
             ok("An asterisk (*) denotes that a network service is disabled.\nWi-Fi\nUSB LAN\n"),
@@ -1025,6 +1227,189 @@ mod tests {
                 .iter()
                 .any(|(_, args)| args.iter().any(|arg| arg == "USB LAN"))
         );
+    }
+
+    #[test]
+    fn macos_capture_reads_all_enabled_services_and_skips_disabled_ones() {
+        let runner = FakeRunner::with(vec![
+            ok(
+                "An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n*Thunderbolt Bridge\nUSB LAN\n",
+            ),
+            mac_proxy_output(true, "proxy.corp", 8080),
+            mac_proxy_output(false, "", 0),
+            ok("localhost\n*.local\n"),
+            mac_proxy_output(false, "", 0),
+            mac_proxy_output(true, "secure.corp", 8443),
+            ok("There aren't any bypass domains set on USB LAN.\n"),
+        ]);
+        let proxy = macos::MacOsProxy::new(runner);
+        let snapshot = proxy.capture_original().unwrap();
+        assert_eq!(
+            snapshot,
+            MacOsOriginalProxy {
+                services: vec![
+                    mac_service(
+                        "Wi-Fi",
+                        (true, "proxy.corp", 8080),
+                        (false, "", 0),
+                        &["localhost", "*.local"]
+                    ),
+                    mac_service(
+                        "USB LAN",
+                        (false, "", 0),
+                        (true, "secure.corp", 8443),
+                        &[]
+                    ),
+                ],
+            }
+        );
+        let calls = proxy.runner.calls();
+        assert_eq!(calls.len(), 7);
+        assert!(calls.iter().all(|(program, _)| program == "networksetup"));
+        assert!(calls.iter().all(|(_, args)| {
+            !args.iter().any(|argument| argument.contains("Thunderbolt"))
+        }));
+        assert_eq!(
+            calls[1],
+            call("networksetup", &["-getwebproxy", "Wi-Fi"])
+        );
+        assert_eq!(
+            calls[5],
+            call("networksetup", &["-getsecurewebproxy", "USB LAN"])
+        );
+        assert_eq!(
+            calls[6],
+            call("networksetup", &["-getproxybypassdomains", "USB LAN"])
+        );
+    }
+
+    #[test]
+    fn macos_restore_writes_saved_states_and_clears_empty_bypass() {
+        let original = MacOsOriginalProxy {
+            services: vec![
+                mac_service(
+                    "Wi-Fi",
+                    (true, "proxy.corp", 8080),
+                    (false, "", 0),
+                    &["localhost", "*.local"],
+                ),
+                mac_service(
+                    "USB LAN",
+                    (false, "", 0),
+                    (true, "secure.corp", 8443),
+                    &[],
+                ),
+            ],
+        };
+        let runner = FakeRunner::with(vec![
+            ok("An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n*Thunderbolt Bridge\nUSB LAN\n"),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+        ]);
+        let proxy = macos::MacOsProxy::new(runner);
+        proxy.restore_original(&original).unwrap();
+        let calls = proxy.runner.calls();
+        assert_eq!(calls.len(), 9);
+        assert_eq!(calls[0], call("networksetup", &["-listallnetworkservices"]));
+        assert_eq!(
+            calls[1],
+            call(
+                "networksetup",
+                &[
+                    "-setproxybypassdomains",
+                    "Wi-Fi",
+                    "localhost",
+                    "*.local"
+                ]
+            )
+        );
+        assert_eq!(
+            calls[2],
+            call("networksetup", &["-setwebproxy", "Wi-Fi", "proxy.corp", "8080"])
+        );
+        assert_eq!(
+            calls[3],
+            call("networksetup", &["-setwebproxystate", "Wi-Fi", "on"])
+        );
+        assert_eq!(
+            calls[4],
+            call("networksetup", &["-setsecurewebproxystate", "Wi-Fi", "off"])
+        );
+        assert_eq!(
+            calls[5],
+            call(
+                "networksetup",
+                &["-setproxybypassdomains", "USB LAN", "Empty"]
+            )
+        );
+        assert_eq!(
+            calls[6],
+            call("networksetup", &["-setwebproxystate", "USB LAN", "off"])
+        );
+        assert_eq!(
+            calls[7],
+            call(
+                "networksetup",
+                &["-setsecurewebproxy", "USB LAN", "secure.corp", "8443"]
+            )
+        );
+        assert_eq!(
+            calls[8],
+            call(
+                "networksetup",
+                &["-setsecurewebproxystate", "USB LAN", "on"]
+            )
+        );
+        assert!(calls.iter().all(|(program, _)| program == "networksetup"));
+    }
+
+    #[test]
+    fn macos_restore_refuses_service_changes_and_snapshot_validation_rejects_bad_fields() {
+        let original = MacOsOriginalProxy {
+            services: vec![mac_service(
+                "Wi-Fi",
+                (false, "", 0),
+                (false, "", 0),
+                &[],
+            )],
+        };
+        let runner = FakeRunner::with(vec![ok(
+            "An asterisk (*) denotes that a network service is disabled.\nWi-Fi\nUSB LAN\n",
+        )]);
+        let proxy = macos::MacOsProxy::new(runner);
+        let error = format!("{:#}", proxy.restore_original(&original).unwrap_err());
+        assert!(error.contains("网络服务列表已变化"));
+        assert_eq!(proxy.runner.calls().len(), 1);
+
+        let mut invalid = original.clone();
+        invalid.services[0].web = MacOsProxyEndpoint {
+            enabled: false,
+            server: Some("proxy.corp".into()),
+            port: Some(8080),
+        };
+        assert!(validate_macos_original(&invalid).is_err());
+        invalid.services[0].web = MacOsProxyEndpoint {
+            enabled: true,
+            server: Some("proxy.corp".into()),
+            port: Some(0),
+        };
+        assert!(validate_macos_original(&invalid).is_err());
+        invalid.services[0].web = MacOsProxyEndpoint {
+            enabled: true,
+            server: Some("proxy.corp".into()),
+            port: Some(8080),
+        };
+        invalid.services[0].bypass_domains = vec!["*.local".into(); 129];
+        assert!(validate_macos_original(&invalid).is_err());
+        assert!(parse_bypass_output("ok\n").is_ok());
+        assert!(parse_bypass_output("ok\0bad\n").is_err());
+        assert!(parse_bypass_output(&format!("{}\n", "a".repeat(1025))).is_err());
     }
 
     #[test]

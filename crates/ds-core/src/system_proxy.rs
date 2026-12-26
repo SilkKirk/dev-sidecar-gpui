@@ -47,6 +47,7 @@ pub struct WindowsObservedProxy {
 pub enum ObservedSystemProxy {
     Windows(WindowsObservedProxy),
     Gnome(GnomeOriginalProxy),
+    Macos(MacOsOriginalProxy),
 }
 
 /// GNOME per-user proxy settings that the Linux backend overwrites.
@@ -61,9 +62,40 @@ pub struct GnomeOriginalProxy {
     pub ignore_hosts: Vec<String>,
 }
 
+/// Complete effective proxy configuration for every enabled macOS network
+/// service. Disabled services (marked with `*` by `networksetup`) are omitted
+/// and never modified.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MacOsOriginalProxy {
+    pub services: Vec<MacOsServiceProxy>,
+}
+
+/// Per-service HTTP/HTTPS proxy state and shared bypass domains.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MacOsServiceProxy {
+    pub service: String,
+    pub web: MacOsProxyEndpoint,
+    pub secure: MacOsProxyEndpoint,
+    pub bypass_domains: Vec<String>,
+}
+
+/// Effective state reported by `networksetup -getwebproxy` or
+/// `-getsecurewebproxy`. Disabled proxies omit their inactive endpoint.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MacOsProxyEndpoint {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+}
+
 /// Original current-user proxy values captured before this application changes
 /// them. Windows uses the `proxy_*` fields (`None` means the registry value was
-/// absent); Linux uses `gnome`. macOS snapshots are not captured yet.
+/// absent); Linux uses `gnome`; macOS uses `macos`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct OriginalSystemProxy {
@@ -75,6 +107,8 @@ pub struct OriginalSystemProxy {
     pub proxy_override: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gnome: Option<GnomeOriginalProxy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos: Option<MacOsOriginalProxy>,
 }
 
 /// Validate and split the configured listen endpoint into a bare host and port.
@@ -145,6 +179,78 @@ pub(crate) fn validate_bypass(bypass: &[String]) -> Result<Vec<String>> {
         }
     }
     Ok(values)
+}
+
+/// Validate a macOS per-service snapshot before it is persisted, restored, or
+/// compared with a live observation. Only enabled services from
+/// `networksetup -listallnetworkservices` are represented.
+pub(crate) fn validate_macos_original(original: &MacOsOriginalProxy) -> Result<()> {
+    if original.services.is_empty() || original.services.len() > 64 {
+        bail!("macOS 系统代理原配置必须包含 1..=64 个启用网络服务");
+    }
+    for (index, service) in original.services.iter().enumerate() {
+        if service.service.is_empty()
+            || service.service.len() > 1024
+            || service.service.trim() != service.service
+            || service.service.starts_with('*')
+            || service
+                .service
+                .chars()
+                .any(|character| character.is_control())
+        {
+            bail!("macOS 系统代理原配置中的网络服务名称无效");
+        }
+        if original.services[..index]
+            .iter()
+            .any(|previous| previous.service == service.service)
+        {
+            bail!("macOS 系统代理原配置包含重复的网络服务");
+        }
+        validate_macos_endpoint(&service.web, "HTTP")?;
+        validate_macos_endpoint(&service.secure, "HTTPS")?;
+        if service.bypass_domains.len() > 128 {
+            bail!("macOS 系统代理原配置的绕过列表最多 128 项");
+        }
+        for domain in &service.bypass_domains {
+            if domain.is_empty()
+                || domain.len() > 1024
+                || domain.trim() != domain
+                || domain.chars().any(|character| character.is_control())
+            {
+                bail!("macOS 系统代理原配置的绕过项无效");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_macos_endpoint(endpoint: &MacOsProxyEndpoint, label: &str) -> Result<()> {
+    if !endpoint.enabled {
+        if endpoint.server.is_some() || endpoint.port.is_some() {
+            bail!("macOS 已禁用 {label} 代理不能包含活动端点");
+        }
+        return Ok(());
+    }
+    let server = endpoint
+        .server
+        .as_deref()
+        .context(format!("macOS 已启用 {label} 代理缺少服务器"))?;
+    let port = endpoint
+        .port
+        .context(format!("macOS 已启用 {label} 代理缺少端口"))?;
+    if port == 0 {
+        bail!("macOS 已启用 {label} 代理的端口不能为 0");
+    }
+    proxy_host_port(&format_macos_endpoint(server, port))?;
+    Ok(())
+}
+
+pub(crate) fn format_macos_endpoint(server: &str, port: u16) -> String {
+    if server.contains(':') {
+        format!("[{server}]:{port}")
+    } else {
+        format!("{server}:{port}")
+    }
 }
 
 pub fn is_supported() -> bool {
@@ -273,6 +379,7 @@ mod platform {
             proxy_server,
             proxy_override,
             gnome: None,
+            macos: None,
         }))
     }
 
@@ -359,7 +466,16 @@ mod platform {
         }))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    pub(super) fn capture_original() -> Result<Option<OriginalSystemProxy>> {
+        let macos = super::portable::native_capture_original()?;
+        Ok(Some(OriginalSystemProxy {
+            macos: Some(macos),
+            ..Default::default()
+        }))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     pub(super) fn capture_original() -> Result<Option<OriginalSystemProxy>> {
         Ok(None)
     }
@@ -372,7 +488,15 @@ mod platform {
         super::portable::native_restore_original(gnome)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    pub(super) fn restore_original(original: &OriginalSystemProxy) -> Result<()> {
+        let Some(macos) = &original.macos else {
+            anyhow::bail!("macOS 原配置快照缺失或不完整，未恢复系统代理；请手动检查系统代理设置");
+        };
+        super::portable::native_restore_original(macos)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     pub(super) fn restore_original(_original: &OriginalSystemProxy) -> Result<()> {
         anyhow::bail!("当前平台暂不支持恢复系统代理原配置，请手动检查系统代理设置")
     }

@@ -14,8 +14,9 @@ use std::{
 };
 
 use super::{
-    GnomeOriginalProxy, ObservedSystemProxy, OriginalSystemProxy, SystemProxyStatus,
-    WindowsObservedProxy, disable, enable, proxy_host_port, status, validate_bypass,
+    GnomeOriginalProxy, MacOsOriginalProxy, MacOsProxyEndpoint, MacOsServiceProxy,
+    ObservedSystemProxy, OriginalSystemProxy, SystemProxyStatus, WindowsObservedProxy, disable,
+    enable, proxy_host_port, status, validate_bypass, validate_macos_original,
 };
 
 const OWNERSHIP_VERSION: u32 = 3;
@@ -98,6 +99,9 @@ fn validate_original(original: &OriginalSystemProxy) -> Result<()> {
             bail!("系统代理原配置快照中的 GNOME 绕过列表过长");
         }
     }
+    if let Some(macos) = &original.macos {
+        validate_macos_original(macos)?;
+    }
     Ok(())
 }
 
@@ -119,6 +123,9 @@ fn validate_observed(observed: &ObservedSystemProxy) -> Result<()> {
                 ..Default::default()
             })
             .context("系统代理应用后观察快照中的 GNOME 字段无效")?;
+        }
+        ObservedSystemProxy::Macos(macos) => {
+            validate_macos_original(macos).context("系统代理应用后观察快照中的 macOS 字段无效")?;
         }
     }
     Ok(())
@@ -277,6 +284,36 @@ fn expected_applied_observation(
             https_port: port,
             ignore_hosts,
         })));
+    }
+    if let Some(macos) = &original.macos {
+        validate_macos_original(macos)?;
+        let (host, port) = proxy_host_port(address)?;
+        let bypass = validate_bypass(bypass)?;
+        let mut services = Vec::with_capacity(macos.services.len());
+        for service in &macos.services {
+            let bypass_domains = if bypass.is_empty() {
+                service.bypass_domains.clone()
+            } else {
+                bypass.clone()
+            };
+            services.push(MacOsServiceProxy {
+                service: service.service.clone(),
+                web: MacOsProxyEndpoint {
+                    enabled: true,
+                    server: Some(host.clone()),
+                    port: Some(port),
+                },
+                secure: MacOsProxyEndpoint {
+                    enabled: true,
+                    server: Some(host.clone()),
+                    port: Some(port),
+                },
+                bypass_domains,
+            });
+        }
+        let applied = MacOsOriginalProxy { services };
+        validate_macos_original(&applied)?;
+        return Ok(Some(ObservedSystemProxy::Macos(applied)));
     }
     let bypass = validate_bypass(bypass)?;
     Ok(Some(ObservedSystemProxy::Windows(WindowsObservedProxy {
@@ -604,6 +641,7 @@ mod tests {
             proxy_server: Some("10.0.0.1:8080".into()),
             proxy_override: Some("localhost;*.local".into()),
             gnome: None,
+            macos: None,
         };
         let restored = RefCell::new(None);
         enable_with_snapshot_backend(
@@ -697,6 +735,127 @@ mod tests {
     }
 
     #[test]
+    fn macos_original_snapshot_round_trips_and_complete_fields_guard_restore() {
+        let home = temp_home();
+        let endpoint = "127.0.0.1:31181";
+        let endpoint_state = |server: &str, port: u16| MacOsProxyEndpoint {
+            enabled: true,
+            server: Some(server.to_string()),
+            port: Some(port),
+        };
+        let original = OriginalSystemProxy {
+            macos: Some(MacOsOriginalProxy {
+                services: vec![
+                    MacOsServiceProxy {
+                        service: "Wi-Fi".into(),
+                        web: endpoint_state("proxy.corp", 8080),
+                        secure: MacOsProxyEndpoint::default(),
+                        bypass_domains: vec!["localhost".into()],
+                    },
+                    MacOsServiceProxy {
+                        service: "USB LAN".into(),
+                        web: MacOsProxyEndpoint::default(),
+                        secure: endpoint_state("secure.corp", 8443),
+                        bypass_domains: Vec::new(),
+                    },
+                ],
+            }),
+            ..Default::default()
+        };
+        let applied = expected_applied_observation(endpoint, &[], Some(&original))
+            .unwrap()
+            .unwrap();
+        let ObservedSystemProxy::Macos(applied_snapshot) = &applied else {
+            panic!("expected macOS complete applied snapshot");
+        };
+        assert!(applied_snapshot.services.iter().all(|service| {
+            service.web == endpoint_state("127.0.0.1", 31181)
+                && service.secure == endpoint_state("127.0.0.1", 31181)
+        }));
+        assert_eq!(applied_snapshot.services[0].bypass_domains, ["localhost"]);
+        assert!(applied_snapshot.services[1].bypass_domains.is_empty());
+
+        let replaced = expected_applied_observation(
+            endpoint,
+            &[" localhost ".into(), "".into(), "*.local".into()],
+            Some(&original),
+        )
+        .unwrap()
+        .unwrap();
+        let ObservedSystemProxy::Macos(replaced_snapshot) = &replaced else {
+            panic!("expected macOS bypass replacement snapshot");
+        };
+        assert!(
+            replaced_snapshot
+                .services
+                .iter()
+                .all(|service| service.bypass_domains == ["localhost", "*.local"])
+        );
+
+        enable_with_applied_backend(
+            &home,
+            endpoint,
+            &[],
+            Some(original.clone()),
+            Some(applied.clone()),
+            |_, _| Ok(()),
+            |_| Ok(()),
+            || panic!("status must not run on successful enable"),
+        )
+        .unwrap();
+        let record = load_ownership(&home).unwrap().unwrap();
+        assert_eq!(record.original.as_ref(), Some(&original));
+        assert_eq!(record.applied, Some(applied.clone()));
+        let matching = SystemProxyStatus {
+            supported: true,
+            enabled: true,
+            server: Some(endpoint.into()),
+            observed: Some(applied.clone()),
+        };
+        assert!(ownership_matches(&matching, &record));
+
+        let ObservedSystemProxy::Macos(mut changed) = applied.clone() else {
+            panic!("expected macOS snapshot");
+        };
+        changed.services[1].bypass_domains.push("*.external".into());
+        let changed_bypass = SystemProxyStatus {
+            observed: Some(ObservedSystemProxy::Macos(changed)),
+            ..matching.clone()
+        };
+        assert!(!ownership_matches(&changed_bypass, &record));
+        let ObservedSystemProxy::Macos(mut partial) = applied.clone() else {
+            panic!("expected macOS snapshot");
+        };
+        partial.services[0].secure = MacOsProxyEndpoint::default();
+        let partial_status = SystemProxyStatus {
+            observed: Some(ObservedSystemProxy::Macos(partial)),
+            ..matching.clone()
+        };
+        assert!(!ownership_matches(&partial_status, &record));
+
+        let restored = RefCell::new(None);
+        disable_with_backend(
+            &home,
+            || panic!("disable must not run when a macOS snapshot exists"),
+            |value| {
+                restored.borrow_mut().replace(value.clone());
+                Ok(())
+            },
+            || Ok(matching.clone()),
+        )
+        .unwrap();
+        assert_eq!(restored.borrow().as_ref(), Some(&original));
+        assert_eq!(load_ownership(&home).unwrap(), None);
+
+        let mut invalid = original;
+        if let Some(macos) = invalid.macos.as_mut() {
+            macos.services[0].bypass_domains = vec!["bad\nvalue".into()];
+        }
+        assert!(SystemProxyOwnership::with_original(endpoint, Some(invalid)).is_err());
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
     fn gnome_original_snapshot_rejects_invalid_mode_and_oversized_list_on_load() {
         let home = temp_home();
         let invalid = OriginalSystemProxy {
@@ -727,6 +886,7 @@ mod tests {
             proxy_server: None,
             proxy_override: Some("localhost".into()),
             gnome: None,
+            macos: None,
         };
         let restored = RefCell::new(None);
         let result = enable_with_snapshot_backend(
@@ -768,6 +928,7 @@ mod tests {
             proxy_server: Some("10.0.0.1:8080".into()),
             proxy_override: None,
             gnome: None,
+            macos: None,
         };
         enable_with_snapshot_backend(
             &home,
@@ -854,6 +1015,7 @@ mod tests {
             proxy_server: Some("10.0.0.1:8080".into()),
             proxy_override: None,
             gnome: None,
+            macos: None,
         };
         let existing =
             SystemProxyOwnership::with_original("127.0.0.1:31181", Some(original.clone())).unwrap();
