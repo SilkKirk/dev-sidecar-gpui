@@ -334,3 +334,12 @@
 - 更新既有 GNOME 状态测试为非 manual 提供完整六字段并断言完整观察；新增 1 项测试覆盖 `none`/`auto` 完整观察、禁用投影、读取顺序，以及非 manual 模式下 HTTPS 端口畸形仍返回错误而非静默禁用。
 - 分支提交 `87e8aa86c99147adfb7033982e2cfb7327420901` 的 run [`51932236809`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51932236809) **全绿**：Windows `ds-core` **288 passed**（新增 1 项；其他目标 0 项），Ubuntu portable core **290 passed**（新增 1 项）；release、PE GUI 子系统/图标/版本资源校验与上传成功。`formatted-source`（Artifact ID `17906400881`）与本地源码 0 差异，`cargo-lock`（`17906057732`）与仓库一致。下载 Windows 产物静态核验：`19,548,160` 字节、PE 魔数 `4D 5A`、SHA-256 `AF88E36878C3A0E05371E732EB382A345C0B75983D20846EE2D8EDB9232B2C85`，未在本机运行。
 - AGENTS、README、CONFIGURATION、SECURITY、MIGRATION、FUP 与方案状态同步非 manual 完整观察与禁用投影边界；历史增量记录不回写。边界：仅 fake runner/纯状态测试，真实 GNOME `gsettings` 非 manual 读取、权限/输出、GUI 提示与服务生效仍未实机验证；持久补偿/逐项事务回滚、命令异步化/整次取消与共享预算仍未实现。本增量在 `v0.7.1` 正式发布之后合并，不包含在现有 `v0.7.1` 附件中。
+
+## 31. 2026-12-26 W11 增量：Yarn Classic 用户级代理配置（v0.7.1 后，未发布）
+
+- PR [#90](https://github.com/SilkKirk/dev-sidecar-gpui/pull/90) 新增 `Tool::YarnClassic`（状态 key `yarn-classic`）与用户级 `~/.yarnrc` 路径，接入现有代理应用/恢复/清理、只读检查、v1/v2 快照读取、私有原子意图、`.operations.lock` 跨进程锁、目标原子替换和崩溃恢复事务；状态文件为 `toolchain/yarn-classic.json`。
+- 新增独立的 `set_yarnrc_proxy`/`set_yarnrc_values`/`yarnrc_quoted`：只规整 Yarn Classic `proxy` 与 `https-proxy`（含 `key=value` 变体）为 `key "value"` 规范行，保留注释、其他键、行尾与换行风格，后置重复受管键被移除；不套用 npm 的 `.npmrc` 文件规则，也不读写 Yarn Berry `.yarnrc.yml`。
+- Yarn Classic 当前只管理本地代理：拒绝 `set_package_source` 与包源环境片段，`observed_source` 返回 `None`，不写 `registry`、不适用于 Yarn Berry。UI 新增“Yarn Classic”卡片，显示 `~/.yarnrc`、受管键与 Classic 边界。
+- 新增 3 项临时路径测试：`.yarnrc` 保留注释/其他项/CRLF、规整重复代理键并精确恢复；拒绝包源/环境片段、外部修改后 restore/clear 拒绝覆盖并保留修改与快照；目标写入后注入崩溃，进入 `recover_pending` 后达到 Applied，再 `clear_proxy` 还原首次原文并删除快照。
+- 分支提交 `64c16a54c24e7954ab8fedd71782da6f8d1e576c` 的 run [`51934157921`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51934157921) **全绿**：Windows `ds-core` **291 passed**（新增 3 项；其他目标 0 项），Ubuntu portable core **293 passed**（新增 3 项）；release、PE GUI 子系统/图标/版本资源校验与上传成功。`formatted-source`（Artifact ID `17907245315`）仅 `toolchain.rs` 有 rustfmt 差异，已回写；`cargo-lock`（`17906781991`）与仓库一致。下载 Windows 产物静态核验：`19,607,040` 字节、PE 魔数 `4D 5A`、SHA-256 `FAD014CAA74FC18193A6E57ED5E7872876AF0B95107A4092B889E22248A04E34`，未在本机运行。
+- AGENTS、README、CONFIGURATION、SECURITY、MIGRATION、FUP 与方案状态同步 Yarn Classic 文件格式、代理键、快照/崩溃恢复、拒绝包源与 Berry 边界；历史记录不回写。边界：未运行真实 Yarn 1.x CLI 或验证其配置解析/网络生效，未在目标平台验证 GUI/文件权限；Yarn Berry、Yarn 包源、更多 npm/pip 预设与 Git 按 URL 的主机/域级 no-proxy 仍未实现。本增量在 `v0.7.1` 之后合并，不包含在现有 `v0.7.1` 附件中。
