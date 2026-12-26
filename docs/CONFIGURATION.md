@@ -206,15 +206,15 @@
 
 ## 开发工具代理与包源配置
 
-“开发工具”页管理 Git、npm、pip、Yarn Classic、Yarn Berry 的**用户级配置**，分为两组显式按钮：一是在代理运行中将工具指向本地代理；二是为 npm / pip 切换 HTTPS 包源预设（两种 Yarn 当前仅管理代理）。启动代理不会自动写配置，只有点击对应按钮才写入；操作会保存原文快照。停止代理或退出应用只自动清除本地代理键，显式应用的包源作为持久设置保留，直到点击“恢复应用前配置”才整体还原原文。
+“开发工具”页管理 Git、npm、pip、Yarn Classic、Yarn Berry 的**用户级配置**，分为两组显式按钮：一是在代理运行中将工具指向本地代理；二是为 npm / pip / Yarn Classic / Yarn Berry 切换 HTTPS 包源预设。启动代理不会自动写配置，只有点击对应按钮才写入；操作会保存原文快照。停止代理或退出应用只自动清除本地代理键，显式应用的包源作为持久设置保留，直到点击“恢复应用前配置”才整体还原原文。
 
 | 工具 | 用户级配置文件 | 代理键 | 可选包源键 | 说明 |
 |---|---|---|---|---|
 | Git | Windows `%USERPROFILE%\.gitconfig`；其他平台 `~/.gitconfig` | `http.proxy`、`https.proxy` | 不支持 | 通过参数数组调用 `git config --file`，需要 `git` 命令在 PATH 中；保留其他 Git 配置，不修改 `http.sslVerify` |
 | npm | Windows `%USERPROFILE%\.npmrc`；其他平台 `~/.npmrc` | `proxy`、`https-proxy` | `registry`（预设按钮） | 直接编辑文本，保留其他键、注释与既有换行风格；不修改 `strict-ssl`、`cafile` 或其他 `@scope:registry` |
 | pip | Windows `%APPDATA%\pip\pip.ini`；其他平台 `$XDG_CONFIG_HOME/pip/pip.conf` 或 `~/.config/pip/pip.conf` | `[global]` 段的 `proxy` | `[global]` 段的 `index-url`（预设按钮） | 直接编辑文本，保留其他段与键；不修改 `trusted-host`、`extra-index-url` |
-| Yarn 1.x Classic | Windows `%USERPROFILE%\.yarnrc`；其他平台 `~/.yarnrc` | `proxy`、`https-proxy` | 不支持 | 按 Classic 的 `key "value"` 语法直接编辑文本，保留注释、其他配置项与既有换行；不适用于 Yarn Berry `.yarnrc.yml`，不写 `registry`，不关闭或修改 TLS 校验 |
-| Yarn 2+ Berry | Windows `%USERPROFILE%\.yarnrc.yml`；其他平台 `~/.yarnrc.yml` | 顶层 `httpProxy`、`httpsProxy` | 不支持 | 按顶层 YAML 映射直接编辑，仅匹配零缩进受管键/带引号键并保留嵌套 `networkSettings`、注释、其他配置与换行；不修改项目级 `.yarnrc.yml`（项目或更近层 rc 可能覆盖用户级设置），不写 `npmRegistryServer`，不关闭或修改 TLS 校验 |
+| Yarn 1.x Classic | Windows `%USERPROFILE%\.yarnrc`；其他平台 `~/.yarnrc` | `proxy`、`https-proxy` | `registry`（复用 npm 预设） | 按 Classic 的 `key "value"` 语法直接编辑文本，保留注释、其他配置项与既有换行；不适用于 Yarn Berry `.yarnrc.yml`，不写其他 Yarn 键，不关闭或修改 TLS 校验 |
+| Yarn 2+ Berry | Windows `%USERPROFILE%\.yarnrc.yml`；其他平台 `~/.yarnrc.yml` | 顶层 `httpProxy`、`httpsProxy` | 顶层 `npmRegistryServer`（复用 npm 预设） | 按顶层 YAML 映射直接编辑，仅匹配零缩进受管键/带引号键并保留嵌套 `networkSettings`、注释、其他配置与换行；不修改项目级 `.yarnrc.yml`（项目或更近层 rc 可能覆盖用户级设置），不写其他 Berry 键，不关闭或修改 TLS 校验 |
 
 代理写入的值为 `http://<server.client_address>`，默认是 `http://127.0.0.1:31181`；只接受不含凭据、路径、查询串和片段的 HTTP 地址。应用不会修改系统环境变量（如 `HTTP_PROXY`、`NPM_CONFIG_REGISTRY`、`NODE_EXTRA_CA_CERTS`）、Windows 注册表、项目级配置或任何工具信任库。上表是默认路径：当前不跟随 `GIT_CONFIG_GLOBAL`、`NPM_CONFIG_USERCONFIG`、`PIP_CONFIG_FILE` 等覆盖变量；pip 在非 Windows 上读取 `XDG_CONFIG_HOME`。Yarn Classic 集成不读取项目目录 `.yarnrc`；Yarn Berry 集成只写用户主目录 `.yarnrc.yml`，不读取或修改项目级/子目录 `.yarnrc.yml`，这些更近层配置可能覆盖该代理设置，需由用户自行检查。
 
@@ -232,24 +232,24 @@
 | pip | `腾讯云 PyPI 镜像` | `https://mirrors.cloud.tencent.com/pypi/simple/` |
 | pip | `华为云 PyPI 镜像` | `https://repo.huaweicloud.com/repository/pypi/simple/` |
 
-以上预设表由 `ds-core::package_source_presets` 统一提供，UI 不再另维护副本；core 测试逐条校验预设 URL 通过 HTTPS/无凭据/无查询串校验、标签/slug/URL 唯一且可生成 PowerShell/cmd/POSIX 临时片段。预设只表示静态地址选择，不代表本应用对镜像当前可用性、内容完整性或长期存续作保证。
+以上预设表由 `ds-core::package_source_presets` 统一提供，UI 不再另维护副本；Yarn Classic/Berry 复用 npm 同一 HTTPS 预设表并分别写入 `registry`/`npmRegistryServer`；core 测试逐条校验预设 URL 通过 HTTPS/无凭据/无查询串校验、标签/slug/URL 唯一且可生成 PowerShell/cmd/POSIX 临时片段（片段入口仍仅 npm/pip）。预设只表示静态地址选择，不代表本应用对镜像当前可用性、内容完整性或长期存续作保证。
 
-包源只接受 HTTPS URL，拒绝内嵌凭据、查询串、片段、空白或控制字符。npm 只编辑默认 `registry` 键，已有 `@scope:registry` 更具体范围仍可能优先；pip 只编辑 `[global] index-url`，保留的 `extra-index-url`/`trusted-host` 仍会生效。预设不会清理这些其他自定义源，切换前应自行审计。包源切换不要求本地代理已启动；它和代理配置共用同一快照。包源不会随代理停止或应用退出自动撤销。
+包源只接受 HTTPS URL，拒绝内嵌凭据、查询串、片段、空白或控制字符。npm 只编辑默认 `registry` 键，已有 `@scope:registry` 更具体范围仍可能优先；pip 只编辑 `[global] index-url`，保留的 `extra-index-url`/`trusted-host` 仍会生效；Yarn Classic 只编辑 `registry`（复用 npm 预设），Yarn Berry 只编辑顶层 `npmRegistryServer`（复用 npm 预设，项目级 `.yarnrc.yml` 仍可能覆盖）。预设不会清理这些其他自定义源，切换前应自行审计。包源切换不要求本地代理已启动；它和代理配置共用同一快照。包源不会随代理停止或应用退出自动撤销。
 
-**当前包源只读观察**：工具卡片除显示本应用写入的 `applied_source` 外，还会从当前实际配置文件读取 `observed_source`，以便区分快照状态与文件现有内容。npm 取首个非注释的 `registry = ...`（允许引号和键两侧空白）；不把 `@scope:registry` 当默认源。pip 取 `[global]` 段的首个 `index-url` 或 `index_url`（兼容常见的 `=`/`:` 分隔）。只展示可解析的 HTTP(S) 绝对 URL 的 scheme、主机、显式端口和路径；若原值含内嵌用户名/密码、查询串或片段，这些部分一律不显示，并以“（已隐藏凭据/参数）”标记。非 HTTP(S)、环境变量占位、带空白/控制字符或无法解析的值不展示，不输出原值。观察不修改文件、不联网、不写日志，也不把已有 HTTP 自定义源当作本应用的 HTTPS 预设；`observed_source` 可能在未应用或外部修改状态存在，其值与 `applied_source` 不同时卡片会单独显示。Yarn Classic 与 Yarn Berry 当前不管理包源，其 `observed_source` 为 `None`。
+**当前包源只读观察**：工具卡片除显示本应用写入的 `applied_source` 外，还会从当前实际配置文件读取 `observed_source`，以便区分快照状态与文件现有内容。npm 取首个非注释的 `registry = ...`（允许引号和键两侧空白）；不把 `@scope:registry` 当默认源。pip 取 `[global]` 段的首个 `index-url` 或 `index_url`（兼容常见的 `=`/`:` 分隔）；Yarn Classic 取首个非注释 `registry`（支持 `key "value"` 与 `key=value`），Yarn Berry 取零缩进顶层 `npmRegistryServer` 的引号/普通标量值（不匹配嵌套键）。只展示可解析的 HTTP(S) 绝对 URL 的 scheme、主机、显式端口和路径；若原值含内嵌用户名/密码、查询串或片段，这些部分一律不显示，并以“（已隐藏凭据/参数）”标记。非 HTTP(S)、环境变量占位、带空白/控制字符或无法解析的值不展示，不输出原值。观察不修改文件、不联网、不写日志，也不把已有 HTTP 自定义源当作本应用的 HTTPS 预设；`observed_source` 可能在未应用或外部修改状态存在，其值与 `applied_source` 不同时卡片会单独显示。Yarn Classic 与 Yarn Berry 也支持显式包源并复用 npm 预设；其 `observed_source` 只经统一脱敏函数展示，不生成包源环境变量片段。
 
 **临时包源环境片段（只复制，不自动设置环境变量）**：npm/pip 工具卡片会在状态为“已应用”且存在 `applied_source` 时，或未应用但当前配置中识别到内置预设/没有自定义源时，显示对应 PowerShell、cmd 与 POSIX shell 临时片段及复制按钮；`applied_source` 缺失时使用官方默认源。npm 片段只设置 `NPM_CONFIG_REGISTRY`，pip 只设置 `PIP_INDEX_URL`，不包含代理变量。PowerShell 形式为 `$env:VAR = '...'`，cmd 形式为 `set "VAR=..."`，POSIX shell（sh/bash/zsh 等）形式为 `export VAR='...'`，单引号值按 `'` → `'\''` 转义（当前 ASCII 白名单本身拒绝引号，转义作为纵深防御）；对应复制按钮稳定 id 为 `toolchain-env-powershell-<tool>`、`toolchain-env-cmd-<tool>`、`toolchain-env-posix-<tool>`。生成前复用包源 HTTPS、无内嵌凭据、无查询串/片段的校验，并额外只允许 ASCII 安全字符 `[A-Za-z0-9:/._~+-]`、长度不超过 2048。按钮只把文本写入剪贴板并提示“仅当前 shell 生效”；应用不执行片段、不写脚本、不设置用户/系统环境变量、不写注册表，关闭该 shell 后临时变量自然失效。配置被外部修改（Modified）、状态异常或 `observed_source` 是无法识别的自定义源时不生成片段，避免导出错误地址。该安全导出不等同于持久环境变量自动化，也不替代工具配置文件与快照。
 
 行为与边界：
 
-- **首次操作**保存目标文件的完整原文（文件原本不存在则记为“不存在”），再写入代理键或包源键。之后可在任意顺序更新代理或切换 npm/pip 包源：写入当前设置时保留另一组及其他键，仅当文件仍等于上次写入的内容或已经回到原文才允许；原始快照始终保持第一次操作前的状态。重复的受管键会规整为一个，例如 npm `registry` 或 pip `[global]` 的 `index-url`/`proxy`；Yarn Classic 将 `proxy`/`https-proxy` 的首个非注释 `key "value"` 或 `key=value` 规范化为带引号的单条 `key "value"` 行并移除后置重复项，其他 Yarn 配置与注释原样保留。Yarn Classic 当前仅支持代理，拒绝包源入口与包源环境片段；Yarn Berry 只匹配顶层零缩进的 `httpProxy`/`httpsProxy`（含引号键）并写为 `key: "value"`，保留缩进嵌套设置、注释、文档标记与其他 YAML 行，规整重复顶层键，始终拒绝包源入口与包源环境片段。
+- **首次操作**保存目标文件的完整原文（文件原本不存在则记为“不存在”），再写入代理键或包源键。之后可在任意顺序更新代理或切换 npm/pip/Yarn Classic/Yarn Berry 包源：写入当前设置时保留另一组及其他键，仅当文件仍等于上次写入的内容或已经回到原文才允许；原始快照始终保持第一次操作前的状态。重复的受管键会规整为一个，例如 npm `registry` 或 pip `[global]` 的 `index-url`/`proxy`；Yarn Classic 将 `proxy`/`https-proxy` 与显式包源 `registry` 的首个非注释 `key "value"` 或 `key=value` 规范化为带引号的单条 `key "value"` 行并移除后置重复项，其他 Yarn 配置与注释原样保留；Yarn Berry 只匹配顶层零缩进的 `httpProxy`/`httpsProxy` 与显式包源 `npmRegistryServer`（含引号键）并写为 `key: "value"`，保留缩进嵌套设置、注释、文档标记与其他 YAML 行，规整重复顶层键。两种 Yarn 当前均支持包源与只读脱敏观察，但仍拒绝包源环境变量片段。
 - **崩溃事务与恢复**：每次写入目标前，先在 `<数据目录>/toolchain/<tool>.intent.json` 保存私有原子意图记录，包含操作前目标内容、首次原文基线、预期新内容哈希、下一快照字段与 `prepared`/`target_written` 阶段；目标文本先写入同目录唯一临时文件并同步，再原子替换目标（保留既有权限并跟随已有符号链接），Git 也先在临时副本生成结果；快照提交或清理完成后才删除意图。应用启动以及每次 apply/restore/clear 在进程内与跨进程锁下先恢复遗留意图：目标哈希等于预期则补齐或清理快照，等于操作前内容则只删除意图，其他内容视为外部冲突，原样保留目标、快照和意图证据并报错，后续写入被阻断直到人工处理；`inspect` 保持只读，检测到待完成或损坏意图时显示 Invalid。同步错误会尝试回滚目标并删除意图，回滚失败保留证据供下次恢复。该保证覆盖协作实例的锁与普通崩溃窗口，不等同于断电/硬件损坏下绝对持久性，也不防止其他工具同时写同一配置；目标文件权限沿用原值，不修改其 ACL。
 
 - **手动恢复**仅在当前文件仍等于本应用写入的完整内容时写回原文；如果原文是“文件不存在”，则删除由本应用创建的文件。它总是还原第一份原文，包括撤销已应用的包源。若文件在应用后被外部编辑，状态会显示“配置已被外部修改”，恢复、重新应用代理和切换包源都会拒绝覆盖并提示检查。要恢复之前手工自定义的源，使用“恢复应用前配置”；单独点官方源只会写入官方 URL，不等同于恢复原文件。
 - **自动清理代理**在正常停止代理或退出应用时只调用 `clear_proxy`：若同时有已应用包源，从首次原文重新生成“仅含包源受管键”的配置，移除本应用写入的本地代理键并保留包源及原快照，状态仍为“已应用”但 `applied_proxy` 为空、`applied_source` 有值；若没有包源，则还原首次原文并删除快照。仅包源已应用时清理代理是无操作，不会撤销包源。文件被外部修改时只报告并保留原文件，不自动覆盖；之后可在界面手动恢复或清理。进程异常退出可能留下本地代理键（包源本来就是持久设置）；重新打开应用后在“开发工具”页清除代理或手动移除对应键。
 - 快照位于本应用数据目录的 `toolchain/`（受 `DEVSIDECAR_HOME` 控制），不会写入项目目录。旧版 v1 仅含 `proxy_url` 的代理快照可被读取并自动按 v2 写回；v2 记录代理 URL 与/或包源 URL。快照包含应用前配置的原文，可能含有原本就存在的带凭据代理地址或自定义源，应按本机私密数据处理。应用/恢复/清理代理在完整读-检查-写事务期间持有 `toolchain/.operations.lock` 跨进程文件锁（协作的本应用实例间串行）；快照、CA 材料、应用配置/备份和归属记录使用共享私有原子写入器：同目录唯一临时文件、Unix 创建时即 0600、Windows 在写敏感内容前设置仅保留当前对象所有者与 LocalSystem 的受保护 DACL、`sync_all` 后替换，失败清理临时文件并保留旧版。目录同步在支持的 Unix 上尽力而为；目标 Git/npm/pip/Yarn Classic/Yarn Berry 配置文件不是本应用私有状态，不修改其 ACL。Windows ACL 已由 core 测试覆盖文件可继续读写与原子替换，但未以另一个本机用户做访问拒绝实机验证，也不能替代磁盘加密。
 - 代理设置只解决“工具走哪个 HTTP 代理”，包源设置只决定“从哪里下载包”。本应用不会关闭 `http.sslVerify`、npm 的 `strict-ssl` 或 pip 的证书校验，也不会自动安装本地根证书；如果工具的请求命中 HTTPS 拦截规则，需要自行把 `ca/root-ca.crt` 加入其信任库。未命中拦截规则的请求仍是不透明隧道，无需导入证书。
-- 包源是第三方服务选择，不等于完整性或可信来源背书：HTTPS 保护传输，但镜像可能记录请求/来源 IP、内容更新滞后或不可用；本应用不探测这些镜像或校验包内容，包签名/哈希校验仍由 npm / pip 完成。
+- 包源是第三方服务选择，不等于完整性或可信来源背书：HTTPS 保护传输，但镜像可能记录请求/来源 IP、内容更新滞后或不可用；本应用不探测这些镜像或校验包内容，包签名/哈希校验仍由 npm / pip / Yarn 等客户端完成。
 
 ## 网络诊断（只读）
 
