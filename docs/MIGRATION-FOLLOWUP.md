@@ -388,3 +388,12 @@
 - 新增首批 3 项 `ds-gpui` 纯逻辑单元测试覆盖配置来源/失败回退、监听停止/运行状态与 IPv6/地址不一致、工具链健康计数；不测试 GPUI 渲染细节。测试目标由 Windows Windows job 的 `cargo test --workspace` 实际运行，不证明 Ubuntu GPUI 构建。
 - 源码提交 `bd13bae7a58c7b373e145170bad03703be05eed5` 的 run [`51952003529`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51952003529) **全绿**：Windows `ds-core` **302 passed**、`ds-gpui` **3 passed**（本轮新增 3 项），文档测试 0；Ubuntu portable core **304 passed**，文档测试 0；release、PE GUI 子系统/图标/版本资源校验与上传成功。`formatted-source`（`17914235255`）仅 `app.rs` 有 rustfmt 差异，已按仓库 CRLF 回写；`cargo-lock`（`17913991723`）与仓库一致。下载 Windows 可执行产物静态核验：`19,659,776` 字节、PE 魔数 `4D 5A`、SHA-256 `2832B0A21F74D82F352390AC17A35D9CE2AEE4D10A966F8C8C05F8AC0420C377`，未在本机运行。
 - AGENTS、README、MIGRATION、FUP 与方案状态同步只读概览、来源/监听判定、实机边界和首批测试。未交付完整 JSON5 编辑器、未知字段保留策略、差异预览、原子备份与热更新失败回滚等受控编辑能力；未在目标平台实机验证 GUI 布局、实际系统代理/工具链/证书、剪贴板/文件对话框与网络行为。本增量在 `v0.7.1` 之后合并，不包含在现有 `v0.7.1` 附件中。
+
+## 37. 2026-12-26 W17 增量：规则与 PAC 主机尾点归一化（v0.7.1 后，未发布）
+
+- PR [#96](https://github.com/SilkKirk/dev-sidecar-gpui/pull/96) 修复 W03 列表中的 PAC 尾点缺口：`HostMatcher::compile` 对非正则精确/通配 host 模式在正则判定后调用与请求 host 相同的 `normalize_host`（trim、小写、去尾点），`example.com.` 与请求 host `example.com` 可以匹配；归一化为空（如纯 `.`）的主机模式按空规则拒绝。正则主机模式保持原文不归一化。
+- `generate_pac_preview` 对非正则精确/通配模式执行同一归一化，避免 `example.com.` 与生成脚本先去除浏览器 host 尾点的行为冲突；归一化后的精确/通配条件继续按模式与条件去重。启用正则主机（含带尾点正则）或无法安全转换/归一化为空的模式仍使整个脚本回退为全 `PROXY` 并报告 `unsupported_rule_ids`。未新增配置字段，未写文件/系统 PAC/AutoConfigURL/注册表，未改变 path 忽略和 host 级保守多路由语义。
+- 新增 3 项纯函数测试：带空白/大小写/尾点的精确与通配规则模式匹配归一化请求 host，且相关通配不匹配裸域、纯尾点模式编译失败；PAC 将带尾点精确/通配模式输出为归一化条件并去重、脚本不含尾点精确条件；带尾点的正则主机仍安全回退全 `PROXY` 并返回规则 ID。
+- 首轮 run `51956784689` 的 Ubuntu core 测试为 306 passed / 1 failed；失败来自新增测试把 `*.api.example.com` 误用于裸域 `api.example.com`，实现输出符合通配语义。修正测试目标为 `sub.api.example.com` 并保留对裸域的拒绝断言，修复提交 `53e1a7b92f98e136d601a444f70da13fc181196f`。
+- 修复 run [`51957060903`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51957060903) **全绿**：Windows `ds-core` **305 passed**、`ds-gpui` **3 passed**，文档测试 0；Ubuntu portable core **307 passed**，文档测试 0；release、PE GUI 子系统/图标/版本资源校验与上传成功。`formatted-source`（`17915382655`）仅 `pac.rs` 有 rustfmt 差异，已回写；`cargo-lock`（`17915498389`）与仓库一致。下载 Windows 可执行产物静态核验：`19,662,336` 字节、PE 魔数 `4D 5A`、SHA-256 `A398781DD409CAB00D0EE3EF66970AE8BA806165D2B6E4B668D8053E9601EBE7`，未在本机运行。
+- AGENTS、README、CONFIGURATION、MIGRATION、FUP 与方案状态同步 host 模式/PAC 归一化与边界。仍为只读预览/复制：未实现系统 PAC 写入、GFWList/base64/ABP 解析、自动更新、Overwall/增强引擎；未在浏览器 PAC 引擎或真实 AutoConfigURL 上实机验证。本增量在 `v0.7.1` 之后合并，不包含在现有 `v0.7.1` 附件中。
