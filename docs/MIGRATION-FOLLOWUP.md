@@ -309,3 +309,11 @@
 - 新增 3 项测试并调整零归档文件计数：人为持锁 500 ms 超时后健康失败可见、未加锁不写行、释放后下一次成功并清最近错误；两个独立 `Stats` 句柄共 4 线程、每轮 barrier 对齐并高频轮转，每个保留行均完整可解析、两实例均有保留记录、健康无失败、归档数量有界；Unix 锁文件为私有 0600 且轮转后仍保留锁文件与归档。零归档只留下活动日志和锁文件。
 - 分支提交 `b13ba228b66f0275682b0a8ff2a22023d7c58a86` 的 run [`51924118289`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51924118289) 全绿：Windows `ds-core` **281 passed**（新增 2 项，Unix 专属 1 项不编译；其他目标 0），Ubuntu portable core **283 passed**（新增 3 项）；release/PE GUI 子系统/图标/版本资源校验与上传成功。`formatted-source`（`17903011386`）27 个 Rust 文件与本地一致，`cargo-lock`（`17902377971`）与仓库一致，无需格式化回写提交。
 - AGENTS、CONFIGURATION、SECURITY、README、方案状态同步锁文件路径/权限、有界等待、健康失败、独立 seq、协作实例与外部绕过边界。边界：测试只使用临时目录与独立句柄，未在目标机长时间运行两个真实进程；真实磁盘满/只读挂载、Windows ACL 拒绝及 GUI 告警仍由用户实机确认。本增量在 `v0.7.1` 正式发布之后合并，不包含在 `v0.7.1` 附件中。
+
+## 28. 2026-12-26 W06 剩余：CA 操作跨进程锁（v0.7.1 后，未发布）
+
+- PR [#87](https://github.com/SilkKirk/dev-sidecar-gpui/pull/87) 为本地 CA 的公共 `ensure`/`reset` 增加私有 `ca/.operations.lock` 操作锁（经共享 `state_file::open_private_lock`，Unix 从创建起 0600/Windows 受保护 DACL，不删除）。锁用标准库 `File::try_lock`（Unix flock / Windows LockFileEx），最多等待 5 秒、10 ms 重试；超时或 OS 锁错误在修改任何 CA 文件前返回错误。
+- 锁在读取/恢复提交意图、读取常规根证书对或继续生成前获取，覆盖意图恢复/根证书读取/生成/提交全过程；持锁句柄随公共函数返回或 panic unwinding drop，进程退出/崩溃由 OS 释放。`ensure`/`reset` 统一走持锁路径，私有 `generate` 只由持锁公共路径调用；不防外部工具绕过锁、手工删除/替换锁或 CA 文件及硬件损坏。
+- 新增 2 项测试并扩展既有 Unix 权限测试：双线程 barrier 并发 `ensure` 空目录两实例均成功、返回同一根指纹且最终可加载同一根；人为持有操作锁句柄后，`ensure_with_lock_wait`/`reset_with_lock_wait` 在短有界等待内返回“等待另一实例释放根证书操作锁超时”，证书/私钥字节与旧根不变且不产生提交意图，释放后 `ensure` 读取旧根并保留锁文件；Unix 断言 `.operations.lock` 0600。既有 CA 提交崩溃/冲突/权限测试保持通过。
+- 分支提交 `bcaa0e6323f0bf6abfc8fd87ee5dd21803d6c981` 的 run [`51926340189`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51926340189) 全绿：Windows `ds-core` **283 passed**（新增 2 项；其他目标 0），Ubuntu portable core **285 passed**（新增 2 项）；release/PE GUI 子系统/图标/版本资源校验与上传成功。`formatted-source`（`17903995419`）27 个 Rust 文件与本地一致，`cargo-lock`（`17902814203`）与仓库一致，无需回写。首轮 run `51926219232` 的 Ubuntu Clippy 报 `operation_lock_path` 仅测试使用而 dead_code（`-D warnings`），改为生产 `acquire_ca_operation_lock` 复用该路径 helper（本地提交 `ff45991`/远端 `bcaa0e63`）后全绿。
+- AGENTS、CONFIGURATION、SECURITY、README、方案状态同步锁文件路径/权限、有界等待、覆盖生命周期、释放条件与外部绕过边界。边界：测试仅用临时目录与进程内双线程/独立锁句柄，未做真实多进程长跑、断电/硬件损坏、Windows ACL 拒绝或 GUI 并发提示实机验证；本增量在 `v0.7.1` 正式发布之后合并，不包含在 `v0.7.1` 附件中。
