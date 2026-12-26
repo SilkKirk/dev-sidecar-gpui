@@ -23,6 +23,9 @@
     "auto_enable": true,
     "bypass": ["localhost", "127.*", "10.*", "172.16.*", "192.168.*", "<local>"]
   },
+  "toolchain": {
+    "git_no_proxy": []
+  },
   "dns_routing": {
     "enabled": false,
     "auto_refresh": false,

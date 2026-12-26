@@ -205,6 +205,8 @@ struct ToolState {
     proxy_url: Option<String>,
     #[serde(default)]
     package_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    git_no_proxy: Vec<String>,
     /// Exact text before the first apply; `None` means the file did not exist.
     original: Option<String>,
     applied_sha256: String,
@@ -243,6 +245,8 @@ struct PendingIntent {
     expected_sha256: Option<String>,
     proxy_url: Option<String>,
     package_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    git_no_proxy: Vec<String>,
     next_snapshot: bool,
     stage: IntentStage,
 }
@@ -443,7 +447,20 @@ impl ToolchainManager {
     /// the file still matches either the previous applied content or the original.
     pub fn apply(&self, tool: Tool, proxy_url: &str) -> Result<()> {
         let proxy_url = normalize_proxy_url(proxy_url)?;
-        self.apply_setting(tool, SettingValue::Proxy(proxy_url))
+        self.apply_setting(tool, SettingValue::Proxy(proxy_url), &[])
+    }
+
+    /// Apply the local proxy to Git and add empty URL-specific proxy
+    /// overrides for the configured host patterns. The host patterns are
+    /// stored in the same snapshot transaction and stale overrides from a
+    /// previous apply are removed before the new list is written.
+    pub fn apply_git(&self, proxy_url: &str, no_proxy: &[String]) -> Result<()> {
+        let proxy_url = normalize_proxy_url(proxy_url)?;
+        self.apply_setting(
+            Tool::Git,
+            SettingValue::Proxy(proxy_url),
+            &normalize_git_no_proxy(no_proxy)?,
+        )
     }
 
     /// Switch npm/Yarn Classic's user `registry`, Yarn Berry's top-level
@@ -456,16 +473,30 @@ impl ToolchainManager {
             bail!("Git 集成仅管理本地代理，不支持切换包源");
         }
         let source_url = normalize_package_source_url(source_url)?;
-        self.apply_setting(tool, SettingValue::PackageSource(source_url))
+        self.apply_setting(tool, SettingValue::PackageSource(source_url), &[])
     }
 
-    fn apply_setting(&self, tool: Tool, setting: SettingValue) -> Result<()> {
+    fn apply_setting(
+        &self,
+        tool: Tool,
+        setting: SettingValue,
+        git_no_proxy: &[String],
+    ) -> Result<()> {
         let _guard = lock_operations();
         let _file_guard = self.acquire_operation_lock()?;
         self.recover_pending_locked(tool)?;
         let path = self.config_path(tool).to_path_buf();
         let before = read_config(&path)?;
         let existing = self.load_state(tool)?;
+        let previous_git_no_proxy = existing
+            .as_ref()
+            .map(|saved| saved.git_no_proxy.clone())
+            .unwrap_or_default();
+        let git_no_proxy = if tool == Tool::Git && matches!(&setting, SettingValue::Proxy(_)) {
+            normalize_git_no_proxy(git_no_proxy)?
+        } else {
+            Vec::new()
+        };
 
         let (original, mut proxy_url, mut package_source) = match existing {
             None => (before.clone(), None, None),
@@ -491,11 +522,18 @@ impl ToolchainManager {
         let updated = match &setting {
             SettingValue::Proxy(url) => {
                 proxy_url = Some(url.clone());
-                self.render_target(tool, &path, before.as_deref(), &setting)?
+                self.render_target(
+                    tool,
+                    &path,
+                    before.as_deref(),
+                    &setting,
+                    &git_no_proxy,
+                    &previous_git_no_proxy,
+                )?
             }
             SettingValue::PackageSource(url) => {
                 package_source = Some(url.clone());
-                self.render_target(tool, &path, before.as_deref(), &setting)?
+                self.render_target(tool, &path, before.as_deref(), &setting, &[], &[])?
             }
         };
         let intent = PendingIntent {
@@ -507,6 +545,7 @@ impl ToolchainManager {
             expected_sha256: Some(sha256_hex(updated.as_bytes())),
             proxy_url,
             package_source,
+            git_no_proxy,
             next_snapshot: true,
             stage: IntentStage::Prepared,
         };
@@ -552,6 +591,7 @@ impl ToolchainManager {
                 .map(|text| sha256_hex(text.as_bytes())),
             proxy_url: None,
             package_source: None,
+            git_no_proxy: Vec::new(),
             next_snapshot: false,
             stage: IntentStage::Prepared,
         };
@@ -592,7 +632,8 @@ impl ToolchainManager {
 
         if let Some(source) = saved.package_source.clone() {
             let setting = SettingValue::PackageSource(source.clone());
-            let updated = self.render_target(tool, &path, saved.original.as_deref(), &setting)?;
+            let updated =
+                self.render_target(tool, &path, saved.original.as_deref(), &setting, &[], &[])?;
             let intent = PendingIntent {
                 version: INTENT_VERSION,
                 tool: tool.key().to_string(),
@@ -602,6 +643,7 @@ impl ToolchainManager {
                 expected_sha256: Some(sha256_hex(updated.as_bytes())),
                 proxy_url: None,
                 package_source: Some(source),
+                git_no_proxy: Vec::new(),
                 next_snapshot: true,
                 stage: IntentStage::Prepared,
             };
@@ -621,6 +663,7 @@ impl ToolchainManager {
                 .map(|text| sha256_hex(text.as_bytes())),
             proxy_url: None,
             package_source: None,
+            git_no_proxy: Vec::new(),
             next_snapshot: false,
             stage: IntentStage::Prepared,
         };
@@ -634,10 +677,18 @@ impl ToolchainManager {
         path: &Path,
         before: Option<&str>,
         setting: &SettingValue,
+        git_no_proxy: &[String],
+        previous_git_no_proxy: &[String],
     ) -> Result<String> {
         match tool {
             Tool::Git => match setting {
-                SettingValue::Proxy(url) => render_git_target(path, before, url),
+                SettingValue::Proxy(url) => render_git_target(
+                    path,
+                    before,
+                    url,
+                    git_no_proxy,
+                    previous_git_no_proxy,
+                ),
                 SettingValue::PackageSource(_) => bail!("Git 集成不管理包源"),
             },
             Tool::Npm => Ok(match setting {
@@ -706,6 +757,7 @@ impl ToolchainManager {
                 config_path: intent.config_path.clone(),
                 proxy_url: intent.proxy_url.clone(),
                 package_source: intent.package_source.clone(),
+                git_no_proxy: intent.git_no_proxy.clone(),
                 original: intent.original.clone(),
                 applied_sha256: expected,
             };
@@ -769,6 +821,7 @@ impl ToolchainManager {
                     config_path: intent.config_path.clone(),
                     proxy_url: intent.proxy_url.clone(),
                     package_source: intent.package_source.clone(),
+                    git_no_proxy: intent.git_no_proxy.clone(),
                     original: intent.original.clone(),
                     applied_sha256: expected,
                 };
@@ -841,6 +894,7 @@ impl ToolchainManager {
         if intent.next_snapshot && intent.expected_sha256.is_none() {
             bail!("工具配置事务记录缺少预期内容哈希: {}", path.display());
         }
+        validate_saved_git_no_proxy(tool, &intent.git_no_proxy)?;
         Ok(Some(intent))
     }
 
@@ -896,6 +950,7 @@ impl ToolchainManager {
                     config_path: legacy.config_path,
                     proxy_url: Some(legacy.proxy_url),
                     package_source: None,
+                    git_no_proxy: Vec::new(),
                     original: legacy.original,
                     applied_sha256: legacy.applied_sha256,
                 }
@@ -917,6 +972,7 @@ impl ToolchainManager {
                 path.display()
             );
         }
+        validate_saved_git_no_proxy(tool, &saved.git_no_proxy)?;
         Ok(Some(saved))
     }
 
@@ -947,6 +1003,58 @@ fn lock_operations() -> std::sync::MutexGuard<'static, ()> {
     LOCK.get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Normalize the explicit Git URL-match no-proxy host patterns. Each dot
+/// separated label is either an exact ASCII DNS label/IPv4 octet or the whole
+/// wildcard `*` (Git matches exactly one host component per `*`).
+pub fn normalize_git_no_proxy(entries: &[String]) -> Result<Vec<String>> {
+    if entries.len() > 64 {
+        bail!("toolchain.git_no_proxy 最多 64 项");
+    }
+    let mut normalized = Vec::with_capacity(entries.len());
+    for raw in entries {
+        let value = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+        if value.is_empty() || value.len() > 253 {
+            bail!("toolchain.git_no_proxy 条目不合法：{raw:?}");
+        }
+        if !value.is_ascii() {
+            bail!("toolchain.git_no_proxy 仅接受 ASCII 主机模式：{raw:?}");
+        }
+        for label in value.split('.') {
+            if label.is_empty() || label.len() > 63 {
+                bail!("toolchain.git_no_proxy 主机标签无效：{raw:?}");
+            }
+            if label == "*" {
+                continue;
+            }
+            if !label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                || label.starts_with('-')
+                || label.ends_with('-')
+            {
+                bail!(
+                    "toolchain.git_no_proxy 仅接受主机标签或以整段 * 作为通配：{raw:?}"
+                );
+            }
+        }
+        if !normalized.contains(&value) {
+            normalized.push(value);
+        }
+    }
+    Ok(normalized)
+}
+
+fn validate_saved_git_no_proxy(tool: Tool, entries: &[String]) -> Result<()> {
+    if tool != Tool::Git && !entries.is_empty() {
+        bail!("非 Git 工具配置快照不能包含 git_no_proxy");
+    }
+    let normalized = normalize_git_no_proxy(entries)?;
+    if normalized != entries {
+        bail!("工具配置快照中的 git_no_proxy 主机模式未规范化");
+    }
+    Ok(())
 }
 
 fn normalize_proxy_url(proxy_url: &str) -> Result<String> {
@@ -1342,7 +1450,13 @@ fn sync_target_parent(path: &Path) {
 #[cfg(not(unix))]
 fn sync_target_parent(_path: &Path) {}
 
-fn render_git_target(path: &Path, before: Option<&str>, proxy_url: &str) -> Result<String> {
+fn render_git_target(
+    path: &Path,
+    before: Option<&str>,
+    proxy_url: &str,
+    git_no_proxy: &[String],
+    previous_git_no_proxy: &[String],
+) -> Result<String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1366,12 +1480,62 @@ fn render_git_target(path: &Path, before: Option<&str>, proxy_url: &str) -> Resu
         (|| -> Result<String> {
             write_git_setting(&temp, "http.proxy", proxy_url)?;
             write_git_setting(&temp, "https.proxy", proxy_url)?;
+            for pattern in previous_git_no_proxy {
+                for scheme in ["http", "https"] {
+                    unset_git_setting(&temp, &git_proxy_url_key(scheme, pattern))?;
+                }
+            }
+            for pattern in git_no_proxy {
+                for scheme in ["http", "https"] {
+                    write_git_setting(&temp, &git_proxy_url_key(scheme, pattern), "")?;
+                }
+            }
             fs::read_to_string(&temp)
                 .with_context(|| format!("无法读取 Git 配置临时结果 {}", temp.display()))
         })()
     };
     let _ = fs::remove_file(&temp);
     result
+}
+
+fn git_proxy_url_key(scheme: &str, host_pattern: &str) -> String {
+    format!("http.{scheme}://{host_pattern}/.proxy")
+}
+
+fn unset_git_setting(path: &Path, key: &str) -> Result<()> {
+    let mut command = Command::new("git");
+    command
+        .arg("config")
+        .arg("--file")
+        .arg(path)
+        .arg("--unset-all")
+        .arg(key)
+        .stdin(Stdio::null());
+    hide_console(&mut command);
+    let output = command.output().map_err(|error| {
+        if error.kind() == ErrorKind::NotFound {
+            anyhow!("未检测到 git 命令，请先安装 Git 并加入 PATH，配置尚未修改")
+        } else {
+            anyhow!(error).context("无法启动 git config")
+        }
+    })?;
+    if output.status.success() || output.status.code() == Some(5) {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr.trim();
+    bail!(
+        "git config 清理 {key} 失败（退出码 {}）{}",
+        output
+            .status
+            .code()
+            .map_or_else(|| "unknown".to_string(), |code| code.to_string()),
+        if detail.is_empty() {
+            String::new()
+        } else {
+            format!("：{detail}")
+        }
+    )
 }
 
 fn write_git_setting(path: &Path, key: &str, value: &str) -> Result<()> {
@@ -2667,6 +2831,155 @@ mod tests {
         manager.restore(Tool::Git).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         assert!(!manager.state_path(Tool::Git).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn git_no_proxy_overrides_are_applied_replaced_and_restored() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::Git).to_path_buf();
+        let original = "[user]\n\tname = Test User\n";
+        write_file(&path, original);
+        let proxy = "http://127.0.0.1:45735";
+        let effective_proxy = |url: &str| {
+            let output = Command::new("git")
+                .arg("config")
+                .arg("--file")
+                .arg(&path)
+                .arg("--get-urlmatch")
+                .arg("http.proxy")
+                .arg(url)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+
+        assert!(
+            manager
+                .apply_git(proxy, &["*bad.internal.test".into()])
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(!manager.state_path(Tool::Git).exists());
+
+        manager
+            .apply_git(
+                proxy,
+                &["Example.COM.".into(), "*.internal.test".into()],
+            )
+            .unwrap();
+        let applied = fs::read_to_string(&path).unwrap();
+        assert!(applied.contains("[http \"https://example.com/\"]"));
+        assert!(applied.contains("[http \"http://example.com/\"]"));
+        assert!(applied.contains("[http \"https://*.internal.test/\"]"));
+        assert_eq!(effective_proxy("https://example.com/repo.git"), "");
+        assert_eq!(effective_proxy("http://example.com/repo.git"), "");
+        assert_eq!(effective_proxy("https://api.internal.test/repo.git"), "");
+        assert_eq!(
+            effective_proxy("https://deep.api.internal.test/repo.git"),
+            proxy
+        );
+        assert_eq!(effective_proxy("https://other.test/repo.git"), proxy);
+        let state_text = fs::read_to_string(manager.state_path(Tool::Git)).unwrap();
+        assert!(state_text.contains("\"git_no_proxy\""));
+        assert!(state_text.contains("example.com"));
+        assert!(state_text.contains("*.internal.test"));
+        assert_eq!(
+            manager.inspect(Tool::Git).state,
+            ToolchainState::Applied
+        );
+
+        manager
+            .apply_git(proxy, &["*.other.test".into()])
+            .unwrap();
+        assert_eq!(effective_proxy("https://example.com/repo.git"), proxy);
+        assert_eq!(effective_proxy("https://api.internal.test/repo.git"), proxy);
+        assert_eq!(effective_proxy("https://svc.other.test/repo.git"), "");
+        let reapplied = fs::read_to_string(&path).unwrap();
+        assert!(!reapplied.contains("example.com"));
+        assert!(!reapplied.contains("*.internal.test"));
+
+        manager.restore(Tool::Git).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(!manager.state_path(Tool::Git).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn interrupted_git_no_proxy_apply_recovers_list_and_clear_restores_original() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::Git).to_path_buf();
+        let original = "[core]\n\tautocrlf = false\n";
+        write_file(&path, original);
+        let proxy = "http://127.0.0.1:45736";
+        let pattern = "*.corp.example.test".to_string();
+
+        let failed = crash_at(TransactionPoint::TargetWritten, || {
+            manager.apply_git(proxy, std::slice::from_ref(&pattern))
+        });
+        assert!(failed.is_err());
+        assert!(matches!(
+            manager.inspect(Tool::Git).state,
+            ToolchainState::Invalid(_)
+        ));
+        manager.recover_pending(Tool::Git).unwrap();
+        assert_eq!(
+            manager.inspect(Tool::Git).state,
+            ToolchainState::Applied
+        );
+        let state_text = fs::read_to_string(manager.state_path(Tool::Git)).unwrap();
+        assert!(state_text.contains("*.corp.example.test"));
+        let output = Command::new("git")
+            .arg("config")
+            .arg("--file")
+            .arg(&path)
+            .arg("--get-urlmatch")
+            .arg("http.proxy")
+            .arg("https://git.corp.example.test/repo")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).trim().is_empty());
+
+        assert!(manager.clear_proxy(Tool::Git).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(!manager.state_path(Tool::Git).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tampered_git_no_proxy_snapshot_is_rejected_before_restore() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::Git).to_path_buf();
+        write_file(&path, "[user]\n\tname = Test User\n");
+        manager
+            .apply_git("http://127.0.0.1:45737", &["*.example.test".into()])
+            .unwrap();
+        let applied = fs::read_to_string(&path).unwrap();
+        let state_path = manager.state_path(Tool::Git);
+        let state_text = fs::read_to_string(&state_path)
+            .unwrap()
+            .replace("*.example.test", "*bad.test");
+        fs::write(&state_path, state_text).unwrap();
+        assert!(matches!(
+            manager.inspect(Tool::Git).state,
+            ToolchainState::Invalid(_)
+        ));
+        assert!(manager.restore(Tool::Git).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), applied);
         let _ = fs::remove_dir_all(root);
     }
 
