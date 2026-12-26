@@ -7,7 +7,6 @@
 use anyhow::{Context, Result, bail};
 use std::{
     io::Read,
-    net::{Ipv4Addr, Ipv6Addr},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -15,7 +14,7 @@ use std::{
 
 #[cfg(any(test, target_os = "linux"))]
 use super::GnomeOriginalProxy;
-use super::SystemProxyStatus;
+use super::{ObservedSystemProxy, SystemProxyStatus, proxy_host_port, validate_bypass};
 
 #[derive(Debug, Clone)]
 pub(super) struct CommandOutput {
@@ -120,75 +119,6 @@ fn run_ok<R: CommandRunner>(runner: &R, program: &str, args: &[&str]) -> Result<
     Ok(output)
 }
 
-/// Validate the configured listen endpoint and split it into a bare host and port.
-fn proxy_host_port(address: &str) -> Result<(String, u16)> {
-    if address.is_empty() || address.len() > 300 {
-        bail!("系统代理地址长度无效");
-    }
-    if address
-        .chars()
-        .any(|character| character.is_whitespace() || character.is_control())
-    {
-        bail!("系统代理地址不能包含空白或控制字符");
-    }
-    let (host, port_text, is_ipv6) = if let Some(rest) = address.strip_prefix('[') {
-        let (host, port) = rest
-            .split_once("]:")
-            .context("IPv6 系统代理地址必须使用 [host]:port 形式")?;
-        if host.parse::<Ipv6Addr>().is_err() {
-            bail!("系统代理地址不是有效的 IPv6 地址");
-        }
-        (host, port, true)
-    } else {
-        let (host, port) = address
-            .rsplit_once(':')
-            .context("系统代理地址必须包含端口")?;
-        if host.contains(':') {
-            bail!("IPv6 系统代理地址必须使用方括号");
-        }
-        (host, port, false)
-    };
-    if host.is_empty() || host.len() > 253 {
-        bail!("系统代理主机无效");
-    }
-    if !is_ipv6
-        && host.parse::<Ipv4Addr>().is_err()
-        && !host
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
-    {
-        bail!("系统代理主机仅允许 ASCII 主机名或 IP 地址");
-    }
-    if port_text.is_empty() || !port_text.bytes().all(|byte| byte.is_ascii_digit()) {
-        bail!("系统代理端口必须是十进制数字");
-    }
-    let port = port_text.parse::<u16>().context("系统代理端口无效")?;
-    if port == 0 {
-        bail!("系统代理端口必须在 1..=65535 之间");
-    }
-    Ok((host.to_string(), port))
-}
-
-fn validate_bypass(bypass: &[String]) -> Result<Vec<String>> {
-    if bypass.len() > 128 {
-        bail!("系统代理绕过列表最多 128 项");
-    }
-    let mut values = Vec::new();
-    for value in bypass {
-        if value.len() > 1024 {
-            bail!("系统代理绕过项过长");
-        }
-        if value.chars().any(char::is_control) {
-            bail!("系统代理绕过项包含控制字符");
-        }
-        let value = value.trim();
-        if !value.is_empty() {
-            values.push(value.to_string());
-        }
-    }
-    Ok(values)
-}
-
 fn display_server(host: &str, port: u16) -> String {
     if host.contains(':') {
         format!("[{host}]:{port}")
@@ -202,6 +132,7 @@ fn supported_status(enabled: bool, server: Option<String>) -> SystemProxyStatus 
         supported: true,
         enabled,
         server,
+        observed: None,
     }
 }
 
@@ -210,8 +141,8 @@ mod gnome {
     use anyhow::{Context, Result, bail};
 
     use super::{
-        CommandOutput, CommandRunner, GnomeOriginalProxy, SystemProxyStatus, display_server,
-        proxy_host_port, run_ok, supported_status, validate_bypass,
+        CommandOutput, CommandRunner, GnomeOriginalProxy, ObservedSystemProxy, SystemProxyStatus,
+        display_server, proxy_host_port, run_ok, supported_status, validate_bypass,
     };
 
     const PROXY_SCHEMA: &str = "org.gnome.system.proxy";
@@ -246,16 +177,36 @@ mod gnome {
             if mode != "manual" {
                 return Ok(supported_status(false, None));
             }
-            let host = parse_gvariant_string(&self.get(HTTP_SCHEMA, "host")?)
+            let http_host = parse_gvariant_string(&self.get(HTTP_SCHEMA, "host")?)
                 .context("无法解析 GNOME 系统代理 HTTP 主机")?;
-            let port = parse_gvariant_u16(&self.get(HTTP_SCHEMA, "port")?)
+            let http_port = parse_gvariant_u16(&self.get(HTTP_SCHEMA, "port")?)
                 .context("无法解析 GNOME 系统代理 HTTP 端口")?;
-            let server = if host.is_empty() {
+            let https_host = parse_gvariant_string(&self.get(HTTPS_SCHEMA, "host")?)
+                .context("无法解析 GNOME 系统代理 HTTPS 主机")?;
+            let https_port = parse_gvariant_u16(&self.get(HTTPS_SCHEMA, "port")?)
+                .context("无法解析 GNOME 系统代理 HTTPS 端口")?;
+            let ignore_hosts =
+                parse_gvariant_string_array(&self.get(PROXY_SCHEMA, "ignore-hosts")?)?;
+            let observed = GnomeOriginalProxy {
+                mode,
+                http_host,
+                http_port,
+                https_host,
+                https_port,
+                ignore_hosts,
+            };
+            validate_gnome_original(&observed)?;
+            let server = if observed.http_host.is_empty() {
                 None
             } else {
-                Some(display_server(&host, port))
+                Some(display_server(&observed.http_host, observed.http_port))
             };
-            Ok(supported_status(true, server))
+            Ok(SystemProxyStatus {
+                supported: true,
+                enabled: true,
+                server,
+                observed: Some(ObservedSystemProxy::Gnome(observed)),
+            })
         }
 
         #[cfg(target_os = "linux")]
@@ -803,11 +754,25 @@ mod tests {
             ok("'manual'\n"),
             ok("'127.0.0.1'\n"),
             ok("uint32 31181\n"),
+            ok("'127.0.0.1'\n"),
+            ok("uint32 31181\n"),
+            ok("@as []\n"),
         ]);
         let proxy = gnome::GnomeProxy::new(runner);
         let status = proxy.read_status().unwrap();
         assert!(status.supported && status.enabled);
         assert_eq!(status.server.as_deref(), Some("127.0.0.1:31181"));
+        assert_eq!(
+            status.observed,
+            Some(ObservedSystemProxy::Gnome(GnomeOriginalProxy {
+                mode: "manual".into(),
+                http_host: "127.0.0.1".into(),
+                http_port: 31181,
+                https_host: "127.0.0.1".into(),
+                https_port: 31181,
+                ignore_hosts: Vec::new(),
+            }))
+        );
 
         let runner = FakeRunner::with(vec![ok("'none'\n")]);
         let proxy = gnome::GnomeProxy::new(runner);
