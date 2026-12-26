@@ -6,7 +6,7 @@
 use anyhow::{Result, bail};
 use std::collections::BTreeSet;
 
-use crate::rules::Rule;
+use crate::rules::{Rule, normalize_host};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PacPreview {
@@ -56,14 +56,23 @@ pub fn generate_pac_preview(rules: &[Rule], proxy_endpoint: &str) -> Result<PacP
     let mut unsupported = Vec::new();
 
     for rule in rules.iter().filter(|rule| rule.enabled) {
-        let pattern = rule.host.trim().to_ascii_lowercase();
-        let is_regex = pattern.starts_with('^')
-            || pattern.ends_with('$')
-            || pattern.contains('(')
-            || pattern.contains('[')
-            || pattern.contains('|')
-            || pattern.contains('\\');
+        let raw_pattern = rule.host.trim();
+        let is_regex = raw_pattern.starts_with('^')
+            || raw_pattern.ends_with('$')
+            || raw_pattern.contains('(')
+            || raw_pattern.contains('[')
+            || raw_pattern.contains('|')
+            || raw_pattern.contains('\\');
         if is_regex {
+            unsupported.push(rule.id.clone());
+            continue;
+        }
+        // The generated FindProxyForURL normalizes the browser host before
+        // comparing. Normalize non-regex rule patterns the same way as the
+        // proxy matcher so trailing dots and surrounding whitespace cannot
+        // produce conditions that miss every represented host.
+        let pattern = normalize_host(raw_pattern);
+        if pattern.is_empty() {
             unsupported.push(rule.id.clone());
             continue;
         }
@@ -96,15 +105,13 @@ pub fn generate_pac_preview(rules: &[Rule], proxy_endpoint: &str) -> Result<PacP
             regex.push_str("$/.test(host)");
             regex
         } else {
-            if pattern.is_empty()
-                || !pattern.chars().all(|character| {
-                    character.is_ascii_lowercase()
-                        || character.is_ascii_digit()
-                        || character == '.'
-                        || character == '_'
-                        || character == '-'
-                })
-            {
+            if !pattern.chars().all(|character| {
+                character.is_ascii_lowercase()
+                    || character.is_ascii_digit()
+                    || character == '.'
+                    || character == '_'
+                    || character == '-'
+            }) {
                 unsupported.push(rule.id.clone());
                 continue;
             }
@@ -206,6 +213,49 @@ mod tests {
         assert!(!preview.script.contains("disabled.example"));
         assert!(preview.script.contains("return \"PROXY 127.0.0.1:31181\";"));
         assert!(preview.script.contains("return \"DIRECT\";"));
+    }
+
+    #[test]
+    fn pac_preview_normalizes_fqdn_patterns_and_deduplicates_conditions() {
+        let rules = vec![
+            rule("exact-fqdn", " Example.COM. ", ".*", true),
+            rule("exact-duplicate", "example.com", "/other", true),
+            rule("glob-fqdn", "*.API.Example.COM.", ".*", true),
+            rule("glob-duplicate", "*.api.example.com", "/other", true),
+        ];
+        let preview = generate_pac_preview(&rules, "127.0.0.1:31181").unwrap();
+        assert!(!preview.fallback_all_proxy);
+        assert_eq!(
+            preview.host_patterns,
+            vec!["example.com", "*.api.example.com"]
+        );
+        assert_eq!(
+            preview.script.matches("host === \"example.com\"").count(),
+            1
+        );
+        assert!(!preview.script.contains("host === \"example.com.\""));
+        assert_eq!(
+            preview
+                .script
+                .matches("/^.*\\.api\\.example\\.com$/.test(host)")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn pac_preview_keeps_regex_hosts_as_safe_all_proxy_fallback() {
+        let rules = vec![
+            rule("exact", "example.com", ".*", true),
+            rule("regex-fqdn", r"^api\.example\.com\.$", ".*", true),
+        ];
+        let preview = generate_pac_preview(&rules, "127.0.0.1:31181").unwrap();
+        assert!(preview.fallback_all_proxy);
+        assert_eq!(preview.unsupported_rule_ids, vec!["regex-fqdn"]);
+        assert!(preview.host_patterns.is_empty());
+        assert!(preview.script.contains("Fallback:"));
+        assert!(preview.script.contains("return \"PROXY 127.0.0.1:31181\";"));
+        assert!(!preview.script.contains("api\\.example"));
     }
 
     #[test]

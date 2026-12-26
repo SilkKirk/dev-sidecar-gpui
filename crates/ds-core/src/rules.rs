@@ -502,23 +502,33 @@ impl HostMatcher {
                 .build()
                 .with_context(|| format!("无效的 host 正则 `{pattern}`"))?;
             Ok(Self::Regex(regex))
-        } else if pattern.contains('*') || pattern.contains('?') {
-            let mut regex = String::from("^");
-            for ch in pattern.chars() {
-                match ch {
-                    '*' => regex.push_str(".*"),
-                    '?' => regex.push('.'),
-                    other => regex.push_str(&regex::escape(&other.to_string())),
-                }
-            }
-            regex.push('$');
-            let regex = RegexBuilder::new(&regex)
-                .case_insensitive(true)
-                .build()
-                .with_context(|| format!("无效的 host 通配模式 `{pattern}`"))?;
-            Ok(Self::Regex(regex))
         } else {
-            Ok(Self::Exact(pattern.to_ascii_lowercase()))
+            // Request hosts are normalized before matching; apply the same
+            // canonicalization to non-regex rule patterns so trailing FQDN
+            // dots or surrounding whitespace cannot silently create a rule
+            // that never matches.
+            let pattern = normalize_host(pattern);
+            if pattern.is_empty() {
+                anyhow::bail!("host 规则不能为空");
+            }
+            if pattern.contains('*') || pattern.contains('?') {
+                let mut regex = String::from("^");
+                for ch in pattern.chars() {
+                    match ch {
+                        '*' => regex.push_str(".*"),
+                        '?' => regex.push('.'),
+                        other => regex.push_str(&regex::escape(&other.to_string())),
+                    }
+                }
+                regex.push('$');
+                let regex = RegexBuilder::new(&regex)
+                    .case_insensitive(true)
+                    .build()
+                    .with_context(|| format!("无效的 host 通配模式 `{pattern}`"))?;
+                Ok(Self::Regex(regex))
+            } else {
+                Ok(Self::Exact(pattern))
+            }
         }
     }
 
@@ -987,6 +997,23 @@ mod tests {
         let set = RuleSet::compile(&rules).unwrap();
         assert!(set.match_request("api.example.com", "/").is_some());
         assert!(set.match_request("example.com", "/").is_none());
+    }
+
+    #[test]
+    fn exact_and_glob_rule_host_patterns_use_request_host_normalization() {
+        let rules = vec![
+            sample_rule("exact", " Example.COM. ", ".*", Action::Pass),
+            sample_rule("wildcard", " *.API.Example.COM. ", ".*", Action::Pass),
+        ];
+        let set = RuleSet::compile(&rules).unwrap();
+        assert_eq!(set.match_request("Example.com.", "/").unwrap().id, "exact");
+        assert_eq!(
+            set.match_request("Sub.Api.Example.COM.", "/").unwrap().id,
+            "wildcard"
+        );
+        assert!(set.match_request("api.example.com", "/").is_none());
+        assert!(set.match_request("bare.example.com", "/").is_none());
+        assert!(RuleSet::compile(&[sample_rule("dot-only", ".", ".*", Action::Pass)]).is_err());
     }
 
     #[test]
