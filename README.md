@@ -8,7 +8,7 @@
 
 > 这是一个可编译、可运行、可持续演进的**原生重写基线（MVP）**，不是对上游所有插件和平台能力的逐行等价移植。完整的迁移对照与边界见[迁移说明](docs/MIGRATION.md)。
 >
-> 下面描述的是 `main` 分支的最新源码，**最新正式发布是 `v0.7.1`**（Windows x64 未签名单文件 exe）。`v0.7.1` 累积发布 `v0.7.0` 后合并的系统代理/证书/传输/日志/工具链可靠性修复与安全边界收紧；`v0.7.0` 继续保留用于追溯。**注意：默认数据目录独立为 `.dev-sidecar-gpui` 属于 `v0.7.1` 之后 `main` 的后续变更，现有 `v0.7.1` 附件仍使用旧的 `.dev-sidecar` 目录；升级到包含该隔离改动的新构建时请按配置参考迁移或设置 `DEVSIDECAR_HOME`。** 未迁移项仍以本文、迁移说明和[剩余迁移与调整方案](docs/REMAINING-MIGRATION-PLAN.md)为准。
+> 下面描述的是 `main` 分支的最新源码，**最新正式发布是 `v0.8.0`**（Windows x64 未签名单文件 exe）。`v0.8.0` 保留 `v0.7.1` 的系统代理/证书/传输/日志/工具链可靠性修复与安全边界，并包含默认数据目录隔离 `.dev-sidecar-gpui`、系统代理完整字段归属与 macOS/GNOME 观察、每目标并发配额、可选隧道寿命、Yarn Classic/Berry 与扩展包源、Git no-proxy、只读生效概览、本地 PAC 域名源导入与保存回滚等后续增量。**升级注意：`v0.8.0` 首次包含独立默认目录 `.dev-sidecar-gpui`；`v0.7.1` 及更早版本仍使用旧 `.dev-sidecar`，不会自动迁移配置/CA，需按配置参考手动复制或设置 `DEVSIDECAR_HOME`。** 未迁移项仍以本文、迁移说明和[剩余迁移与调整方案](docs/REMAINING-MIGRATION-PLAN.md)为准。
 
 ## 为什么是 Rust + GPUI
 
@@ -102,15 +102,15 @@
 
 ## 下载已发布版本
 
-最新版本：[**DevSidecar GPUI v0.7.1 · Windows x64（可靠性收口：系统代理/证书/传输/日志/工具链事务）**](https://github.com/SilkKirk/dev-sidecar-gpui/releases/tag/v0.7.1)。
+最新版本：[**DevSidecar GPUI v0.8.0 · Windows x64（功能与可靠性扩展）**](https://github.com/SilkKirk/dev-sidecar-gpui/releases/tag/v0.8.0)。
 
-直接下载：[`dev-sidecar-gpui-windows-x64.exe`](https://github.com/SilkKirk/dev-sidecar-gpui/releases/download/v0.7.1/dev-sidecar-gpui-windows-x64.exe)（**19,383,808 字节**，Windows x64 原生单文件，无需安装 Rust 或 Node.js，也无需 GitHub 登录）。
+直接下载：[`dev-sidecar-gpui-windows-x64.exe`](https://github.com/SilkKirk/dev-sidecar-gpui/releases/download/v0.8.0/dev-sidecar-gpui-windows-x64.exe)（Windows x64 原生单文件，无需安装 Rust 或 Node.js，也无需 GitHub 登录；文件大小与 SHA-256 以 Release 资产摘要和发布记录为准）。
 
-`v0.7.1` SHA-256：`E8BDF4B4192D8F84A4160F29DFB231767FD13070D03FB2EDBDCA1A2B1DB18C6F`。可执行文件未做代码签名，Windows SmartScreen 可能提示未知发布者；请只从本仓库 Release 下载并核对哈希。
+`v0.8.0` SHA-256 见 [GitHub Release 资产摘要](https://github.com/SilkKirk/dev-sidecar-gpui/releases/tag/v0.8.0)；发布后的实际大小、哈希与构建 run 会同步记录在[后续迁移开发文档](docs/MIGRATION-FOLLOWUP.md)。可执行文件未做代码签名，Windows SmartScreen 可能提示未知发布者；请只从本仓库 Release 下载并核对哈希。
 
-`v0.7.1` 累积发布 `v0.7.0` 后的可靠性修复，并保留 `v0.7.0` 全部功能（DNS 优选、流式请求体、WebSocket 空闲超时、PAC/规则包、macOS/Linux GNOME 命令后端等）：系统代理归属持久化与 Windows 三值/Linux GNOME 六字段原值恢复、状态读取失败可见与未知值失败关闭；证书叶缓存 TTL/LRU、Windows `certutil` 有界等待与 SHA-1 Root 列表成员核验、显式确认移除当前用户 Root、CA reset 回滚；全进程连接/请求速率/流式上传/缓冲请求体并发上限，流式传输总墙钟预算、各路径读写/响应头/本地响应/请求体总期限与 framing 错误脱敏；配置原子保存/未知版本拒绝/保存失败回滚、完整配置备份显式恢复、规则包显式合并/替换、规则审计预算可见；开机自启与退出恢复缺失结果失败关闭；流量 JSONL 有界轮转/串行写入/私有权限/健康告警；工具链跨进程锁、私有原子快照及 W10 待完成意图/原子目标替换/启动恢复。旧版本继续保留用于追溯，Windows 用户请下载 `v0.7.1`。
+`v0.8.0` 累积发布 `v0.7.1` 后的系统代理完整受管字段归属、macOS 逐服务原值恢复与 GNOME 非 manual 完整观察；`certutil` 有界执行、CA 提交崩溃恢复与跨进程锁；每目标并发配额与可选隧道空闲/总寿命；日志跨进程写锁；默认目录隔离 `.dev-sidecar-gpui`；Yarn Classic/Berry 代理与包源、扩展 npm/pip 预设、Git URL 级 `git_no_proxy`；只读当前生效概览；规则/PAC 主机归一化与审计一致性、本地剪贴板/显式文件的 GFWList/base64/简单 ABP 域名源导入（仅内存、固定语法与限额）；规则包限额对齐；保存失败回滚纯状态与分平台实机验收模板。保留 `v0.7.1` 及此前全部已发布能力；旧版本继续保留用于追溯，Windows 用户请下载 `v0.8.0`。
 
-`v0.7.1` 为累积可靠性版本，不包含每目标并发配额、不透明 CONNECT/默认 WebSocket 总寿命上限或统一剩余总预算；macOS/Linux 后端仍为 fake runner 验证、未目标平台实机验证。构建提交 `e29f6cdf40ca8f6cc5a4964e43825df86f5c27b2`（`main`，tag `v0.7.1`）的 CI run [`51815775664`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51815775664) 全绿，Windows `ds-core` 241 passed / Ubuntu portable core 242 passed；发布记录见[后续迁移开发文档](docs/MIGRATION-FOLLOWUP.md)。**`v0.7.1` 附件早于默认目录隔离改动，仍读写 `%USERPROFILE%\.dev-sidecar`；包含独立 `.dev-sidecar-gpui` 目录的构建尚需后续版本发布。**
+`v0.8.0` 仍不含系统 PAC 自动写入/Overwall、持久环境变量自动化、统一剩余总预算、广谱工具/协议迁移或托盘/签名/更新器；目标平台系统代理/证书/GUI/剪贴板等仍待用户实机验证，`docs/MANUAL-ACCEPTANCE.md` 提供记录模板。构建提交、tag、主 CI run、产物大小与 SHA-256 见[后续迁移开发文档](docs/MIGRATION-FOLLOWUP.md)的 v0.8.0 发布记录。**注意 `v0.8.0` 起默认数据目录为 `%USERPROFILE%\.dev-sidecar-gpui`，`v0.7.1` 及更早附件仍为 `%USERPROFILE%\.dev-sidecar`并需按配置参考迁移。**
 
 ## 获取构建产物
 
@@ -251,7 +251,7 @@ GPUI 依赖通过 crates.io 的 `gpui = "0.3.0"` 与 `gpui_platform = "0.3.0"` �
 - 保存失败回滚：共享 `rollback_on_save_error` 验证成功保留新值、失败恢复旧值并原样返回错误；接入端口、服务开关、DNS 布尔项与完整配置恢复路径。规则编译/热更新/自启注册表等复杂补偿保留独立处理；分平台实机清单见 [docs/MANUAL-ACCEPTANCE.md](docs/MANUAL-ACCEPTANCE.md)，空模板不冒充实机结果。
 - 退出/停止恢复保护：跟踪本应用拥有的系统代理与已应用工具链代理状态；停止/退出前尝试恢复，恢复失败或仍有归属时显示阻塞式可操作面板（失败原因、重试恢复、手工恢复指引、明确强制退出），不静默退出或假成功；窗口关闭被拦截直到用户决策。状态机纯逻辑测试（无需恢复/成功/失败/重试/取消/强制退出/幂等），已拥有资源缺少恢复结果判为失败而不是成功；生产停止/重试/退出共用 `evaluate_recovery`，不可读/无效的工具链快照按需恢复处理。恢复结果可注入 fake，不触碰真实注册表或工具链配置，真实系统恢复由用户实机验收。
 - 开机自启：仅在 Windows 当前用户 `HKCU\...\Run` 写 `DevSidecarGPUI` 值（无管理员/UAC/服务），默认关闭；设置页开关显式触发、成功/失败提示；读取时只把明确的 NotFound 视为未设置，权限/解码等错误显示失败而不当成关闭；保存前校验可执行路径与参数，删除只删本应用值，检测指向其他路径的同名旧项并提示而不静默覆盖；注册表经可注入后端，测试用内存 fake 与纯结果解析，不触碰真实注册表，真实登录启动由用户实机验收。
-- 应用图标与版本元数据：Windows release 构建通过 `crates/ds-gpui/build.rs` + `winresource` 嵌入 ICO 图标（用户提供的插画裁剪为 360×360 源图，圆角蒙版导出 16–256 多尺寸）与 VERSIONINFO（FileVersion/ProductVersion 取工作区版本 `CARGO_PKG_VERSION`，当前 `0.7.1`；FileDescription/ProductName 为 `DevSidecar GPUI`，OriginalFilename 为 `dev-sidecar-gpui.exe`）；窗口标题与“关于与迁移”页显示版本。CI 在 release 构建后读取 `FileVersionInfo` 校验版本与描述字段，并解析 PE 资源目录确认 `RT_ICON`、`RT_GROUP_ICON`、`RT_VERSION` 存在。图标/版本资源是构建期静态资产，不联网、不改运行时权限。
+- 应用图标与版本元数据：Windows release 构建通过 `crates/ds-gpui/build.rs` + `winresource` 嵌入 ICO 图标（用户提供的插画裁剪为 360×360 源图，圆角蒙版导出 16–256 多尺寸）与 VERSIONINFO（FileVersion/ProductVersion 取工作区版本 `CARGO_PKG_VERSION`，当前 `0.8.0`；FileDescription/ProductName 为 `DevSidecar GPUI`，OriginalFilename 为 `dev-sidecar-gpui.exe`）；窗口标题与“关于与迁移”页显示版本。CI 在 release 构建后读取 `FileVersionInfo` 校验版本与描述字段，并解析 PE 资源目录确认 `RT_ICON`、`RT_GROUP_ICON`、`RT_VERSION` 存在。图标/版本资源是构建期静态资产，不联网、不改运行时权限。
 - 规则模板库：11 个内置静态模板 key/id 唯一、默认停用，可逐一单独编译并在启用状态下通过规则审计零发现；语义匹配按 host/path/action 识别已有规则（忽略 id、名称、描述与启用状态），同 ID 不同规则不误判；实例化对已占用 ID 生成 `-2`、`-3` 唯一后缀并保持停用与动作不变。
 - 本地 JSON5 规则安全导入：合法 `server.intercepts` 中的静态 `redirect`/`proxy` 转为默认停用规则（`redirect` 缺 scheme 时补 `https://` 并解析校验，拒绝内嵌凭据；`proxy` 仅允许静态主机+可选端口，拒绝路径/查询/片段/凭据）；脚本、`tampermonkeyScript`、`sni`、`unVerifySsl`/`rejectUnauthorized`、头/内容替换、`exclusions` 等未知字段与动态 `${...}`/空白/换行一律拒绝且原因不回显值；畸形 JSON5、超过 512 KiB 或超过 256 条规则终止导入、零写入；生成的规则 ID 与既有规则去重（`-2`/`-3`…），非规则段逐项标记为已跳过；6 项单元测试用哨兵值确认拒绝原因不泄露脚本 URL/凭据。
 - CA 生成、持久化重载、指纹稳定性、叶证书缓存与重置；
