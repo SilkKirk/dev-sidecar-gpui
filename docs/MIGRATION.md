@@ -42,6 +42,7 @@
 | 规则热更新 | ✅ 已实现 | 切换开关时原子替换规则表 |
 | 流量统计 / 最近请求 / JSONL 日志 | ✅ 已实现；可靠性待补 | 查询串与请求头不落盘；写失败静默、无轮转等限制见新方案 W08 |
 | 原生桌面 UI | ✅ 已实现 | 八个页面；无 Vue/WebView |
+| 只读当前生效概览 | ✅ 已实现（只读，未实机验证） | 关于页展示配置来源（现有文件/首次生成/失败回退默认）、已保存与运行中实际监听、当前内存行为配置、规则启用数、工具链 Applied/Modified/Invalid 计数、系统代理能力/读取状态/归属标记及未验证边界；不编辑 JSON5、不写配置。首批 `ds-gpui` 纯逻辑测试覆盖来源与监听/健康摘要，不测渲染细节 |
 | Windows 当前用户系统代理 | ✅ 已实现（老版本可恢复性仍有边界） | 启动自动/手动设置，停止/退出恢复；原值快照/恢复仅 fake 与静态核对，真实注册表重启仍待用户实机；状态读取/解析失败已改为可观察错误，不再伪装未开启，完整事务见新方案 W04 |
 | Git / npm / pip / Yarn Classic / Yarn Berry 本地代理配置 | ✅ 已实现（工具链迁移增量） | 显式应用、状态检查与快照恢复；代理动作只写用户级代理键，不关闭 TLS 校验、不写环境变量（包源有独立显式预设，Yarn 不生成片段）；Yarn Classic 支持 `~/.yarnrc` 的 `proxy`/`https-proxy`/`registry`，Yarn Berry 支持用户主目录 `~/.yarnrc.yml` 顶层 `httpProxy`/`httpsProxy`/`npmRegistryServer`（不改项目级 rc，可能被更近层配置覆盖），两者复用快照与脱敏展示；Git 可按 `toolchain.git_no_proxy` 写入精确主机/单标签 `*` 的 URL 级空代理覆盖并随快照清理旧覆盖；应用私有快照用原子私有写入，Windows ACL 已实现但真实工具配置/崩溃恢复仍见新方案 W10 |
 | npm / pip / Yarn HTTPS 包源预设切换 | ✅ 已实现（工具链迁移增量） | npm 官方/npmmirror/腾讯云/华为云（registry）、pip 官方/清华/阿里云/腾讯云/华为云（[global] index-url）；Yarn Classic 复用 npm 预设写 `registry`，Yarn Berry 写顶层 `npmRegistryServer`；预设表由 core `package_source_presets` 统一提供并测试校验；显式按钮、HTTPS-only、与代理共用原文快照；仅管理 `registry`/`[global] index-url`，不清理其他范围或 extra 源；代理停止/退出只清除代理，显式包源持久保留至手动整体恢复；开发工具卡片只读脱敏展示当前文件实际源（区别于已应用快照） |
