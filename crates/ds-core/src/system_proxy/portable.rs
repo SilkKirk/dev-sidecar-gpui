@@ -472,9 +472,8 @@ mod macos {
                 let secure = parse_proxy_output(&secure.stdout).with_context(|| {
                     format!("无法解析 macOS 网络服务 {service} 的 HTTPS 代理状态")
                 })?;
-                let bypass_domains = parse_bypass_output(&bypass.stdout).with_context(|| {
-                    format!("无法解析 macOS 网络服务 {service} 的代理绕过列表")
-                })?;
+                let bypass_domains = parse_bypass_output(&bypass.stdout)
+                    .with_context(|| format!("无法解析 macOS 网络服务 {service} 的代理绕过列表"))?;
                 snapshots.push(MacOsServiceProxy {
                     service,
                     web: web.into_endpoint(),
@@ -500,7 +499,8 @@ mod macos {
                 for endpoint in [&service.web, &service.secure] {
                     if endpoint.enabled
                         && server.is_none()
-                        && let (Some(host), Some(port)) = (endpoint.server.as_deref(), endpoint.port)
+                        && let (Some(host), Some(port)) =
+                            (endpoint.server.as_deref(), endpoint.port)
                     {
                         server = Some(format_macos_endpoint(host, port));
                     }
@@ -1265,25 +1265,19 @@ mod tests {
                         (false, "", 0),
                         &["localhost", "*.local"]
                     ),
-                    mac_service(
-                        "USB LAN",
-                        (false, "", 0),
-                        (true, "secure.corp", 8443),
-                        &[]
-                    ),
+                    mac_service("USB LAN", (false, "", 0), (true, "secure.corp", 8443), &[]),
                 ],
             }
         );
         let calls = proxy.runner.calls();
         assert_eq!(calls.len(), 7);
         assert!(calls.iter().all(|(program, _)| program == "networksetup"));
-        assert!(calls.iter().all(|(_, args)| {
-            !args.iter().any(|argument| argument.contains("Thunderbolt"))
-        }));
-        assert_eq!(
-            calls[1],
-            call("networksetup", &["-getwebproxy", "Wi-Fi"])
+        assert!(
+            calls
+                .iter()
+                .all(|(_, args)| { !args.iter().any(|argument| argument.contains("Thunderbolt")) })
         );
+        assert_eq!(calls[1], call("networksetup", &["-getwebproxy", "Wi-Fi"]));
         assert_eq!(
             calls[5],
             call("networksetup", &["-getsecurewebproxy", "USB LAN"])
@@ -1304,16 +1298,13 @@ mod tests {
                     (false, "", 0),
                     &["localhost", "*.local"],
                 ),
-                mac_service(
-                    "USB LAN",
-                    (false, "", 0),
-                    (true, "secure.corp", 8443),
-                    &[],
-                ),
+                mac_service("USB LAN", (false, "", 0), (true, "secure.corp", 8443), &[]),
             ],
         };
         let runner = FakeRunner::with(vec![
-            ok("An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n*Thunderbolt Bridge\nUSB LAN\n"),
+            ok(
+                "An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n*Thunderbolt Bridge\nUSB LAN\n",
+            ),
             ok(""),
             ok(""),
             ok(""),
@@ -1332,17 +1323,15 @@ mod tests {
             calls[1],
             call(
                 "networksetup",
-                &[
-                    "-setproxybypassdomains",
-                    "Wi-Fi",
-                    "localhost",
-                    "*.local"
-                ]
+                &["-setproxybypassdomains", "Wi-Fi", "localhost", "*.local"]
             )
         );
         assert_eq!(
             calls[2],
-            call("networksetup", &["-setwebproxy", "Wi-Fi", "proxy.corp", "8080"])
+            call(
+                "networksetup",
+                &["-setwebproxy", "Wi-Fi", "proxy.corp", "8080"]
+            )
         );
         assert_eq!(
             calls[3],
@@ -1383,12 +1372,7 @@ mod tests {
     #[test]
     fn macos_restore_refuses_service_changes_and_snapshot_validation_rejects_bad_fields() {
         let original = MacOsOriginalProxy {
-            services: vec![mac_service(
-                "Wi-Fi",
-                (false, "", 0),
-                (false, "", 0),
-                &[],
-            )],
+            services: vec![mac_service("Wi-Fi", (false, "", 0), (false, "", 0), &[])],
         };
         let runner = FakeRunner::with(vec![ok(
             "An asterisk (*) denotes that a network service is disabled.\nWi-Fi\nUSB LAN\n",
@@ -1420,9 +1404,7 @@ mod tests {
         assert!(validate_macos_original(&invalid).is_err());
         assert!(macos::parse_bypass_output("ok\n").is_ok());
         assert!(macos::parse_bypass_output("ok\0bad\n").is_err());
-        assert!(
-            macos::parse_bypass_output(&format!("{}\n", "a".repeat(1025))).is_err()
-        );
+        assert!(macos::parse_bypass_output(&format!("{}\n", "a".repeat(1025))).is_err());
     }
 
     #[test]
