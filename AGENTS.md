@@ -374,6 +374,11 @@ cargo build --release -p ds-gpui
 - 行为开关显示的是当前内存配置值，不宣称逐项已是运行态；服务级选项按其重启语义提示。工具链 `Applied`、`Modified`、`Invalid`、`NotApplied` 分开计数，Modified/Invalid 不能被概览归为未应用。系统代理状态未知必须显示未知，不能显示为未开启；`system_proxy_owned` 仅为本进程标记，不代表系统代理一定未开启。
 - `config_origin_for`、`listener_summary`、`toolchain_health`、`toggle_text` 为纯逻辑，至少有配置来源、停止/运行监听与工具链计数的 `ds-gpui` 单元测试；不测 GPUI 渲染细节。`ds-gpui` 测试在 Windows workspace job 计入 `cargo test --workspace`，不代表 Ubuntu GPUI 或真实 GUI 已验证。
 
+### 6.17 保存失败回滚与实机验收记录（W09）
+
+- 单值配置保存（端口、服务开关、DNS 布尔项、完整配置恢复等）必须通过共享 `rollback_on_save_error` 在保存返回错误时恢复旧值并向上返回原错误，成功才保留新值；不得只在提示中声称已回滚而遗漏内存字段。必须有纯逻辑测试验证成功保留新值、失败恢复旧值与错误透传。规则编译/热更新/回滚、自启注册表副作用、系统代理/工具链恢复等多步流程保留各自显式补偿，不得用该单值 helper 掩盖部分失败。
+- 实机验收记录使用 [docs/MANUAL-ACCEPTANCE.md](docs/MANUAL-ACCEPTANCE.md) 模板，按 Windows、macOS、Ubuntu GNOME 填写系统/桌面/候选 commit/run/产物/日期及通过/失败/未测。空模板必须保持“未测”；不得把 CI、编译通过、纯逻辑测试或 fake 后端填入实机“通过”。无法安全模拟保存失败、没有目标平台候选产物或不具备平台命令时不伪造结果，写明原因。
+
 ## 7. GPUI 界面规范
 
 - `gpui` 与 `gpui_platform` 必须保持相同版本（当前 `0.3.0`），由 `Cargo.lock` 锁定。
