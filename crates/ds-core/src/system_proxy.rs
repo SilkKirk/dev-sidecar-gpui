@@ -201,9 +201,7 @@ mod platform {
                 return Err(error).context("无法读取系统代理 ProxyServer，状态未知");
             }
         };
-        let server = raw_server
-            .clone()
-            .filter(|value| !value.trim().is_empty());
+        let server = raw_server.clone().filter(|value| !value.trim().is_empty());
         let proxy_override = match key.get_value::<String, _>("ProxyOverride") {
             Ok(value) => Some(value),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,

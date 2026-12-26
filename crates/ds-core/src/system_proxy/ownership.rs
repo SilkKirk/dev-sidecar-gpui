@@ -189,7 +189,9 @@ fn save_record(home: &Path, record: &SystemProxyOwnership) -> Result<()> {
 /// wrote. A marker pointing elsewhere is not proof of ownership and must not
 /// cause automatic disabling of a user's later proxy change.
 pub fn ownership_matches(status: &SystemProxyStatus, record: &SystemProxyOwnership) -> bool {
-    if !status.enabled || !status.supported || status.server.as_deref() != Some(record.endpoint.as_str())
+    if !status.enabled
+        || !status.supported
+        || status.server.as_deref() != Some(record.endpoint.as_str())
     {
         return false;
     }
@@ -314,14 +316,7 @@ fn enable_with_snapshot_backend(
     status_fn: impl FnOnce() -> Result<SystemProxyStatus>,
 ) -> Result<()> {
     enable_with_applied_backend(
-        home,
-        address,
-        bypass,
-        original,
-        None,
-        enable_fn,
-        restore_fn,
-        status_fn,
+        home, address, bypass, original, None, enable_fn, restore_fn, status_fn,
     )
 }
 
@@ -902,7 +897,10 @@ mod tests {
             http_port: 31181,
             https_host: "127.0.0.1".into(),
             https_port,
-            ignore_hosts: ignore_hosts.iter().map(|value| (*value).to_string()).collect(),
+            ignore_hosts: ignore_hosts
+                .iter()
+                .map(|value| (*value).to_string())
+                .collect(),
         })
     }
 
@@ -921,10 +919,7 @@ mod tests {
         let windows = windows_observed(Some(1), endpoint, Some("localhost;127.*"));
         let record =
             SystemProxyOwnership::with_observation(endpoint, None, Some(windows.clone())).unwrap();
-        assert!(ownership_matches(
-            &enabled_status_with(windows),
-            &record
-        ));
+        assert!(ownership_matches(&enabled_status_with(windows), &record));
 
         for changed in [
             windows_observed(Some(1), endpoint, None),
@@ -969,7 +964,10 @@ mod tests {
         let serialized = fs::read_to_string(ownership_path(&home)).unwrap();
         assert!(serialized.contains("\"version\": 3"));
         assert!(serialized.contains("\"applied\""));
-        assert_eq!(load_ownership(&home).unwrap().unwrap().applied, record.applied);
+        assert_eq!(
+            load_ownership(&home).unwrap().unwrap().applied,
+            record.applied
+        );
         let path = ownership_path(&home);
         fs::write(&path, br#"{"version":2,"endpoint":"127.0.0.1:31181"}"#).unwrap();
         let legacy = load_ownership(&home).unwrap().unwrap();
@@ -994,11 +992,7 @@ mod tests {
                 Some(&windows_original),
             )
             .unwrap(),
-            Some(windows_observed(
-                Some(1),
-                endpoint,
-                Some("localhost;127.*")
-            ))
+            Some(windows_observed(Some(1), endpoint, Some("localhost;127.*")))
         );
         assert_eq!(
             expected_applied_observation(endpoint, &[], Some(&windows_original)).unwrap(),
@@ -1026,7 +1020,10 @@ mod tests {
                 http_port: 31181,
                 https_host: "127.0.0.1".into(),
                 https_port: 31181,
-                ignore_hosts: ignore_hosts.iter().map(|value| (*value).to_string()).collect(),
+                ignore_hosts: ignore_hosts
+                    .iter()
+                    .map(|value| (*value).to_string())
+                    .collect(),
             }))
         };
         assert_eq!(kept_bypass, expected_gnome(&["intranet.local"]).unwrap());
@@ -1057,12 +1054,8 @@ mod tests {
         );
         let oversized = windows_observed(Some(1), "127.0.0.1:31181", Some(&"a".repeat(8193)));
         assert!(
-            SystemProxyOwnership::with_observation(
-                "127.0.0.1:31181",
-                None,
-                Some(oversized)
-            )
-            .is_err()
+            SystemProxyOwnership::with_observation("127.0.0.1:31181", None, Some(oversized))
+                .is_err()
         );
     }
 
@@ -1119,7 +1112,10 @@ mod tests {
             );
             assert!(result.is_err());
             assert!(!called.get(), "changed fields must not be overwritten");
-            assert_eq!(load_ownership(&home).unwrap().unwrap().original, Some(original.clone()));
+            assert_eq!(
+                load_ownership(&home).unwrap().unwrap().original,
+                Some(original.clone())
+            );
         }
 
         let restored = RefCell::new(None);
