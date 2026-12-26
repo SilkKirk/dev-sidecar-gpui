@@ -2907,7 +2907,11 @@ mod tests {
                 assert!(!label.is_empty());
                 assert!(!slug.is_empty());
                 assert_eq!(normalize_package_source_url(url).unwrap(), url);
-                for shell in [ShellFlavor::PowerShell, ShellFlavor::Cmd, ShellFlavor::Posix] {
+                for shell in [
+                    ShellFlavor::PowerShell,
+                    ShellFlavor::Cmd,
+                    ShellFlavor::Posix,
+                ] {
                     let snippet = package_source_environment_snippet(tool, url, shell).unwrap();
                     assert!(snippet.contains(url));
                 }
