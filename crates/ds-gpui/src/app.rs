@@ -19,10 +19,9 @@ use ds_core::{
     autostart_supported, block_after_failure, blocked_message, command_line, convert_rule_text,
     default_home, evaluate_recovery, export_config_backup, export_rule_bundle,
     generate_pac_preview, package_source_environment_snippet, package_source_presets,
-    parse_config_backup,
-    parse_rule_bundle, plan_autostart, plan_from_finding, plan_rule_bundle_apply,
-    preview_config_backup, preview_rule_bundle, rule_templates, run_github_diagnostics_blocking,
-    run_routing_probes_blocking, system_proxy, undo_plan,
+    parse_config_backup, parse_rule_bundle, plan_autostart, plan_from_finding,
+    plan_rule_bundle_apply, preview_config_backup, preview_rule_bundle, rule_templates,
+    run_github_diagnostics_blocking, run_routing_probes_blocking, system_proxy, undo_plan,
 };
 #[cfg(windows)]
 use ds_core::{
