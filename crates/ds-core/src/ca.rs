@@ -369,7 +369,7 @@ fn acquire_ca_operation_lock(
     let ca_dir = home.join("ca");
     fs::create_dir_all(&ca_dir)
         .with_context(|| format!("无法创建证书目录 {}", ca_dir.display()))?;
-    let path = ca_dir.join(CA_OPERATION_LOCK_FILE);
+    let path = CertificateAuthority::operation_lock_path(home);
     let file = crate::state_file::open_private_lock(&path)
         .with_context(|| format!("无法打开根证书操作锁 {}", path.display()))?;
     let deadline = Instant::now() + wait;
