@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::rules::{Rule, RuleSet};
+use crate::rules::{Rule, RuleSet, normalize_host_pattern};
 
 pub const RULE_BUNDLE_FORMAT: &str = "dev-sidecar-gpui.rules";
 pub const RULE_BUNDLE_VERSION: u32 = 1;
@@ -185,7 +185,7 @@ pub fn preview_rule_bundle(current: &[Rule], text: &str) -> Result<RuleBundlePre
             continue;
         }
         let same_semantics = current.iter().any(|existing| {
-            existing.host == rule.host
+            normalize_host_pattern(&existing.host) == normalize_host_pattern(&rule.host)
                 && existing.path == rule.path
                 && existing.action == rule.action
         });
@@ -343,6 +343,23 @@ mod tests {
         assert_eq!(preview.identical_ids, vec!["same"]);
         assert_eq!(preview.changed_ids, vec!["changed"]);
         assert_eq!(preview.added_ids, vec!["alias", "new"]);
+        assert_eq!(preview.same_semantics_ids, vec!["alias"]);
+    }
+
+    #[test]
+    fn bundle_same_semantics_normalizes_non_regex_host_patterns() {
+        let current = vec![rule("current", "Example.COM.", ".*", Action::Pass)];
+        let bundle_rules = vec![rule("alias", "example.com", ".*", Action::Pass)];
+        let text = serde_json::to_string_pretty(&RuleBundleWire {
+            format: RULE_BUNDLE_FORMAT.into(),
+            version: RULE_BUNDLE_VERSION,
+            rules: bundle_rules,
+        })
+        .unwrap();
+        let preview = preview_rule_bundle(&current, &text).unwrap();
+        assert!(preview.identical_ids.is_empty());
+        assert!(preview.changed_ids.is_empty());
+        assert_eq!(preview.added_ids, vec!["alias"]);
         assert_eq!(preview.same_semantics_ids, vec!["alias"]);
     }
 

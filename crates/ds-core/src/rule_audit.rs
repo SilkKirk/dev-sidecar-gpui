@@ -10,7 +10,7 @@
 
 use regex::RegexBuilder;
 
-use crate::rules::Rule;
+use crate::rules::{Rule, is_regex_host_pattern, normalize_host_pattern};
 
 /// Maximum enabled rules analyzed pairwise.
 pub const MAX_AUDIT_RULES: usize = 500;
@@ -33,17 +33,17 @@ pub enum HostSet {
 
 /// Reduce a host pattern to a provable form.
 pub fn parse_host(pattern: &str) -> HostSet {
-    let trimmed = pattern.trim();
-    if pattern_is_catch_all(trimmed) {
+    let pattern = normalize_host_pattern(pattern);
+    if pattern_is_catch_all(&pattern) {
         return HostSet::Any;
     }
-    if is_regex_host(trimmed) {
-        return HostSet::Unknown(trimmed.to_string());
+    if is_regex_host_pattern(&pattern) {
+        return HostSet::Unknown(pattern);
     }
-    if trimmed.contains('*') || trimmed.contains('?') {
-        return HostSet::Glob(trimmed.to_ascii_lowercase());
+    if pattern.contains('*') || pattern.contains('?') {
+        return HostSet::Glob(pattern);
     }
-    HostSet::Literal(trimmed.to_ascii_lowercase())
+    HostSet::Literal(pattern)
 }
 
 fn pattern_is_catch_all(pattern: &str) -> bool {
@@ -55,15 +55,6 @@ fn pattern_is_catch_all(pattern: &str) -> bool {
             pattern,
             "^.*$" | "^.*" | "^.+$" | "^.+" | "^(.+)$" | "^(.*)$"
         )
-}
-
-fn is_regex_host(pattern: &str) -> bool {
-    pattern.starts_with('^')
-        || pattern.ends_with('$')
-        || pattern.contains('(')
-        || pattern.contains('[')
-        || pattern.contains('|')
-        || pattern.contains('\\')
 }
 
 /// Match a host glob against a literal. The glob was validated by
@@ -297,6 +288,23 @@ mod tests {
         assert!(parse_host("*").contains(&parse_host("example.com")));
         assert!(parse_host("*.example.com").contains(&parse_host("a.example.com")));
         assert!(!parse_host("example.com").contains(&parse_host("*.example.com")));
+    }
+
+    #[test]
+    fn host_proof_normalizes_non_regex_patterns_but_preserves_regex_spelling() {
+        assert_eq!(
+            parse_host(" Example.COM. "),
+            HostSet::Literal("example.com".into())
+        );
+        assert_eq!(
+            parse_host(" *.Example.COM. "),
+            HostSet::Glob("*.example.com".into())
+        );
+        assert_eq!(parse_host("*."), HostSet::Any);
+        assert_eq!(
+            parse_host(r"^Example\.COM\.$"),
+            HostSet::Unknown(r"^Example\.COM\.$".into())
+        );
     }
 
     #[test]
