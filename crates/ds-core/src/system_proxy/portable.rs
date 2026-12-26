@@ -679,7 +679,7 @@ mod macos {
         })
     }
 
-    fn parse_bypass_output(stdout: &str) -> Result<Vec<String>> {
+    pub(super) fn parse_bypass_output(stdout: &str) -> Result<Vec<String>> {
         let mut domains = Vec::new();
         for line in stdout.lines() {
             let domain = line.trim();
@@ -1407,9 +1407,11 @@ mod tests {
         };
         invalid.services[0].bypass_domains = vec!["*.local".into(); 129];
         assert!(validate_macos_original(&invalid).is_err());
-        assert!(parse_bypass_output("ok\n").is_ok());
-        assert!(parse_bypass_output("ok\0bad\n").is_err());
-        assert!(parse_bypass_output(&format!("{}\n", "a".repeat(1025))).is_err());
+        assert!(macos::parse_bypass_output("ok\n").is_ok());
+        assert!(macos::parse_bypass_output("ok\0bad\n").is_err());
+        assert!(
+            macos::parse_bypass_output(&format!("{}\n", "a".repeat(1025))).is_err()
+        );
     }
 
     #[test]
