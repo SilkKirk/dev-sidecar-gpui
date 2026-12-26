@@ -122,9 +122,9 @@ pub const PIP_SOURCE_PRESETS: [PackageSourcePreset; 5] = [
 
 pub fn package_source_presets(tool: Tool) -> &'static [PackageSourcePreset] {
     match tool {
-        Tool::Npm => &NPM_SOURCE_PRESETS,
+        Tool::Npm | Tool::YarnClassic | Tool::YarnBerry => &NPM_SOURCE_PRESETS,
         Tool::Pip => &PIP_SOURCE_PRESETS,
-        Tool::Git | Tool::YarnClassic | Tool::YarnBerry => &[],
+        Tool::Git => &[],
     }
 }
 
@@ -446,13 +446,14 @@ impl ToolchainManager {
         self.apply_setting(tool, SettingValue::Proxy(proxy_url))
     }
 
-    /// Switch npm's user `registry` or pip's `[global] index-url` to an HTTPS source.
+    /// Switch npm/Yarn Classic's user `registry`, Yarn Berry's top-level
+    /// `npmRegistryServer`, or pip's `[global] index-url` to an HTTPS source.
     ///
     /// This shares the original snapshot with proxy settings: applying one never removes
     /// the other, and `restore` returns the whole file to its pre-application content.
     pub fn set_package_source(&self, tool: Tool, source_url: &str) -> Result<()> {
-        if matches!(tool, Tool::Git | Tool::YarnClassic | Tool::YarnBerry) {
-            bail!("{} 集成当前仅管理本地代理，不支持切换包源", tool.key());
+        if tool == Tool::Git {
+            bail!("Git 集成仅管理本地代理，不支持切换包源");
         }
         let source_url = normalize_package_source_url(source_url)?;
         self.apply_setting(tool, SettingValue::PackageSource(source_url))
@@ -653,11 +654,17 @@ impl ToolchainManager {
             }),
             Tool::YarnClassic => match setting {
                 SettingValue::Proxy(url) => Ok(set_yarnrc_proxy(before.unwrap_or(""), url)),
-                SettingValue::PackageSource(_) => bail!("Yarn Classic 集成当前不管理包源"),
+                SettingValue::PackageSource(url) => Ok(set_yarnrc_values(
+                    before.unwrap_or(""),
+                    &[("registry", url)],
+                )),
             },
             Tool::YarnBerry => match setting {
                 SettingValue::Proxy(url) => Ok(set_yarn_berry_proxy(before.unwrap_or(""), url)),
-                SettingValue::PackageSource(_) => bail!("Yarn Berry 集成当前不管理包源"),
+                SettingValue::PackageSource(url) => Ok(set_yarn_berry_values(
+                    before.unwrap_or(""),
+                    &[("npmRegistryServer", url)],
+                )),
             },
         }
     }
@@ -1046,8 +1053,8 @@ fn observe_package_source(tool: Tool, current: Option<&str>) -> Option<String> {
         Tool::Git => return None,
         Tool::Npm => npmrc_registry(text)?,
         Tool::Pip => pip_global_index_url(text)?,
-        Tool::YarnClassic => return None,
-        Tool::YarnBerry => return None,
+        Tool::YarnClassic => yarnrc_registry(text)?,
+        Tool::YarnBerry => yarn_berry_registry(text)?,
     };
     display_package_source(raw)
 }
@@ -1064,6 +1071,63 @@ fn npmrc_registry(original: &str) -> Option<&str> {
             .then(|| unquote_setting(value))
             .filter(|value| !value.is_empty())
     })
+}
+
+fn yarnrc_registry(original: &str) -> Option<&str> {
+    for line in original.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let key_end = trimmed
+            .find(|character: char| character.is_whitespace() || character == '=')
+            .unwrap_or(trimmed.len());
+        let key = &trimmed[..key_end];
+        if !key.eq_ignore_ascii_case("registry") {
+            continue;
+        }
+        let rest = trimmed[key_end..].trim_start();
+        let rest = rest.strip_prefix('=').unwrap_or(rest).trim();
+        let value = unquote_setting(rest);
+        if !value.is_empty() {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn yarn_berry_registry(original: &str) -> Option<&str> {
+    for line in original.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.len() != line.len() || trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if yaml_top_level_key(line) != Some("npmRegistryServer") {
+            continue;
+        }
+        if let Some(value) = yaml_top_level_value(line)
+            && !value.is_empty()
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn yaml_top_level_value(content: &str) -> Option<&str> {
+    let (_, value) = content.split_once(':')?;
+    let value = value.trim();
+    if let Some(stripped) = value.strip_prefix('"') {
+        return stripped.split_once('"').map(|(inner, _)| inner);
+    }
+    if let Some(stripped) = value.strip_prefix('\'') {
+        return stripped.split_once('\'').map(|(inner, _)| inner);
+    }
+    let value = value
+        .split_once(" #")
+        .map_or(value, |(before_comment, _)| before_comment)
+        .trim();
+    (!value.is_empty()).then_some(value)
 }
 
 fn pip_global_index_url(original: &str) -> Option<&str> {
@@ -1798,24 +1862,12 @@ mod tests {
     }
 
     #[test]
-    fn yarn_classic_only_manages_proxy_and_rejects_external_edits() {
+    fn yarn_classic_observes_registry_and_rejects_external_edits() {
         let root = temp_root();
         let manager = manager_for(&root);
         let path = manager.config_path(Tool::YarnClassic).to_path_buf();
         let original = "registry \"https://registry.yarnpkg.com\"\n--network-timeout 100000\n";
         write_file(&path, original);
-
-        assert!(
-            manager
-                .set_package_source(Tool::YarnClassic, "https://registry.npmmirror.com/")
-                .is_err()
-        );
-        assert_eq!(fs::read_to_string(&path).unwrap(), original);
-        assert_eq!(
-            manager.inspect(Tool::YarnClassic).state,
-            ToolchainState::NotApplied
-        );
-        assert!(!manager.state_path(Tool::YarnClassic).exists());
 
         let proxy = "http://127.0.0.1:45691";
         manager.apply(Tool::YarnClassic, proxy).unwrap();
@@ -1823,7 +1875,10 @@ mod tests {
             fs::read_to_string(&path).unwrap(),
             format!("{original}proxy \"{proxy}\"\nhttps-proxy \"{proxy}\"\n")
         );
-        assert_eq!(manager.inspect(Tool::YarnClassic).observed_source, None);
+        assert_eq!(
+            manager.inspect(Tool::YarnClassic).observed_source.as_deref(),
+            Some("https://registry.yarnpkg.com/")
+        );
         assert!(
             package_source_environment_snippet(
                 Tool::YarnClassic,
@@ -1848,6 +1903,70 @@ mod tests {
         assert!(manager.clear_proxy(Tool::YarnClassic).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), externally_modified);
         assert!(manager.state_path(Tool::YarnClassic).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn yarn_classic_shares_proxy_and_registry_snapshot() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::YarnClassic).to_path_buf();
+        let original = "registry \"https://registry.yarnpkg.com\"\n--network-timeout 100000\n";
+        write_file(&path, original);
+        let source = "https://registry.npmmirror.com/";
+        let proxy = "http://127.0.0.1:45696";
+
+        manager.set_package_source(Tool::YarnClassic, source).unwrap();
+        let sourced = fs::read_to_string(&path).unwrap();
+        assert!(sourced.contains(&format!("registry \"{source}\"\n")));
+        assert!(sourced.contains("--network-timeout 100000\n"));
+        assert_eq!(
+            manager.inspect(Tool::YarnClassic).observed_source.as_deref(),
+            Some(source)
+        );
+        assert!(
+            manager
+                .set_package_source(Tool::YarnClassic, "http://insecure.example/")
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), sourced);
+        assert!(
+            package_source_environment_snippet(
+                Tool::YarnClassic,
+                source,
+                ShellFlavor::Posix
+            )
+            .is_err()
+        );
+
+        manager.apply(Tool::YarnClassic, proxy).unwrap();
+        let combined = fs::read_to_string(&path).unwrap();
+        assert!(combined.contains(&format!("registry \"{source}\"\n")));
+        assert!(combined.contains(&format!("proxy \"{proxy}\"\n")));
+        assert!(combined.contains(&format!("https-proxy \"{proxy}\"\n")));
+        let status = manager.inspect(Tool::YarnClassic);
+        assert!(matches!(status.state, ToolchainState::Applied));
+        assert_eq!(status.applied_proxy.as_deref(), Some(proxy));
+        assert_eq!(status.applied_source.as_deref(), Some(source));
+        assert_eq!(status.observed_source.as_deref(), Some(source));
+
+        assert!(manager.clear_proxy(Tool::YarnClassic).unwrap());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("registry \"{source}\"\n--network-timeout 100000\n")
+        );
+        let sourced_only = manager.inspect(Tool::YarnClassic);
+        assert!(matches!(sourced_only.state, ToolchainState::Applied));
+        assert_eq!(sourced_only.applied_proxy, None);
+        assert_eq!(sourced_only.applied_source.as_deref(), Some(source));
+        assert!(!manager.clear_proxy(Tool::YarnClassic).unwrap());
+
+        manager.restore(Tool::YarnClassic).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(
+            manager.inspect(Tool::YarnClassic).state,
+            ToolchainState::NotApplied
+        );
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1943,24 +2062,12 @@ mod tests {
     }
 
     #[test]
-    fn yarn_berry_only_manages_proxy_and_rejects_package_source_or_external_edits() {
+    fn yarn_berry_observes_registry_and_rejects_external_edits() {
         let root = temp_root();
         let manager = manager_for(&root);
         let path = manager.config_path(Tool::YarnBerry).to_path_buf();
         let original = "nodeLinker: pnp\nnpmRegistryServer: \"https://registry.yarnpkg.com\"\n";
         write_file(&path, original);
-
-        assert!(
-            manager
-                .set_package_source(Tool::YarnBerry, "https://registry.npmmirror.com/")
-                .is_err()
-        );
-        assert_eq!(fs::read_to_string(&path).unwrap(), original);
-        assert_eq!(
-            manager.inspect(Tool::YarnBerry).state,
-            ToolchainState::NotApplied
-        );
-        assert!(!manager.state_path(Tool::YarnBerry).exists());
 
         let proxy = "http://127.0.0.1:45694";
         manager.apply(Tool::YarnBerry, proxy).unwrap();
@@ -1968,7 +2075,10 @@ mod tests {
             fs::read_to_string(&path).unwrap(),
             format!("{original}httpProxy: \"{proxy}\"\nhttpsProxy: \"{proxy}\"\n")
         );
-        assert_eq!(manager.inspect(Tool::YarnBerry).observed_source, None);
+        assert_eq!(
+            manager.inspect(Tool::YarnBerry).observed_source.as_deref(),
+            Some("https://registry.yarnpkg.com/")
+        );
         assert!(
             package_source_environment_snippet(
                 Tool::YarnBerry,
@@ -1993,6 +2103,107 @@ mod tests {
         assert!(manager.clear_proxy(Tool::YarnBerry).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), externally_modified);
         assert!(manager.state_path(Tool::YarnBerry).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn yarn_berry_shares_proxy_and_registry_snapshot() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::YarnBerry).to_path_buf();
+        let original =
+            "nodeLinker: pnp\nnpmRegistryServer: \"https://registry.yarnpkg.com\"\n";
+        write_file(&path, original);
+        let source = "https://registry.npmmirror.com/";
+        let proxy = "http://127.0.0.1:45697";
+
+        manager.set_package_source(Tool::YarnBerry, source).unwrap();
+        let sourced = fs::read_to_string(&path).unwrap();
+        assert!(sourced.contains(&format!("npmRegistryServer: \"{source}\"\n")));
+        assert!(sourced.contains("nodeLinker: pnp\n"));
+        assert_eq!(
+            manager.inspect(Tool::YarnBerry).observed_source.as_deref(),
+            Some(source)
+        );
+        assert!(
+            manager
+                .set_package_source(Tool::YarnBerry, "http://insecure.example/")
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), sourced);
+        assert!(
+            package_source_environment_snippet(
+                Tool::YarnBerry,
+                source,
+                ShellFlavor::Cmd
+            )
+            .is_err()
+        );
+
+        manager.apply(Tool::YarnBerry, proxy).unwrap();
+        let combined = fs::read_to_string(&path).unwrap();
+        assert!(combined.contains(&format!("npmRegistryServer: \"{source}\"\n")));
+        assert!(combined.contains(&format!("httpProxy: \"{proxy}\"\n")));
+        assert!(combined.contains(&format!("httpsProxy: \"{proxy}\"\n")));
+        let status = manager.inspect(Tool::YarnBerry);
+        assert!(matches!(status.state, ToolchainState::Applied));
+        assert_eq!(status.applied_proxy.as_deref(), Some(proxy));
+        assert_eq!(status.applied_source.as_deref(), Some(source));
+        assert_eq!(status.observed_source.as_deref(), Some(source));
+
+        assert!(manager.clear_proxy(Tool::YarnBerry).unwrap());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("nodeLinker: pnp\nnpmRegistryServer: \"{source}\"\n")
+        );
+        let sourced_only = manager.inspect(Tool::YarnBerry);
+        assert!(matches!(sourced_only.state, ToolchainState::Applied));
+        assert_eq!(sourced_only.applied_proxy, None);
+        assert_eq!(sourced_only.applied_source.as_deref(), Some(source));
+        assert!(!manager.clear_proxy(Tool::YarnBerry).unwrap());
+
+        manager.restore(Tool::YarnBerry).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(
+            manager.inspect(Tool::YarnBerry).state,
+            ToolchainState::NotApplied
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn yarn_source_observation_sanitizes_credentials_queries_and_fragments() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let classic_path = manager.config_path(Tool::YarnClassic).to_path_buf();
+        let classic = "registry \"https://user:SENTINEL_SECRET@mirror.example:8443/npm/path?token=QUERY_SECRET#FRAGMENT_SECRET\"\n--network-timeout 100000\n";
+        write_file(&classic_path, classic);
+        let classic_status = manager.inspect(Tool::YarnClassic);
+        assert_eq!(classic_status.state, ToolchainState::NotApplied);
+        let observed = classic_status.observed_source.unwrap();
+        assert_eq!(
+            observed,
+            "https://mirror.example:8443/npm/path（已隐藏凭据/参数）"
+        );
+        assert!(!format!("{observed:?}").contains("SENTINEL"));
+        assert!(!observed.contains("QUERY_SECRET"));
+        assert!(!observed.contains("FRAGMENT_SECRET"));
+        assert_eq!(fs::read_to_string(&classic_path).unwrap(), classic);
+
+        let berry_path = manager.config_path(Tool::YarnBerry).to_path_buf();
+        let berry = "npmRegistryServer: \"https://user:OTHER_SECRET@mirror.example:8443/npm/path?token=QUERY_SECRET#FRAGMENT_SECRET\"\nnodeLinker: pnp\n";
+        write_file(&berry_path, berry);
+        let berry_status = manager.inspect(Tool::YarnBerry);
+        assert_eq!(berry_status.state, ToolchainState::NotApplied);
+        let observed = berry_status.observed_source.unwrap();
+        assert_eq!(
+            observed,
+            "https://mirror.example:8443/npm/path（已隐藏凭据/参数）"
+        );
+        assert!(!format!("{observed:?}").contains("OTHER_SECRET"));
+        assert!(!observed.contains("QUERY_SECRET"));
+        assert!(!observed.contains("FRAGMENT_SECRET"));
+        assert_eq!(fs::read_to_string(&berry_path).unwrap(), berry);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -2896,6 +3107,8 @@ mod tests {
     fn package_source_preset_table_is_unique_https_and_shell_safe() {
         for (tool, presets) in [
             (Tool::Npm, package_source_presets(Tool::Npm)),
+            (Tool::YarnClassic, package_source_presets(Tool::YarnClassic)),
+            (Tool::YarnBerry, package_source_presets(Tool::YarnBerry)),
             (Tool::Pip, package_source_presets(Tool::Pip)),
         ] {
             assert!(presets.len() >= 2);
@@ -2933,9 +3146,15 @@ mod tests {
             package_source_presets(Tool::Pip),
             PIP_SOURCE_PRESETS.as_slice()
         );
+        assert_eq!(
+            package_source_presets(Tool::YarnClassic),
+            NPM_SOURCE_PRESETS.as_slice()
+        );
+        assert_eq!(
+            package_source_presets(Tool::YarnBerry),
+            NPM_SOURCE_PRESETS.as_slice()
+        );
         assert!(package_source_presets(Tool::Git).is_empty());
-        assert!(package_source_presets(Tool::YarnClassic).is_empty());
-        assert!(package_source_presets(Tool::YarnBerry).is_empty());
     }
 
     #[test]

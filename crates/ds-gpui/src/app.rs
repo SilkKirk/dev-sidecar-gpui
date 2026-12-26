@@ -4508,12 +4508,12 @@ impl DevSidecarApp {
                 "global.proxy、global.index-url",
             ),
             Tool::YarnClassic => (
-                "写入用户主目录的 ~/.yarnrc（Yarn 1.x Classic）；仅管理 proxy 与 https-proxy，不适用于 Yarn Berry 的 .yarnrc.yml。",
-                "proxy、https-proxy",
+                "写入用户主目录的 ~/.yarnrc（Yarn 1.x Classic）；管理 proxy、https-proxy，并可选切换 registry 包源预设；保留注释与其他配置，不适用于 Berry .yarnrc.yml。",
+                "proxy、https-proxy、registry",
             ),
             Tool::YarnBerry => (
-                "写入用户主目录的 ~/.yarnrc.yml（Yarn 2+ Berry）；仅管理顶层 httpProxy 与 httpsProxy，不改项目级配置，其他 Yarn 设置/注释与他键保留。",
-                "httpProxy、httpsProxy",
+                "写入用户主目录的 ~/.yarnrc.yml（Yarn 2+ Berry）；管理顶层 httpProxy、httpsProxy，并可选切换 npmRegistryServer 包源预设；不改项目级配置，其他 Yarn 设置/注释与他键保留。",
+                "httpProxy、httpsProxy、npmRegistryServer",
             ),
         };
         let (state_text, state_fg, state_bg, can_restore, can_apply) = match &status.state {
