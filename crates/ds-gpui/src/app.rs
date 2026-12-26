@@ -832,9 +832,7 @@ impl DevSidecarApp {
             .read_from_clipboard()
             .and_then(|item| item.text())
             .ok_or_else(|| "剪贴板为空或不含可读文本".to_string())
-            .and_then(|text| {
-                parse_pac_domain_import(&text).map_err(|error| format!("{error:#}"))
-            });
+            .and_then(|text| parse_pac_domain_import(&text).map_err(|error| format!("{error:#}")));
         self.apply_pac_domain_import_result(result, "剪贴板", cx);
     }
 
@@ -3307,11 +3305,11 @@ impl DevSidecarApp {
                             })),
                     )
                     .child(
-                    button("从剪贴板导入", ButtonKind::Secondary)
-                        .id("pac-import-clipboard")
-                        .hover(|style| style.bg(rgb(PANEL_HOVER)))
-                        .on_click(cx.listener(|this, _, _, cx| this.import_pac_domains(cx))),
-                );
+                        button("从剪贴板导入", ButtonKind::Secondary)
+                            .id("pac-import-clipboard")
+                            .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| this.import_pac_domains(cx))),
+                    );
                 if self.pac_import.is_some() {
                     import_buttons = import_buttons.child(
                         button("清除导入", ButtonKind::Secondary)
@@ -6524,10 +6522,7 @@ mod tests {
 
         let valid = directory.join("valid.txt");
         std::fs::write(&valid, "||Example.COM.^\n").unwrap();
-        assert_eq!(
-            read_pac_import_file(&valid).unwrap(),
-            "||Example.COM.^\n"
-        );
+        assert_eq!(read_pac_import_file(&valid).unwrap(), "||Example.COM.^\n");
 
         let oversized = directory.join("oversized-sentinel.txt");
         std::fs::write(&oversized, vec![b'a'; PAC_IMPORT_MAX_BYTES + 1]).unwrap();
