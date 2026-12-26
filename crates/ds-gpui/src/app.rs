@@ -1842,10 +1842,8 @@ impl DevSidecarApp {
         let save_result = self.store.save(&self.config);
         self.notice = Some(
             match rollback_on_save_error(&mut self.config.server.port, previous, save_result) {
-            Ok(()) => Notice::ok(format!("监听端口已设为 {}，下次启动生效", next)),
-            Err(error) => {
-                Notice::error(format!("保存端口失败，已回滚内存端口：{error:#}"))
-            }
+                Ok(()) => Notice::ok(format!("监听端口已设为 {}，下次启动生效", next)),
+                Err(error) => Notice::error(format!("保存端口失败，已回滚内存端口：{error:#}")),
             },
         );
         cx.notify();
@@ -1863,13 +1861,11 @@ impl DevSidecarApp {
         let save_result = self.store.save(&self.config);
         self.notice = Some(
             match rollback_on_save_error(&mut self.config.server.intercept, previous, save_result) {
-            Ok(()) => Notice::ok(format!(
-                "HTTPS 解密拦截已{}，下次启动生效",
-                if enabled { "开启" } else { "关闭" }
-            )),
-            Err(error) => {
-                Notice::error(format!("保存设置失败，已回滚内存开关：{error:#}"))
-            }
+                Ok(()) => Notice::ok(format!(
+                    "HTTPS 解密拦截已{}，下次启动生效",
+                    if enabled { "开启" } else { "关闭" }
+                )),
+                Err(error) => Notice::error(format!("保存设置失败，已回滚内存开关：{error:#}")),
             },
         );
         cx.notify();
@@ -1891,13 +1887,11 @@ impl DevSidecarApp {
                 previous,
                 save_result,
             ) {
-            Ok(()) => Notice::ok(format!(
-                "上游 TLS 证书校验已{}，下次启动生效",
-                if enabled { "开启" } else { "关闭" }
-            )),
-            Err(error) => {
-                Notice::error(format!("保存设置失败，已回滚内存开关：{error:#}"))
-            }
+                Ok(()) => Notice::ok(format!(
+                    "上游 TLS 证书校验已{}，下次启动生效",
+                    if enabled { "开启" } else { "关闭" }
+                )),
+                Err(error) => Notice::error(format!("保存设置失败，已回滚内存开关：{error:#}")),
             },
         );
         cx.notify();
@@ -1919,13 +1913,11 @@ impl DevSidecarApp {
                 previous,
                 save_result,
             ) {
-            Ok(()) => Notice::ok(format!(
-                "请求体有界流式转发已{}，下次启动生效；固定长度与 chunked 均按有界流式处理",
-                if enabled { "开启" } else { "关闭" }
-            )),
-            Err(error) => {
-                Notice::error(format!("保存设置失败，已回滚内存开关：{error:#}"))
-            }
+                Ok(()) => Notice::ok(format!(
+                    "请求体有界流式转发已{}，下次启动生效；固定长度与 chunked 均按有界流式处理",
+                    if enabled { "开启" } else { "关闭" }
+                )),
+                Err(error) => Notice::error(format!("保存设置失败，已回滚内存开关：{error:#}")),
             },
         );
         cx.notify();
@@ -1942,13 +1934,11 @@ impl DevSidecarApp {
                 previous,
                 save_result,
             ) {
-            Ok(()) => Notice::ok(format!(
-                "启动后自动设置系统代理已{}，下次启动生效",
-                if enabled { "开启" } else { "关闭" }
-            )),
-            Err(error) => {
-                Notice::error(format!("保存设置失败，已回滚内存开关：{error:#}"))
-            }
+                Ok(()) => Notice::ok(format!(
+                    "启动后自动设置系统代理已{}，下次启动生效",
+                    if enabled { "开启" } else { "关闭" }
+                )),
+                Err(error) => Notice::error(format!("保存设置失败，已回滚内存开关：{error:#}")),
             },
         );
         cx.notify();
@@ -6554,8 +6544,8 @@ mod tests {
         assert!(value);
 
         let mut value = true;
-        let error = rollback_on_save_error(&mut value, false, Err::<(), &str>("disk full"))
-            .unwrap_err();
+        let error =
+            rollback_on_save_error(&mut value, false, Err::<(), &str>("disk full")).unwrap_err();
         assert_eq!(error, "disk full");
         assert!(!value);
     }
