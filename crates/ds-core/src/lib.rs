@@ -12,6 +12,7 @@ pub mod diagnostics;
 pub mod dns_routing;
 pub mod exit_guard;
 pub mod pac;
+pub mod pac_import;
 pub mod proxy;
 pub mod rule_audit;
 pub mod rule_bundle;
@@ -58,7 +59,12 @@ pub use exit_guard::{
     ExitDecision, ExitGuardState, OwnedResource, RecoveryOutcome, apply_decision,
     block_after_failure, blocked_message, evaluate_recovery,
 };
-pub use pac::{PacPreview, generate_pac_preview};
+pub use pac::{
+    PacPreview, generate_pac_preview, generate_pac_preview_with_extra_patterns,
+};
+pub use pac_import::{
+    PAC_IMPORT_MAX_BYTES, PAC_IMPORT_MAX_PATTERNS, PacDomainImport, parse_pac_domain_import,
+};
 pub use proxy::RunningProxy;
 pub use rule_bundle::{
     RULE_BUNDLE_FORMAT, RULE_BUNDLE_MAX_BYTES, RULE_BUNDLE_MAX_RULES, RULE_BUNDLE_VERSION,
