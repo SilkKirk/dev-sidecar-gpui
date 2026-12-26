@@ -59,9 +59,7 @@ pub use exit_guard::{
     ExitDecision, ExitGuardState, OwnedResource, RecoveryOutcome, apply_decision,
     block_after_failure, blocked_message, evaluate_recovery,
 };
-pub use pac::{
-    PacPreview, generate_pac_preview, generate_pac_preview_with_extra_patterns,
-};
+pub use pac::{PacPreview, generate_pac_preview, generate_pac_preview_with_extra_patterns};
 pub use pac_import::{
     PAC_IMPORT_MAX_BYTES, PAC_IMPORT_MAX_PATTERNS, PacDomainImport, parse_pac_domain_import,
 };

@@ -802,10 +802,7 @@ impl DevSidecarApp {
     }
 
     fn import_pac_domains(&mut self, cx: &mut Context<Self>) {
-        let Some(text) = cx
-            .read_from_clipboard()
-            .and_then(|item| item.text())
-        else {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             let error = "剪贴板为空或不含可读文本";
             self.pac_import_error = Some(error.to_string());
             self.notice = Some(Notice::error(format!(
@@ -826,9 +823,7 @@ impl DevSidecarApp {
             Err(error) => {
                 let error = format!("{error:#}");
                 self.pac_import_error = Some(error.clone());
-                Notice::error(format!(
-                    "PAC 域名导入失败：{error}；当前导入保持不变"
-                ))
+                Notice::error(format!("PAC 域名导入失败：{error}；当前导入保持不变"))
             }
         });
         cx.notify();
@@ -3285,9 +3280,7 @@ impl DevSidecarApp {
                         div()
                             .text_xs()
                             .text_color(rgb(WARN))
-                            .child(format!(
-                                "最近一次导入失败（当前导入保持不变）：{error}"
-                            )),
+                            .child(format!("最近一次导入失败（当前导入保持不变）：{error}")),
                     );
                 }
                 panel = panel.child(import_panel);
@@ -3306,12 +3299,10 @@ impl DevSidecarApp {
                             )),
                     );
                 } else if preview.host_patterns.is_empty() {
-                    panel = panel.child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child("当前没有启用规则或导入域名，因此 PAC 对所有 URL 返回 DIRECT。"),
-                    );
+                    panel =
+                        panel.child(div().text_xs().text_color(rgb(MUTED)).child(
+                            "当前没有启用规则或导入域名，因此 PAC 对所有 URL 返回 DIRECT。",
+                        ));
                 } else {
                     let shown = preview
                         .host_patterns

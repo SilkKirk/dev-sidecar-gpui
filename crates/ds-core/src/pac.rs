@@ -327,10 +327,7 @@ mod tests {
         )
         .unwrap();
         assert!(!preview.fallback_all_proxy);
-        assert_eq!(
-            preview.host_patterns,
-            vec!["example.com", "*.example.com"]
-        );
+        assert_eq!(preview.host_patterns, vec!["example.com", "*.example.com"]);
         assert_eq!(
             preview.script.matches("host === \"example.com\"").count(),
             1
