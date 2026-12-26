@@ -389,10 +389,14 @@ fn read_pair_intent(path: &Path) -> Result<Option<CaPairCommitIntent>> {
             path.display()
         );
     }
-    let bytes = fs::read(path)
-        .with_context(|| format!("无法读取根证书提交意图 {}", path.display()))?;
-    let intent: CaPairCommitIntent = serde_json::from_slice(&bytes)
-        .with_context(|| format!("无法解析根证书提交意图 {}，现有根证书文件保持不变", path.display()))?;
+    let bytes =
+        fs::read(path).with_context(|| format!("无法读取根证书提交意图 {}", path.display()))?;
+    let intent: CaPairCommitIntent = serde_json::from_slice(&bytes).with_context(|| {
+        format!(
+            "无法解析根证书提交意图 {}，现有根证书文件保持不变",
+            path.display()
+        )
+    })?;
     if intent.version != CA_PAIR_INTENT_VERSION {
         bail!(
             "不支持的根证书提交意图版本 {}；现有根证书文件保持不变",
@@ -617,9 +621,7 @@ mod tests {
             let old_cert_bytes = fs::read(&paths.cert).unwrap();
             let old_key_bytes = fs::read(&paths.key).unwrap();
 
-            let error = inject_pair_commit_error(stage, || {
-                CertificateAuthority::reset(&home)
-            });
+            let error = inject_pair_commit_error(stage, || CertificateAuthority::reset(&home));
             let rendered = format!("{error:#}");
             assert!(
                 rendered.contains("已恢复原根证书对"),
@@ -698,8 +700,14 @@ mod tests {
         let recovered = CertificateAuthority::ensure(&home).unwrap();
         assert_eq!(recovered.cert_pem(), pending.next_cert_pem);
         assert_eq!(recovered.key_pem(), pending.next_key_pem);
-        assert_eq!(fs::read(&paths.cert).unwrap(), pending.next_cert_pem.as_bytes());
-        assert_eq!(fs::read(&paths.key).unwrap(), pending.next_key_pem.as_bytes());
+        assert_eq!(
+            fs::read(&paths.cert).unwrap(),
+            pending.next_cert_pem.as_bytes()
+        );
+        assert_eq!(
+            fs::read(&paths.key).unwrap(),
+            pending.next_key_pem.as_bytes()
+        );
         assert!(!intent_path.exists());
         assert!(recovered.server_config("first-root.test").is_ok());
         let _ = fs::remove_dir_all(home);
