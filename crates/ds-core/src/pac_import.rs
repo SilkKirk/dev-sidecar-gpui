@@ -67,9 +67,9 @@ fn looks_like_base64(input: &str) -> bool {
         .filter(|byte| !byte.is_ascii_whitespace())
         .collect();
     compact.len() >= 8
-        && compact.iter().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
-        })
+        && compact
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>> {
