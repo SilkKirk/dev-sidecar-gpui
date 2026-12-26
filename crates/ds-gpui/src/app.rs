@@ -658,12 +658,25 @@ impl DevSidecarApp {
             return;
         }
         let proxy_url = format!("http://{}", self.config.server.client_address());
-        let result = self.toolchain.apply(tool, &proxy_url);
+        let result = if tool == Tool::Git {
+            self.toolchain
+                .apply_git(&proxy_url, &self.config.toolchain.git_no_proxy)
+        } else {
+            self.toolchain.apply(tool, &proxy_url)
+        };
         self.refresh_toolchain_statuses();
         self.notice = Some(match result {
             Ok(()) => Notice::ok(format!(
-                "{}已使用本地代理 {proxy_url}，停止代理或退出应用时会尝试恢复",
-                tool_display_name(tool)
+                "{}已使用本地代理 {proxy_url}{}，停止代理或退出应用时会尝试恢复",
+                tool_display_name(tool),
+                if tool == Tool::Git && !self.config.toolchain.git_no_proxy.is_empty() {
+                    format!(
+                        "（按配置添加 {} 个 no-proxy 主机模式）",
+                        self.config.toolchain.git_no_proxy.len()
+                    )
+                } else {
+                    String::new()
+                }
             )),
             Err(error) => Notice::error(format!(
                 "应用{}代理配置失败：{error:#}",
@@ -4496,8 +4509,8 @@ impl DevSidecarApp {
         let tool = status.tool;
         let (description, keys) = match status.tool {
             Tool::Git => (
-                "写入用户主目录的 ~/.gitconfig；通过 git config --file 修改，需要 git 命令在 PATH 中。",
-                "http.proxy、https.proxy",
+                "写入用户主目录的 ~/.gitconfig；通过 git config --file 修改，需要 git 命令在 PATH 中。可配置工具级 no-proxy 主机模式（HTTP/HTTPS 的 URL 级空代理覆盖）。",
+                "http.proxy、https.proxy、按 URL no-proxy",
             ),
             Tool::Npm => (
                 "写入用户主目录的 ~/.npmrc；保留其他键与注释，不修改 strict-ssl。可选切换 registry 包源。",
@@ -4606,6 +4619,19 @@ impl DevSidecarApp {
                     .child(description),
             )
             .child(code_chip(format!("配置  {}", status.config_path.display())));
+
+        if status.tool == Tool::Git {
+            let entries = &self.config.toolchain.git_no_proxy;
+            let summary = if entries.is_empty() {
+                "Git no-proxy：未配置（在 config.json5 的 toolchain.git_no_proxy 添加精确主机或整段 * 模式）".to_string()
+            } else {
+                format!(
+                    "Git no-proxy：{}（在 config.json5 的 toolchain.git_no_proxy 修改；* 只匹配一个主机标签）",
+                    entries.join("，")
+                )
+            };
+            card = card.child(div().text_xs().text_color(rgb(MUTED)).child(summary));
+        }
 
         let presets = package_source_presets(tool);
         if can_apply && !presets.is_empty() {
