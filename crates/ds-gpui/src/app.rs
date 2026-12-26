@@ -4511,6 +4511,10 @@ impl DevSidecarApp {
                 "写入用户主目录的 ~/.yarnrc（Yarn 1.x Classic）；仅管理 proxy 与 https-proxy，不适用于 Yarn Berry 的 .yarnrc.yml。",
                 "proxy、https-proxy",
             ),
+            Tool::YarnBerry => (
+                "写入用户主目录的 ~/.yarnrc.yml（Yarn 2+ Berry）；仅管理顶层 httpProxy 与 httpsProxy，不改项目级配置，其他 Yarn 设置/注释与他键保留。",
+                "httpProxy、httpsProxy",
+            ),
         };
         let (state_text, state_fg, state_bg, can_restore, can_apply) = match &status.state {
             ToolchainState::Applied => ("已应用", ACCENT, ACCENT_SOFT, true, true),
@@ -5756,6 +5760,7 @@ fn tool_display_name(tool: Tool) -> &'static str {
         Tool::Npm => "npm",
         Tool::Pip => "pip",
         Tool::YarnClassic => "Yarn Classic",
+        Tool::YarnBerry => "Yarn Berry",
     }
 }
 
@@ -5783,6 +5788,7 @@ fn package_source_presets(tool: Tool) -> &'static [(&'static str, &'static str, 
         Tool::Pip => &PIP_SOURCE_PRESETS,
         Tool::Git => &[],
         Tool::YarnClassic => &[],
+        Tool::YarnBerry => &[],
     }
 }
 
