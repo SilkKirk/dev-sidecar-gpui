@@ -75,6 +75,59 @@ impl ShellFlavor {
     }
 }
 
+pub type PackageSourcePreset = (&'static str, &'static str, &'static str);
+
+pub const NPM_SOURCE_PRESETS: [PackageSourcePreset; 4] = [
+    ("npm 官方源", "https://registry.npmjs.org/", "npmjs"),
+    (
+        "npmmirror 镜像",
+        "https://registry.npmmirror.com/",
+        "npmmirror",
+    ),
+    (
+        "腾讯云 npm 镜像",
+        "https://mirrors.cloud.tencent.com/npm/",
+        "tencent",
+    ),
+    (
+        "华为云 npm 镜像",
+        "https://repo.huaweicloud.com/repository/npm/",
+        "huawei",
+    ),
+];
+
+pub const PIP_SOURCE_PRESETS: [PackageSourcePreset; 5] = [
+    ("PyPI 官方源", "https://pypi.org/simple/", "pypi"),
+    (
+        "清华 PyPI 镜像",
+        "https://pypi.tuna.tsinghua.edu.cn/simple/",
+        "tuna",
+    ),
+    (
+        "阿里云 PyPI 镜像",
+        "https://mirrors.aliyun.com/pypi/simple/",
+        "aliyun",
+    ),
+    (
+        "腾讯云 PyPI 镜像",
+        "https://mirrors.cloud.tencent.com/pypi/simple/",
+        "tencent",
+    ),
+    (
+        "华为云 PyPI 镜像",
+        "https://repo.huaweicloud.com/repository/pypi/simple/",
+        "huawei",
+    ),
+];
+
+pub fn package_source_presets(tool: Tool) -> &'static [PackageSourcePreset] {
+    match tool {
+        Tool::Npm => &NPM_SOURCE_PRESETS,
+        Tool::Pip => &PIP_SOURCE_PRESETS,
+        Tool::Git | Tool::YarnClassic | Tool::YarnBerry => &[],
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolchainState {
     /// No backing configuration snapshot exists.
@@ -2837,6 +2890,48 @@ mod tests {
         assert_eq!(ShellFlavor::PowerShell.label(), "PowerShell");
         assert_eq!(ShellFlavor::Cmd.label(), "cmd");
         assert_eq!(ShellFlavor::Posix.label(), "POSIX");
+    }
+
+    #[test]
+    fn package_source_preset_table_is_unique_https_and_shell_safe() {
+        for (tool, presets) in [
+            (Tool::Npm, package_source_presets(Tool::Npm)),
+            (Tool::Pip, package_source_presets(Tool::Pip)),
+        ] {
+            assert!(presets.len() >= 2);
+            let mut slugs = Vec::new();
+            let mut urls = Vec::new();
+            let mut labels = Vec::new();
+            for preset in presets {
+                let (label, url, slug) = *preset;
+                assert!(!label.is_empty());
+                assert!(!slug.is_empty());
+                assert_eq!(normalize_package_source_url(url).unwrap(), url);
+                for shell in [ShellFlavor::PowerShell, ShellFlavor::Cmd, ShellFlavor::Posix] {
+                    let snippet = package_source_environment_snippet(tool, url, shell).unwrap();
+                    assert!(snippet.contains(url));
+                }
+                assert!(!slugs.contains(&slug));
+                assert!(!urls.contains(&url));
+                assert!(!labels.contains(&label));
+                slugs.push(slug);
+                urls.push(url);
+                labels.push(label);
+            }
+        }
+        assert_eq!(NPM_SOURCE_PRESETS.len(), 4);
+        assert_eq!(PIP_SOURCE_PRESETS.len(), 5);
+        assert_eq!(
+            package_source_presets(Tool::Npm),
+            NPM_SOURCE_PRESETS.as_slice()
+        );
+        assert_eq!(
+            package_source_presets(Tool::Pip),
+            PIP_SOURCE_PRESETS.as_slice()
+        );
+        assert!(package_source_presets(Tool::Git).is_empty());
+        assert!(package_source_presets(Tool::YarnClassic).is_empty());
+        assert!(package_source_presets(Tool::YarnBerry).is_empty());
     }
 
     #[test]
