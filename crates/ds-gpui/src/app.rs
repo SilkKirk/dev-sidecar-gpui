@@ -228,11 +228,7 @@ impl DevSidecarApp {
         let store = ConfigStore::new(home.clone());
         let config_path_existed = store.config_path().exists();
         let (config, mut notice, config_origin) = match store.load_or_init() {
-            Ok(config) => (
-                config,
-                None,
-                config_origin_for(config_path_existed, true),
-            ),
+            Ok(config) => (config, None, config_origin_for(config_path_existed, true)),
             Err(error) => {
                 let backup = home.join("config.invalid.json5");
                 let backup_note = if store.config_path().exists()
@@ -5648,11 +5644,7 @@ impl DevSidecarApp {
                 ACCENT
             },
             vec![
-                (
-                    "i",
-                    origin_heading.as_str(),
-                    origin_body.as_str(),
-                ),
+                ("i", origin_heading.as_str(), origin_body.as_str()),
                 ("i", "监听与运行状态", listener_body.as_str()),
                 ("i", "行为配置（当前内存值）", behavior_body.as_str()),
                 ("i", "规则", rules_body.as_str()),
@@ -6255,10 +6247,7 @@ mod tests {
 
     #[test]
     fn config_origin_distinguishes_existing_generated_and_fallback() {
-        assert_eq!(
-            config_origin_for(true, true),
-            ConfigOrigin::ExistingFile
-        );
+        assert_eq!(config_origin_for(true, true), ConfigOrigin::ExistingFile);
         assert_eq!(
             config_origin_for(false, true),
             ConfigOrigin::GeneratedDefault
@@ -6287,8 +6276,7 @@ mod tests {
         assert!(equivalent_ipv6.contains("实际监听 http://[::1]:31181"));
         assert!(equivalent_ipv6.contains("一致"));
 
-        let changed =
-            listener_summary("127.0.0.1:31185", Some("127.0.0.1:31181".parse().unwrap()));
+        let changed = listener_summary("127.0.0.1:31185", Some("127.0.0.1:31181".parse().unwrap()));
         assert!(changed.contains("实际监听 http://127.0.0.1:31181"));
         assert!(changed.contains("已保存配置为 http://127.0.0.1:31185"));
         assert!(changed.contains("两者不同"));
