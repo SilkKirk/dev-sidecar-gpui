@@ -73,10 +73,7 @@ fn run_bounded(program: &str, args: &[OsString], timeout: Duration) -> Result<Ce
                 // A descendant can keep inherited pipes open after the direct
                 // child is gone. Do not block timeout reporting on detached
                 // readers; they finish when the handles close.
-                bail!(
-                    "{program} 在 {} ms 内未完成，已终止",
-                    timeout.as_millis()
-                );
+                bail!("{program} 在 {} ms 内未完成，已终止", timeout.as_millis());
             }
             Ok(None) => thread::sleep(POLL_INTERVAL.min(timeout / 4).max(Duration::from_millis(1))),
             Err(error) => {
@@ -162,9 +159,7 @@ pub fn certutil_root_contains(runner: &dyn CertutilRunner, sha1: &str) -> Result
         .context("无法运行 certutil -user -store Root")?;
     let output = checked_output(output, "certutil -user -store Root")?;
     if output.stdout_truncated {
-        bail!(
-            "certutil -user -store Root 输出超过 {CERTUTIL_OUTPUT_LIMIT} 字节上限，无法确认指纹"
-        );
+        bail!("certutil -user -store Root 输出超过 {CERTUTIL_OUTPUT_LIMIT} 字节上限，无法确认指纹");
     }
     Ok(certutil_store_contains_sha1(&output.stdout, sha1))
 }
@@ -251,11 +246,15 @@ mod tests {
     }
 
     fn hash_output(sha1: &str) -> String {
-        format!("SHA1 hash of file root-ca.crt:\n{sha1}\nCertUtil: -hashfile command completed successfully.\n")
+        format!(
+            "SHA1 hash of file root-ca.crt:\n{sha1}\nCertUtil: -hashfile command completed successfully.\n"
+        )
     }
 
     fn store_output(sha1: &str) -> String {
-        format!("================ Certificate 0 ================\n证书哈希(sha1): {sha1}\nCertUtil: -store command completed successfully.\n")
+        format!(
+            "================ Certificate 0 ================\n证书哈希(sha1): {sha1}\nCertUtil: -store command completed successfully.\n"
+        )
     }
 
     struct FakeRunner {
@@ -332,8 +331,13 @@ mod tests {
         assert_eq!(store_failed.calls().len(), 2);
 
         let bad_hash = FakeRunner::new(vec![ok("not a fingerprint")]);
-        assert!(format!("{:#}", prepare_certutil_removal(&bad_hash, cert).unwrap_err())
-            .contains("解析"));
+        assert!(
+            format!(
+                "{:#}",
+                prepare_certutil_removal(&bad_hash, cert).unwrap_err()
+            )
+            .contains("解析")
+        );
 
         let truncated_store = CertutilOutput {
             success: true,
@@ -342,11 +346,7 @@ mod tests {
             stderr: String::new(),
             stdout_truncated: true,
         };
-        let truncated = FakeRunner::new(vec![
-            ok(""),
-            ok(&hash_output(SHA1)),
-            Ok(truncated_store),
-        ]);
+        let truncated = FakeRunner::new(vec![ok(""), ok(&hash_output(SHA1)), Ok(truncated_store)]);
         let error = install_certutil_root(&truncated, cert).unwrap_err();
         assert!(format!("{error:#}").contains("无法确认指纹"));
         assert!(format!("{error:#}").contains("字节上限"));
@@ -364,10 +364,8 @@ mod tests {
         assert!(format!("{error:#}").contains("指纹已变化"));
         assert_eq!(changed.calls().len(), 1);
 
-        let not_present = FakeRunner::new(vec![
-            ok(&hash_output(SHA1)),
-            ok(&store_output(OTHER_SHA1)),
-        ]);
+        let not_present =
+            FakeRunner::new(vec![ok(&hash_output(SHA1)), ok(&store_output(OTHER_SHA1))]);
         assert!(remove_certutil_root(&not_present, SHA1, cert).unwrap());
         assert_eq!(not_present.calls().len(), 2);
 
