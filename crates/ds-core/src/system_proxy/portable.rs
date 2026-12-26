@@ -630,6 +630,7 @@ mod macos {
 
     fn parse_proxy_output(stdout: &str) -> Result<ProxyOutput> {
         let mut enabled = None;
+        let mut authenticated = None;
         let mut server = None;
         let mut port = None;
         for line in stdout.lines() {
@@ -649,6 +650,13 @@ mod macos {
                     });
                 }
                 "server" if !value.is_empty() => server = Some(value.to_string()),
+                "authenticated proxy enabled" => {
+                    authenticated = Some(match value {
+                        "0" => false,
+                        "1" => true,
+                        _ => bail!("系统代理 Authenticated Proxy Enabled 字段不是 0/1"),
+                    });
+                }
                 "port" if !value.is_empty() => {
                     port = Some(
                         value
@@ -671,6 +679,9 @@ mod macos {
         let port = port.context("系统代理已启用但输出缺少 Port 字段")?;
         if port == 0 {
             bail!("系统代理已启用但 Port 字段为 0");
+        }
+        if authenticated == Some(true) {
+            bail!("macOS 已启用需要认证的代理，无法安全捕获或恢复；未修改系统代理");
         }
         Ok(ProxyOutput {
             enabled: true,
@@ -1434,6 +1445,15 @@ mod tests {
                 "malformed networksetup output must not become Disabled: {output:?}"
             );
         }
+
+        let runner = FakeRunner::with(vec![
+            ok("An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n"),
+            ok("Enabled: Yes\nServer: 127.0.0.1\nPort: 31181\nAuthenticated Proxy Enabled: 1\n"),
+        ]);
+        let proxy = macos::MacOsProxy::new(runner);
+        let error = format!("{:#}", proxy.read_status().unwrap_err());
+        assert!(error.contains("需要认证的代理"));
+        assert_eq!(proxy.runner.calls().len(), 2);
     }
 
     #[test]
