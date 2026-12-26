@@ -3,6 +3,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration as StdDuration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -33,6 +34,9 @@ pub struct CaPaths {
 const CA_PAIR_INTENT_VERSION: u32 = 1;
 const CA_PAIR_INTENT_FILE: &str = "root-ca-pair.intent.json";
 const MAX_CA_PAIR_INTENT_BYTES: u64 = 256 * 1024;
+const CA_OPERATION_LOCK_FILE: &str = ".operations.lock";
+const CA_OPERATION_LOCK_WAIT: StdDuration = StdDuration::from_secs(5);
+const CA_OPERATION_LOCK_RETRY: StdDuration = StdDuration::from_millis(10);
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -113,8 +117,17 @@ impl CertificateAuthority {
         home.join("ca").join(CA_PAIR_INTENT_FILE)
     }
 
+    fn operation_lock_path(home: &Path) -> PathBuf {
+        home.join("ca").join(CA_OPERATION_LOCK_FILE)
+    }
+
     /// Load the existing CA or create a new ECDSA P-256 root on first use.
     pub fn ensure(home: &Path) -> Result<Self> {
+        Self::ensure_with_lock_wait(home, CA_OPERATION_LOCK_WAIT)
+    }
+
+    fn ensure_with_lock_wait(home: &Path, wait: StdDuration) -> Result<Self> {
+        let _operation_lock = acquire_ca_operation_lock(home, wait, CA_OPERATION_LOCK_RETRY)?;
         let paths = Self::ca_paths(home);
         let intent_path = Self::pair_intent_path(home);
         if let Some(intent) = read_pair_intent(&intent_path)? {
@@ -139,8 +152,13 @@ impl CertificateAuthority {
 
     /// Discard the current local CA and create a new one. Installed copies must be reinstalled.
     pub fn reset(home: &Path) -> Result<Self> {
+        Self::reset_with_lock_wait(home, CA_OPERATION_LOCK_WAIT)
+    }
+
+    fn reset_with_lock_wait(home: &Path, wait: StdDuration) -> Result<Self> {
         // Generate and validate the replacement before replacing either file;
         // generate() restores the previous key if committing the new pair fails.
+        let _operation_lock = acquire_ca_operation_lock(home, wait, CA_OPERATION_LOCK_RETRY)?;
         let intent_path = Self::pair_intent_path(home);
         if let Some(intent) = read_pair_intent(&intent_path)? {
             recover_pair_commit(Self::ca_paths(home), &intent_path, intent)
@@ -340,6 +358,39 @@ impl CertificateAuthority {
             },
         );
         Ok(config)
+    }
+}
+
+fn acquire_ca_operation_lock(
+    home: &Path,
+    wait: StdDuration,
+    retry: StdDuration,
+) -> Result<fs::File> {
+    let ca_dir = home.join("ca");
+    fs::create_dir_all(&ca_dir)
+        .with_context(|| format!("无法创建证书目录 {}", ca_dir.display()))?;
+    let path = ca_dir.join(CA_OPERATION_LOCK_FILE);
+    let file = crate::state_file::open_private_lock(&path)
+        .with_context(|| format!("无法打开根证书操作锁 {}", path.display()))?;
+    let deadline = Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    bail!(
+                        "等待另一实例释放根证书操作锁超时（{} ms）：{}",
+                        wait.as_millis(),
+                        path.display()
+                    );
+                }
+                std::thread::sleep(retry);
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error)
+                    .with_context(|| format!("无法锁定根证书操作锁 {}", path.display()));
+            }
+        }
     }
 }
 
@@ -584,6 +635,86 @@ mod tests {
             fs::metadata(&paths.key).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        let lock = CertificateAuthority::operation_lock_path(&home);
+        assert_eq!(
+            fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn concurrent_ensure_on_empty_home_returns_the_same_root() {
+        let home = temp_home();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let results = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..2 {
+                let home = home.clone();
+                let barrier = barrier.clone();
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    CertificateAuthority::ensure(&home).map(|ca| ca.fingerprint())
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let first = results[0].as_ref().unwrap();
+        let second = results[1].as_ref().unwrap();
+        assert_eq!(first, second, "both instances must load/create one root");
+        let loaded = CertificateAuthority::ensure(&home).unwrap();
+        assert_eq!(&loaded.fingerprint(), first);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn held_operation_lock_blocks_ensure_and_reset_before_modifying_files() {
+        let home = temp_home();
+        let old = CertificateAuthority::ensure(&home).unwrap();
+        let old_fingerprint = old.fingerprint();
+        let paths = CertificateAuthority::ca_paths(&home);
+        let old_cert = fs::read(&paths.cert).unwrap();
+        let old_key = fs::read(&paths.key).unwrap();
+        let lock_path = CertificateAuthority::operation_lock_path(&home);
+        let held = acquire_ca_operation_lock(
+            &home,
+            StdDuration::from_secs(1),
+            StdDuration::from_millis(5),
+        )
+        .unwrap();
+
+        for label in ["ensure", "reset"] {
+            let started = Instant::now();
+            let result = if label == "ensure" {
+                CertificateAuthority::ensure_with_lock_wait(&home, StdDuration::from_millis(80))
+                    .map(|_| ())
+            } else {
+                CertificateAuthority::reset_with_lock_wait(&home, StdDuration::from_millis(80))
+                    .map(|_| ())
+            };
+            let elapsed = started.elapsed();
+            let error = result.expect_err("held CA lock must cause a bounded error");
+            let rendered = format!("{error:#}");
+            assert!(
+                rendered.contains("等待另一实例释放根证书操作锁超时"),
+                "{label}: {rendered}"
+            );
+            assert!(
+                elapsed >= StdDuration::from_millis(40) && elapsed < StdDuration::from_secs(2),
+                "{label}: bounded wait was {elapsed:?}"
+            );
+            assert_eq!(fs::read(&paths.cert).unwrap(), old_cert);
+            assert_eq!(fs::read(&paths.key).unwrap(), old_key);
+            assert!(!CertificateAuthority::pair_intent_path(&home).exists());
+        }
+
+        drop(held);
+        let loaded = CertificateAuthority::ensure(&home).unwrap();
+        assert_eq!(loaded.fingerprint(), old_fingerprint);
+        assert!(lock_path.exists(), "operation lock file is not deleted");
         let _ = fs::remove_dir_all(home);
     }
 
