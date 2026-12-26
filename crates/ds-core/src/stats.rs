@@ -1,19 +1,21 @@
 use std::{
     collections::VecDeque,
-    fs,
+    fs::{self, File},
     io::Write as _,
     path::{Path, PathBuf},
     sync::Mutex,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 
 use crate::config::LoggingConfig;
 
 const MAX_RECENT_RECORDS: usize = 300;
+const LOG_LOCK_WAIT: Duration = Duration::from_millis(500);
+const LOG_LOCK_RETRY: Duration = Duration::from_millis(5);
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -236,6 +238,7 @@ fn append_bounded_line(path: &Path, line: &[u8], policy: LoggingConfig) -> Resul
     let parent = path.parent().context("流量日志路径没有父目录")?;
     fs::create_dir_all(parent)
         .with_context(|| format!("无法创建流量日志目录 {}", parent.display()))?;
+    let _log_lock = acquire_log_lock(path)?;
     enforce_archive_limit(path, usize::from(policy.max_archived_files))?;
     let current_size = match fs::metadata(path) {
         Ok(metadata) => metadata.len(),
@@ -257,6 +260,41 @@ fn append_bounded_line(path: &Path, line: &[u8], policy: LoggingConfig) -> Resul
         .with_context(|| format!("无法追加流量日志 {}", path.display()))?;
     file.flush()
         .with_context(|| format!("无法刷新流量日志 {}", path.display()))
+}
+
+fn log_lock_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+/// Hold an exclusive OS lock across archive cleanup, rotation and append.
+/// Waiting is bounded so a stalled peer cannot block proxy request paths; the
+/// caller records a health failure and drops only this log line on timeout.
+fn acquire_log_lock(path: &Path) -> Result<File> {
+    let lock_path = log_lock_path(path);
+    let file = crate::state_file::open_private_lock(&lock_path)?;
+    let deadline = Instant::now() + LOG_LOCK_WAIT;
+    loop {
+        let attempt = file.try_lock();
+        match attempt {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    bail!(
+                        "等待其它实例释放流量日志锁超时（{} ms）：{}",
+                        LOG_LOCK_WAIT.as_millis(),
+                        lock_path.display()
+                    );
+                }
+                std::thread::sleep(LOG_LOCK_RETRY);
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error)
+                    .with_context(|| format!("无法锁定流量日志锁文件 {}", lock_path.display()));
+            }
+        }
+    }
 }
 
 fn archive_path(path: &Path, index: usize) -> PathBuf {
@@ -471,7 +509,151 @@ mod tests {
         assert_eq!(seqs_in(&path), vec![3]);
         assert!(!archive_path(&path, 1).exists());
         let entries = fs::read_dir(path.parent().unwrap()).unwrap().count();
-        assert_eq!(entries, 1);
+        assert_eq!(entries, 2, "active log and its lock file remain");
+        assert!(log_lock_path(&path).exists());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn held_log_lock_times_out_with_visible_health_failure_then_recovers() {
+        let path = temp_log("lock-timeout");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let held = acquire_log_lock(&path).unwrap();
+        let stats = Stats::with_logging(Some(path.clone()), LoggingConfig::default());
+
+        let started = Instant::now();
+        stats.record(record(Outcome::Forwarded));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= LOG_LOCK_WAIT / 2,
+            "record must wait boundedly for the held lock: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "lock wait must stay bounded: {elapsed:?}"
+        );
+        let blocked = stats.snapshot();
+        assert_eq!(blocked.total, 1, "in-memory statistics still update");
+        assert_eq!(blocked.log_write_failures, 1);
+        assert!(
+            blocked
+                .last_log_error
+                .as_deref()
+                .is_some_and(|error| error.contains("等待其它实例释放流量日志锁超时")),
+            "{:?}",
+            blocked.last_log_error
+        );
+        assert!(
+            !path.exists(),
+            "the blocked line must not be appended without the lock"
+        );
+
+        drop(held);
+        stats.record(record(Outcome::Forwarded));
+        let recovered = stats.snapshot();
+        assert_eq!(recovered.total, 2);
+        assert_eq!(recovered.log_write_failures, 1);
+        assert!(recovered.last_log_error.is_none());
+        assert_eq!(seqs_in(&path), vec![2]);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn separate_stats_handles_serialize_rotations_and_keep_complete_lines() {
+        let path = temp_log("multi-handle");
+        let policy = LoggingConfig {
+            max_file_bytes: 512,
+            max_archived_files: 4,
+        };
+        let first = std::sync::Arc::new(Stats::with_logging(Some(path.clone()), policy));
+        let second = std::sync::Arc::new(Stats::with_logging(Some(path.clone()), policy));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        std::thread::scope(|scope| {
+            for index in 0..4 {
+                let stats = if index % 2 == 0 {
+                    first.clone()
+                } else {
+                    second.clone()
+                };
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    let host = if index % 2 == 0 {
+                        "first.test"
+                    } else {
+                        "second.test"
+                    };
+                    for _ in 0..40 {
+                        barrier.wait();
+                        let mut entry = record(Outcome::Forwarded);
+                        entry.host = host.into();
+                        stats.record(entry);
+                    }
+                });
+            }
+        });
+        for stats in [&first, &second] {
+            let snapshot = stats.snapshot();
+            assert_eq!(snapshot.total, 80);
+            assert_eq!(snapshot.log_write_failures, 0);
+            assert!(snapshot.last_log_error.is_none());
+        }
+
+        let mut retained = 0usize;
+        let mut saw_first = false;
+        let mut saw_second = false;
+        for index in [4usize, 3, 2, 1, 0] {
+            let file = if index == 0 {
+                path.clone()
+            } else {
+                archive_path(&path, index)
+            };
+            if !file.exists() {
+                continue;
+            }
+            let text = fs::read_to_string(&file).unwrap();
+            assert!(text.ends_with('\n'), "each retained line is complete");
+            for line in text.lines() {
+                let parsed: TrafficRecord = serde_json::from_str(line).unwrap();
+                saw_first |= parsed.host == "first.test";
+                saw_second |= parsed.host == "second.test";
+                retained += 1;
+            }
+        }
+        assert!(
+            retained > 0 && retained < 160,
+            "rotation must bound retained records across handles: {retained}"
+        );
+        assert!(
+            saw_first && saw_second,
+            "both Stats handles must contribute retained records"
+        );
+        assert!(!archive_path(&path, 5).exists());
+        assert!(log_lock_path(&path).exists());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_lock_file_is_private_and_survives_rotation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = temp_log("lock-private");
+        let stats = Stats::with_logging(
+            Some(path.clone()),
+            LoggingConfig {
+                max_file_bytes: 1,
+                max_archived_files: 1,
+            },
+        );
+        stats.record(record(Outcome::Forwarded));
+        stats.record(record(Outcome::Forwarded));
+        let lock = log_lock_path(&path);
+        assert_eq!(
+            fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(archive_path(&path, 1).exists());
+        assert!(path.exists());
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

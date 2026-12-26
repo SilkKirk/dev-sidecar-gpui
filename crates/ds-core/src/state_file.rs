@@ -49,6 +49,31 @@ pub(crate) fn open_private_append(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// Open an application-owned lock file for read/write without exposing a
+/// newly created empty file with broader permissions. The caller holds the OS
+/// lock only through the returned handle; dropping the handle releases it.
+pub(crate) fn open_private_lock(path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("无法打开私有锁文件 {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("无法收紧私有锁文件权限 {}", path.display()))?;
+    }
+    #[cfg(windows)]
+    apply_private_permissions(path)?;
+    Ok(file)
+}
+
 fn write_private_atomic_with(
     path: &Path,
     bytes: &[u8],
