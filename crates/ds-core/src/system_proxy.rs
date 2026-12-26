@@ -4,8 +4,9 @@
 //! network services; Linux uses GNOME `gsettings` manual HTTP/HTTPS proxy keys.
 //! Other Unix targets report unsupported and the UI explains manual setup.
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 mod ownership;
 #[cfg(any(test, target_os = "macos", target_os = "linux"))]
@@ -26,6 +27,26 @@ pub struct SystemProxyStatus {
     pub supported: bool,
     pub enabled: bool,
     pub server: Option<String>,
+    /// Raw managed fields observed by backends that can expose a complete
+    /// snapshot (Windows and GNOME). Legacy/macOS callers may receive `None`.
+    pub observed: Option<ObservedSystemProxy>,
+}
+
+/// Raw Windows proxy fields read from the current user's Internet Settings.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WindowsObservedProxy {
+    pub proxy_enable: Option<u32>,
+    pub proxy_server: Option<String>,
+    pub proxy_override: Option<String>,
+}
+
+/// Backend-specific managed fields used for complete ownership comparison.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservedSystemProxy {
+    Windows(WindowsObservedProxy),
+    Gnome(GnomeOriginalProxy),
 }
 
 /// GNOME per-user proxy settings that the Linux backend overwrites.
@@ -56,6 +77,76 @@ pub struct OriginalSystemProxy {
     pub gnome: Option<GnomeOriginalProxy>,
 }
 
+/// Validate and split the configured listen endpoint into a bare host and port.
+pub(crate) fn proxy_host_port(address: &str) -> Result<(String, u16)> {
+    if address.is_empty() || address.len() > 300 {
+        bail!("系统代理地址长度无效");
+    }
+    if address
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
+        bail!("系统代理地址不能包含空白或控制字符");
+    }
+    let (host, port_text, is_ipv6) = if let Some(rest) = address.strip_prefix('[') {
+        let (host, port) = rest
+            .split_once("]:")
+            .context("IPv6 系统代理地址必须使用 [host]:port 形式")?;
+        if host.parse::<Ipv6Addr>().is_err() {
+            bail!("系统代理地址不是有效的 IPv6 地址");
+        }
+        (host, port, true)
+    } else {
+        let (host, port) = address
+            .rsplit_once(':')
+            .context("系统代理地址必须包含端口")?;
+        if host.contains(':') {
+            bail!("IPv6 系统代理地址必须使用方括号");
+        }
+        (host, port, false)
+    };
+    if host.is_empty() || host.len() > 253 {
+        bail!("系统代理主机无效");
+    }
+    if !is_ipv6
+        && host.parse::<Ipv4Addr>().is_err()
+        && !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+    {
+        bail!("系统代理主机仅允许 ASCII 主机名或 IP 地址");
+    }
+    if port_text.is_empty() || !port_text.bytes().all(|byte| byte.is_ascii_digit()) {
+        bail!("系统代理端口必须是十进制数字");
+    }
+    let port = port_text.parse::<u16>().context("系统代理端口无效")?;
+    if port == 0 {
+        bail!("系统代理端口必须在 1..=65535 之间");
+    }
+    Ok((host.to_string(), port))
+}
+
+/// Normalize bypass entries the same way for every backend.
+pub(crate) fn validate_bypass(bypass: &[String]) -> Result<Vec<String>> {
+    if bypass.len() > 128 {
+        bail!("系统代理绕过列表最多 128 项");
+    }
+    let mut values = Vec::new();
+    for value in bypass {
+        if value.len() > 1024 {
+            bail!("系统代理绕过项过长");
+        }
+        if value.chars().any(char::is_control) {
+            bail!("系统代理绕过项包含控制字符");
+        }
+        let value = value.trim();
+        if !value.is_empty() {
+            values.push(value.to_string());
+        }
+    }
+    Ok(values)
+}
+
 pub fn is_supported() -> bool {
     cfg!(windows) || cfg!(target_os = "macos") || cfg!(target_os = "linux")
 }
@@ -68,7 +159,10 @@ mod platform {
         enums::{HKEY_CURRENT_USER, KEY_READ},
     };
 
-    use super::{OriginalSystemProxy, SystemProxyStatus};
+    use super::{
+        ObservedSystemProxy, OriginalSystemProxy, SystemProxyStatus, WindowsObservedProxy,
+        validate_bypass,
+    };
 
     const INTERNET_SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
@@ -80,6 +174,11 @@ mod platform {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(SystemProxyStatus {
                     supported: true,
+                    observed: Some(ObservedSystemProxy::Windows(WindowsObservedProxy {
+                        proxy_enable: None,
+                        proxy_server: None,
+                        proxy_override: None,
+                    })),
                     ..Default::default()
                 });
             }
@@ -87,28 +186,45 @@ mod platform {
                 return Err(error).context("无法读取当前用户 Internet Settings，系统代理状态未知");
             }
         };
-        let enabled = match key.get_value::<u32, _>("ProxyEnable") {
-            Ok(value) => value != 0,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        let proxy_enable = match key.get_value::<u32, _>("ProxyEnable") {
+            Ok(value) => Some(value),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
                 return Err(error).context("无法读取系统代理 ProxyEnable，状态未知");
             }
         };
-        let server = match key.get_value::<String, _>("ProxyServer") {
-            Ok(value) => Some(value).filter(|value| !value.trim().is_empty()),
+        let enabled = proxy_enable.unwrap_or(0) != 0;
+        let raw_server = match key.get_value::<String, _>("ProxyServer") {
+            Ok(value) => Some(value),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
                 return Err(error).context("无法读取系统代理 ProxyServer，状态未知");
+            }
+        };
+        let server = raw_server
+            .clone()
+            .filter(|value| !value.trim().is_empty());
+        let proxy_override = match key.get_value::<String, _>("ProxyOverride") {
+            Ok(value) => Some(value),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error).context("无法读取系统代理 ProxyOverride，状态未知");
             }
         };
         Ok(SystemProxyStatus {
             supported: true,
             enabled,
             server,
+            observed: Some(ObservedSystemProxy::Windows(WindowsObservedProxy {
+                proxy_enable,
+                proxy_server: raw_server,
+                proxy_override,
+            })),
         })
     }
 
     pub fn enable(address: &str, bypass: &[String]) -> Result<()> {
+        let bypass = validate_bypass(bypass)?;
         let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
             .create_subkey(INTERNET_SETTINGS)
             .context("无法打开当前用户的 Internet Settings 注册表项")?;
