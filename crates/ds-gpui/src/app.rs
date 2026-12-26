@@ -13,16 +13,17 @@ use ds_core::{
     Action, AutostartPlan, CertificateAuthority, CheckStatus, Config, ConfigBackupPreview,
     ConfigStore, DIAGNOSTIC_PORT, DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage,
     DiagnosticStageKind, DiagnosticsOptions, DnsRouter, ExitDecision, ExitGuardState,
-    ImportFindingKind, ImportOutcome, Outcome, OwnedResource, ROUTING_TARGETS, RecoveryOutcome,
-    RepairPlan, Rule, RuleAuditKind, RuleBundleMode, RuleBundlePreview, RuleSet, RunningProxy,
-    ShellFlavor, Stats, StatsSnapshot, TargetProbeReport, Tool, ToolchainManager, ToolchainState,
-    ToolchainStatus, apply_autostart, apply_decision, apply_plan, autostart_registry,
-    autostart_supported, block_after_failure, blocked_message, command_line, convert_rule_text,
-    default_home, evaluate_recovery, export_config_backup, export_rule_bundle,
-    generate_pac_preview, package_source_environment_snippet, package_source_presets,
-    parse_config_backup, parse_rule_bundle, plan_autostart, plan_from_finding,
-    plan_rule_bundle_apply, preview_config_backup, preview_rule_bundle, rule_templates,
-    run_github_diagnostics_blocking, run_routing_probes_blocking, system_proxy, undo_plan,
+    ImportFindingKind, ImportOutcome, Outcome, OwnedResource, PacDomainImport, ROUTING_TARGETS,
+    RecoveryOutcome, RepairPlan, Rule, RuleAuditKind, RuleBundleMode, RuleBundlePreview, RuleSet,
+    RunningProxy, ShellFlavor, Stats, StatsSnapshot, TargetProbeReport, Tool, ToolchainManager,
+    ToolchainState, ToolchainStatus, apply_autostart, apply_decision, apply_plan,
+    autostart_registry, autostart_supported, block_after_failure, blocked_message, command_line,
+    convert_rule_text, default_home, evaluate_recovery, export_config_backup, export_rule_bundle,
+    generate_pac_preview_with_extra_patterns, package_source_environment_snippet,
+    package_source_presets, parse_config_backup, parse_pac_domain_import, parse_rule_bundle,
+    plan_autostart, plan_from_finding, plan_rule_bundle_apply, preview_config_backup,
+    preview_rule_bundle, rule_templates, run_github_diagnostics_blocking,
+    run_routing_probes_blocking, system_proxy, undo_plan,
 };
 #[cfg(windows)]
 use ds_core::{
@@ -205,6 +206,9 @@ pub struct DevSidecarApp {
     import_error: Option<String>,
     bundle_report: Option<RuleBundlePreview>,
     bundle_error: Option<String>,
+    /// Parsed local PAC domain-source patterns kept only in memory for preview.
+    pac_import: Option<PacDomainImport>,
+    pac_import_error: Option<String>,
     /// Parsed package rules captured at preview time; apply only after explicit
     /// confirmation and never reads clipboard again.
     bundle_candidate: Option<Vec<Rule>>,
@@ -470,6 +474,8 @@ impl DevSidecarApp {
             import_error: None,
             bundle_report: None,
             bundle_error: None,
+            pac_import: None,
+            pac_import_error: None,
             bundle_candidate: None,
             pending_bundle_apply: None,
             config_backup_preview: None,
@@ -764,8 +770,17 @@ impl DevSidecarApp {
     }
 
     fn copy_pac_preview(&mut self, cx: &mut Context<Self>) {
+        let imported = self
+            .pac_import
+            .as_ref()
+            .map(|import| import.host_patterns.as_slice())
+            .unwrap_or(&[]);
         self.notice = Some(
-            match generate_pac_preview(&self.config.rules, &self.config.server.client_address()) {
+            match generate_pac_preview_with_extra_patterns(
+                &self.config.rules,
+                imported,
+                &self.config.server.client_address(),
+            ) {
                 Ok(preview) => {
                     let summary = if preview.fallback_all_proxy {
                         format!(
@@ -783,6 +798,45 @@ impl DevSidecarApp {
                 Err(error) => Notice::error(format!("生成 PAC 预览失败：{error:#}")),
             },
         );
+        cx.notify();
+    }
+
+    fn import_pac_domains(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            let error = "剪贴板为空或不含可读文本";
+            self.pac_import_error = Some(error.to_string());
+            self.notice = Some(Notice::error(format!(
+                "PAC 域名导入失败：{error}；当前导入保持不变"
+            )));
+            cx.notify();
+            return;
+        };
+        self.notice = Some(match parse_pac_domain_import(&text) {
+            Ok(import) => {
+                let summary = pac_import_summary(&import);
+                self.pac_import = Some(import);
+                self.pac_import_error = None;
+                Notice::ok(format!(
+                    "PAC 域名源已导入内存：{summary}。仅合并到 PAC 预览，不修改规则、配置或系统代理"
+                ))
+            }
+            Err(error) => {
+                let error = format!("{error:#}");
+                self.pac_import_error = Some(error.clone());
+                Notice::error(format!("PAC 域名导入失败：{error}；当前导入保持不变"))
+            }
+        });
+        cx.notify();
+    }
+
+    fn clear_pac_domains(&mut self, cx: &mut Context<Self>) {
+        let had_import = self.pac_import.take().is_some();
+        self.pac_import_error = None;
+        self.notice = Some(Notice::info(if had_import {
+            "已清除内存中的 PAC 导入域名，预览只使用当前启用规则"
+        } else {
+            "当前没有 PAC 导入域名"
+        }));
         cx.notify();
     }
 
@@ -3141,7 +3195,16 @@ impl DevSidecarApp {
         root = root.child(bundle_panel);
 
         // Static PAC preview: copy-only, no AutoConfigURL/registry/file writes.
-        match generate_pac_preview(&rules, &self.config.server.client_address()) {
+        let imported_patterns = self
+            .pac_import
+            .as_ref()
+            .map(|import| import.host_patterns.as_slice())
+            .unwrap_or(&[]);
+        match generate_pac_preview_with_extra_patterns(
+            &rules,
+            imported_patterns,
+            &self.config.server.client_address(),
+        ) {
             Ok(preview) => {
                 let mut panel = div()
                     .w_full()
@@ -3171,8 +3234,56 @@ impl DevSidecarApp {
                         div()
                             .text_xs()
                             .text_color(rgb(MUTED))
-                            .child("从当前启用的规则生成静态 JavaScript 文本。PAC 只在 host 粒度判断：命中的 host 返回 PROXY，未命中返回 DIRECT；path 粒度不参与 PAC，可能比代理规则多路由但不会漏掉启用规则的 host。所有启用动作（含 pass）都按走代理处理，不为命中项提供 DIRECT 回退。若存在无法保守转换的 host 正则，则整个 PAC 回退为所有 URL 走 PROXY。"),
+                            .child("从当前启用的规则和本地导入域名生成静态 JavaScript 文本。PAC 只在 host 粒度判断：命中的 host 返回 PROXY，未命中返回 DIRECT；path 粒度不参与 PAC，可能比代理规则多路由但不会漏掉启用规则的 host。所有启用动作（含 pass）都按走代理处理，不为命中项提供 DIRECT 回退。若存在无法保守转换的 host 正则，则整个 PAC 回退为所有 URL 走 PROXY。"),
                     );
+                let mut import_buttons = div().flex().items_center().gap_2().child(
+                    button("从剪贴板导入域名源", ButtonKind::Secondary)
+                        .id("pac-import-clipboard")
+                        .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                        .on_click(cx.listener(|this, _, _, cx| this.import_pac_domains(cx))),
+                );
+                if self.pac_import.is_some() {
+                    import_buttons = import_buttons.child(
+                        button("清除导入", ButtonKind::Secondary)
+                            .id("pac-import-clear")
+                            .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| this.clear_pac_domains(cx))),
+                    );
+                }
+                let mut import_panel = div()
+                    .w_full()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(rgb(PANEL_ALT))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("本地域名源导入（仅内存）：从剪贴板读取 GFWList（base64/明文）或 ABP 风格的简单域名行，只抽取 `||域名^`（域名及子域）与裸域名（精确主机）；例外 @@、路径、通配符、正则、选项和其他语法会跳过。不会下载更新、修改规则、保存导入或写入系统设置。"),
+                    )
+                    .child(import_buttons);
+                if let Some(import) = &self.pac_import {
+                    import_panel = import_panel.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(TEXT_SOFT))
+                            .child(format!("当前导入：{}", pac_import_summary(import))),
+                    );
+                }
+                if let Some(error) = &self.pac_import_error {
+                    import_panel = import_panel.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(WARN))
+                            .child(format!("最近一次导入失败（当前导入保持不变）：{error}")),
+                    );
+                }
+                panel = panel.child(import_panel);
                 if preview.fallback_all_proxy {
                     panel = panel.child(
                         div()
@@ -3188,17 +3299,28 @@ impl DevSidecarApp {
                             )),
                     );
                 } else if preview.host_patterns.is_empty() {
-                    panel = panel.child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child("当前没有启用规则，因此 PAC 对所有 URL 返回 DIRECT。"),
-                    );
+                    panel =
+                        panel.child(div().text_xs().text_color(rgb(MUTED)).child(
+                            "当前没有启用规则或导入域名，因此 PAC 对所有 URL 返回 DIRECT。",
+                        ));
                 } else {
+                    let shown = preview
+                        .host_patterns
+                        .iter()
+                        .take(12)
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    let truncated = if preview.host_patterns.len() > 12 {
+                        "；仅显示前 12 个"
+                    } else {
+                        ""
+                    };
                     panel = panel.child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                        "已启用规则归并为 {} 个去重 host 模式：{}",
+                        "已归并为 {} 个去重 host 模式：{}{}",
                         preview.host_patterns.len(),
-                        preview.host_patterns.join("、")
+                        shown,
+                        truncated
                     )));
                 }
                 panel = panel
@@ -5950,6 +6072,20 @@ fn toggle_text(enabled: bool) -> &'static str {
     if enabled { "开启" } else { "关闭" }
 }
 
+fn pac_import_summary(import: &PacDomainImport) -> String {
+    format!(
+        "{} 个去重 host 模式（接受 {} 行，跳过 {} 条其他规则；{}）",
+        import.host_patterns.len(),
+        import.accepted_lines,
+        import.skipped_lines,
+        if import.base64_decoded {
+            "Base64 解码"
+        } else {
+            "明文文本"
+        }
+    )
+}
+
 fn tool_display_name(tool: Tool) -> &'static str {
     match tool {
         Tool::Git => "Git",
@@ -6260,6 +6396,26 @@ mod tests {
             config_origin_for(false, false),
             ConfigOrigin::FallbackDefault
         );
+    }
+
+    #[test]
+    fn pac_import_summary_reports_counts_without_raw_input() {
+        let import = PacDomainImport {
+            host_patterns: vec![
+                "example.com".into(),
+                "*.example.com".into(),
+                "api.example.org".into(),
+            ],
+            accepted_lines: 2,
+            skipped_lines: 4,
+            base64_decoded: true,
+        };
+        let summary = pac_import_summary(&import);
+        assert_eq!(
+            summary,
+            "3 个去重 host 模式（接受 2 行，跳过 4 条其他规则；Base64 解码）"
+        );
+        assert!(!summary.contains("||"));
     }
 
     #[test]

@@ -34,6 +34,18 @@ pub struct PacPreview {
 /// address. It is restricted to ASCII host/port characters so it cannot break
 /// the generated JavaScript string or PAC result grammar.
 pub fn generate_pac_preview(rules: &[Rule], proxy_endpoint: &str) -> Result<PacPreview> {
+    generate_pac_preview_with_extra_patterns(rules, &[], proxy_endpoint)
+}
+
+/// Generate a static PAC preview from enabled rules plus already-parsed extra
+/// host patterns from a local domain-list import. Extra patterns participate
+/// in the same normalization and condition deduplication as rule hosts; an
+/// invalid extra pattern is rejected instead of being silently dropped.
+pub fn generate_pac_preview_with_extra_patterns(
+    rules: &[Rule],
+    extra_host_patterns: &[String],
+    proxy_endpoint: &str,
+) -> Result<PacPreview> {
     let endpoint = proxy_endpoint;
     if endpoint.is_empty()
         || endpoint.len() > 255
@@ -56,60 +68,20 @@ pub fn generate_pac_preview(rules: &[Rule], proxy_endpoint: &str) -> Result<PacP
     let mut unsupported = Vec::new();
 
     for rule in rules.iter().filter(|rule| rule.enabled) {
-        let raw_pattern = rule.host.trim();
-        if is_regex_host_pattern(raw_pattern) {
+        let Some((pattern, condition)) = pac_pattern_and_condition(&rule.host) else {
             unsupported.push(rule.id.clone());
             continue;
+        };
+        if seen_patterns.insert(pattern.clone()) {
+            patterns.push(pattern);
         }
-        // The generated FindProxyForURL normalizes the browser host before
-        // comparing. Normalize non-regex rule patterns the same way as the
-        // proxy matcher so trailing dots and surrounding whitespace cannot
-        // produce conditions that miss every represented host.
-        let pattern = normalize_host(raw_pattern);
-        if pattern.is_empty() {
-            unsupported.push(rule.id.clone());
-            continue;
+        if seen_conditions.insert(condition.clone()) {
+            conditions.push(condition);
         }
-        let condition = if pattern.contains('*') || pattern.contains('?') {
-            let mut regex = String::from("/^");
-            let mut supported = true;
-            for character in pattern.chars() {
-                match character {
-                    '*' => regex.push_str(".*"),
-                    '?' => regex.push('.'),
-                    '.' => regex.push_str("\\."),
-                    character
-                        if character.is_ascii_lowercase()
-                            || character.is_ascii_digit()
-                            || character == '_'
-                            || character == '-' =>
-                    {
-                        regex.push(character);
-                    }
-                    _ => {
-                        supported = false;
-                        break;
-                    }
-                }
-            }
-            if !supported {
-                unsupported.push(rule.id.clone());
-                continue;
-            }
-            regex.push_str("$/.test(host)");
-            regex
-        } else {
-            if !pattern.chars().all(|character| {
-                character.is_ascii_lowercase()
-                    || character.is_ascii_digit()
-                    || character == '.'
-                    || character == '_'
-                    || character == '-'
-            }) {
-                unsupported.push(rule.id.clone());
-                continue;
-            }
-            format!("host === \"{pattern}\"")
+    }
+    for raw_pattern in extra_host_patterns {
+        let Some((pattern, condition)) = pac_pattern_and_condition(raw_pattern) else {
+            bail!("PAC 额外主机模式无效");
         };
         if seen_patterns.insert(pattern.clone()) {
             patterns.push(pattern);
@@ -157,6 +129,54 @@ pub fn generate_pac_preview(rules: &[Rule], proxy_endpoint: &str) -> Result<PacP
         fallback_all_proxy: false,
         unsupported_rule_ids: Vec::new(),
     })
+}
+
+fn pac_pattern_and_condition(raw_pattern: &str) -> Option<(String, String)> {
+    let raw_pattern = raw_pattern.trim();
+    if is_regex_host_pattern(raw_pattern) {
+        return None;
+    }
+    // The generated FindProxyForURL normalizes the browser host before
+    // comparing. Normalize non-regex patterns the same way as the proxy
+    // matcher so trailing dots and surrounding whitespace cannot produce
+    // conditions that miss every represented host.
+    let pattern = normalize_host(raw_pattern);
+    if pattern.is_empty() {
+        return None;
+    }
+    let condition = if pattern.contains('*') || pattern.contains('?') {
+        let mut regex = String::from("/^");
+        for character in pattern.chars() {
+            match character {
+                '*' => regex.push_str(".*"),
+                '?' => regex.push('.'),
+                '.' => regex.push_str("\\."),
+                character
+                    if character.is_ascii_lowercase()
+                        || character.is_ascii_digit()
+                        || character == '_'
+                        || character == '-' =>
+                {
+                    regex.push(character);
+                }
+                _ => return None,
+            }
+        }
+        regex.push_str("$/.test(host)");
+        regex
+    } else {
+        if !pattern.chars().all(|character| {
+            character.is_ascii_lowercase()
+                || character.is_ascii_digit()
+                || character == '.'
+                || character == '_'
+                || character == '-'
+        }) {
+            return None;
+        }
+        format!("host === \"{pattern}\"")
+    };
+    Some((pattern, condition))
 }
 
 #[cfg(test)]
@@ -294,5 +314,39 @@ mod tests {
         let ipv6 =
             generate_pac_preview(&[rule("v6", "example.com", ".*", true)], "[::1]:31181").unwrap();
         assert!(ipv6.script.contains("return \"PROXY [::1]:31181\";"));
+    }
+
+    #[test]
+    fn pac_preview_merges_imported_patterns_without_duplicating_rule_conditions() {
+        let rules = vec![rule("exact", "example.com", ".*", true)];
+        let imported = crate::pac_import::parse_pac_domain_import("||Example.COM.^").unwrap();
+        let preview = generate_pac_preview_with_extra_patterns(
+            &rules,
+            &imported.host_patterns,
+            "127.0.0.1:31181",
+        )
+        .unwrap();
+        assert!(!preview.fallback_all_proxy);
+        assert_eq!(preview.host_patterns, vec!["example.com", "*.example.com"]);
+        assert_eq!(
+            preview.script.matches("host === \"example.com\"").count(),
+            1
+        );
+        assert_eq!(
+            preview
+                .script
+                .matches("/^.*\\.example\\.com$/.test(host)")
+                .count(),
+            1
+        );
+
+        let error = generate_pac_preview_with_extra_patterns(
+            &rules,
+            &["^api\\.example$".to_string()],
+            "127.0.0.1:31181",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("额外主机模式无效"));
     }
 }
