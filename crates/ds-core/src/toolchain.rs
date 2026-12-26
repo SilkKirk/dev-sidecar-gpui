@@ -1876,7 +1876,10 @@ mod tests {
             format!("{original}proxy \"{proxy}\"\nhttps-proxy \"{proxy}\"\n")
         );
         assert_eq!(
-            manager.inspect(Tool::YarnClassic).observed_source.as_deref(),
+            manager
+                .inspect(Tool::YarnClassic)
+                .observed_source
+                .as_deref(),
             Some("https://registry.yarnpkg.com/")
         );
         assert!(
@@ -1916,12 +1919,17 @@ mod tests {
         let source = "https://registry.npmmirror.com/";
         let proxy = "http://127.0.0.1:45696";
 
-        manager.set_package_source(Tool::YarnClassic, source).unwrap();
+        manager
+            .set_package_source(Tool::YarnClassic, source)
+            .unwrap();
         let sourced = fs::read_to_string(&path).unwrap();
         assert!(sourced.contains(&format!("registry \"{source}\"\n")));
         assert!(sourced.contains("--network-timeout 100000\n"));
         assert_eq!(
-            manager.inspect(Tool::YarnClassic).observed_source.as_deref(),
+            manager
+                .inspect(Tool::YarnClassic)
+                .observed_source
+                .as_deref(),
             Some(source)
         );
         assert!(
@@ -1931,12 +1939,8 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), sourced);
         assert!(
-            package_source_environment_snippet(
-                Tool::YarnClassic,
-                source,
-                ShellFlavor::Posix
-            )
-            .is_err()
+            package_source_environment_snippet(Tool::YarnClassic, source, ShellFlavor::Posix)
+                .is_err()
         );
 
         manager.apply(Tool::YarnClassic, proxy).unwrap();
@@ -2111,8 +2115,7 @@ mod tests {
         let root = temp_root();
         let manager = manager_for(&root);
         let path = manager.config_path(Tool::YarnBerry).to_path_buf();
-        let original =
-            "nodeLinker: pnp\nnpmRegistryServer: \"https://registry.yarnpkg.com\"\n";
+        let original = "nodeLinker: pnp\nnpmRegistryServer: \"https://registry.yarnpkg.com\"\n";
         write_file(&path, original);
         let source = "https://registry.npmmirror.com/";
         let proxy = "http://127.0.0.1:45697";
@@ -2132,12 +2135,7 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), sourced);
         assert!(
-            package_source_environment_snippet(
-                Tool::YarnBerry,
-                source,
-                ShellFlavor::Cmd
-            )
-            .is_err()
+            package_source_environment_snippet(Tool::YarnBerry, source, ShellFlavor::Cmd).is_err()
         );
 
         manager.apply(Tool::YarnBerry, proxy).unwrap();
