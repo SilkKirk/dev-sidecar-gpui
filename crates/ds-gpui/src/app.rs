@@ -18,10 +18,10 @@ use ds_core::{
     ToolchainStatus, apply_autostart, apply_decision, apply_plan, autostart_registry,
     autostart_supported, block_after_failure, blocked_message, command_line, convert_rule_text,
     default_home, evaluate_recovery, export_config_backup, export_rule_bundle,
-    generate_pac_preview, package_source_environment_snippet, parse_config_backup,
-    parse_rule_bundle, plan_autostart, plan_from_finding, plan_rule_bundle_apply,
-    preview_config_backup, preview_rule_bundle, rule_templates, run_github_diagnostics_blocking,
-    run_routing_probes_blocking, system_proxy, undo_plan,
+    generate_pac_preview, package_source_environment_snippet, package_source_presets,
+    parse_config_backup, parse_rule_bundle, plan_autostart, plan_from_finding,
+    plan_rule_bundle_apply, preview_config_backup, preview_rule_bundle, rule_templates,
+    run_github_diagnostics_blocking, run_routing_probes_blocking, system_proxy, undo_plan,
 };
 #[cfg(windows)]
 use ds_core::{
@@ -5761,34 +5761,6 @@ fn tool_display_name(tool: Tool) -> &'static str {
         Tool::Pip => "pip",
         Tool::YarnClassic => "Yarn Classic",
         Tool::YarnBerry => "Yarn Berry",
-    }
-}
-
-const NPM_SOURCE_PRESETS: [(&str, &str, &str); 2] = [
-    ("npm 官方源", "https://registry.npmjs.org/", "npmjs"),
-    (
-        "npmmirror 镜像",
-        "https://registry.npmmirror.com/",
-        "npmmirror",
-    ),
-];
-
-const PIP_SOURCE_PRESETS: [(&str, &str, &str); 2] = [
-    ("PyPI 官方源", "https://pypi.org/simple/", "pypi"),
-    (
-        "清华 PyPI 镜像",
-        "https://pypi.tuna.tsinghua.edu.cn/simple/",
-        "tuna",
-    ),
-];
-
-fn package_source_presets(tool: Tool) -> &'static [(&'static str, &'static str, &'static str)] {
-    match tool {
-        Tool::Npm => &NPM_SOURCE_PRESETS,
-        Tool::Pip => &PIP_SOURCE_PRESETS,
-        Tool::Git => &[],
-        Tool::YarnClassic => &[],
-        Tool::YarnBerry => &[],
     }
 }
 

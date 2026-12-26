@@ -76,8 +76,9 @@ pub use rules::{
 };
 pub use stats::{Outcome, Stats, StatsSnapshot, TrafficRecord};
 pub use toolchain::{
-    ShellFlavor, Tool, ToolchainManager, ToolchainState, ToolchainStatus,
-    package_source_environment_snippet,
+    NPM_SOURCE_PRESETS, PIP_SOURCE_PRESETS, PackageSourcePreset, ShellFlavor, Tool,
+    ToolchainManager, ToolchainState, ToolchainStatus, package_source_environment_snippet,
+    package_source_presets,
 };
 pub use trust_store::{certutil_store_contains_sha1, parse_certutil_sha1};
 
