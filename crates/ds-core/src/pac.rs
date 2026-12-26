@@ -6,7 +6,7 @@
 use anyhow::{Result, bail};
 use std::collections::BTreeSet;
 
-use crate::rules::{Rule, normalize_host};
+use crate::rules::{Rule, is_regex_host_pattern, normalize_host};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PacPreview {
@@ -57,13 +57,7 @@ pub fn generate_pac_preview(rules: &[Rule], proxy_endpoint: &str) -> Result<PacP
 
     for rule in rules.iter().filter(|rule| rule.enabled) {
         let raw_pattern = rule.host.trim();
-        let is_regex = raw_pattern.starts_with('^')
-            || raw_pattern.ends_with('$')
-            || raw_pattern.contains('(')
-            || raw_pattern.contains('[')
-            || raw_pattern.contains('|')
-            || raw_pattern.contains('\\');
-        if is_regex {
+        if is_regex_host_pattern(raw_pattern) {
             unsupported.push(rule.id.clone());
             continue;
         }

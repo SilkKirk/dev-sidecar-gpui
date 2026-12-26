@@ -273,7 +273,7 @@ impl RuleTemplate {
     /// display metadata and enabled state), to avoid adding an identical template.
     pub fn existing_rule<'a>(&self, rules: &'a [Rule]) -> Option<&'a Rule> {
         rules.iter().find(|rule| {
-            rule.host == self.rule.host
+            normalize_host_pattern(&rule.host) == normalize_host_pattern(&self.rule.host)
                 && rule.path == self.rule.path
                 && rule.action == self.rule.action
         })
@@ -490,13 +490,7 @@ impl HostMatcher {
         if pattern.is_empty() {
             anyhow::bail!("host 规则不能为空");
         }
-        let is_regex = pattern.starts_with('^')
-            || pattern.ends_with('$')
-            || pattern.contains('(')
-            || pattern.contains('[')
-            || pattern.contains('|')
-            || pattern.contains('\\');
-        if is_regex {
+        if is_regex_host_pattern(pattern) {
             let regex = RegexBuilder::new(pattern)
                 .case_insensitive(true)
                 .build()
@@ -658,11 +652,11 @@ impl RuleSet {
     pub fn intercepted_host_patterns(&self) -> Vec<String> {
         let mut patterns = Vec::new();
         for compiled in &self.rules {
-            if compiled.rule.enabled
-                && compiled.rule.action.needs_interception()
-                && !patterns.contains(&compiled.rule.host)
-            {
-                patterns.push(compiled.rule.host.clone());
+            if compiled.rule.enabled && compiled.rule.action.needs_interception() {
+                let pattern = normalize_host_pattern(&compiled.rule.host);
+                if !patterns.contains(&pattern) {
+                    patterns.push(pattern);
+                }
             }
         }
         patterns
@@ -703,7 +697,7 @@ impl RuleSet {
                     kind: RuleAuditKind::CatchAllInterception,
                     message: format!(
                         "host `{}` 会匹配任意主机，而启用动作“{}”需要 TLS 拦截；运行代理后所有 HTTPS 主机都可能被本地 CA 解密。请收窄 host，或停用/改为直连放行。",
-                        rule.host.trim(),
+                        normalize_host_pattern(&rule.host),
                         rule.action.label()
                     ),
                 });
@@ -812,7 +806,8 @@ impl RuleSet {
 }
 
 fn is_catch_all_host_pattern(pattern: &str) -> bool {
-    let pattern = pattern.trim();
+    let pattern = normalize_host_pattern(pattern);
+    let pattern = pattern.as_str();
     if pattern.is_empty() {
         return false;
     }
@@ -943,6 +938,28 @@ fn is_header_name_byte(byte: u8) -> bool {
         )
 }
 
+pub(crate) fn is_regex_host_pattern(pattern: &str) -> bool {
+    pattern.starts_with('^')
+        || pattern.ends_with('$')
+        || pattern.contains('(')
+        || pattern.contains('[')
+        || pattern.contains('|')
+        || pattern.contains('\\')
+}
+
+/// Canonicalize a rule host pattern for matching, display and semantic
+/// comparisons. Regex host patterns keep their original spelling (aside from
+/// surrounding whitespace) because lowercasing or stripping dots inside a
+/// regex could change its meaning.
+pub(crate) fn normalize_host_pattern(pattern: &str) -> String {
+    let pattern = pattern.trim();
+    if is_regex_host_pattern(pattern) {
+        pattern.to_string()
+    } else {
+        normalize_host(pattern)
+    }
+}
+
 pub fn normalize_host(host: &str) -> String {
     host.trim()
         .trim_start_matches('[')
@@ -1014,6 +1031,62 @@ mod tests {
         assert!(set.match_request("api.example.com", "/").is_none());
         assert!(set.match_request("bare.example.com", "/").is_none());
         assert!(RuleSet::compile(&[sample_rule("dot-only", ".", ".*", Action::Pass)]).is_err());
+    }
+
+    #[test]
+    fn normalized_host_patterns_flow_to_audit_display_and_template_deduplication() {
+        let block = || Action::Block {
+            status: 403,
+            body: None,
+            headers: BTreeMap::new(),
+        };
+        let shadowed = RuleSet::compile(&[
+            sample_rule("first", "Example.COM.", ".*", Action::Pass),
+            sample_rule("duplicate", "example.com", "^.*$", block()),
+        ])
+        .unwrap();
+        let findings = shadowed.audit();
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule_id, "duplicate");
+        assert_eq!(findings[0].kind, RuleAuditKind::Shadowed);
+
+        let broad = RuleSet::compile(&[sample_rule("broad", "*.", ".*", block())]).unwrap();
+        let findings = broad.audit();
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].kind, RuleAuditKind::CatchAllInterception);
+        assert!(findings[0].message.contains("host `*`"));
+        assert!(!findings[0].message.contains("host `*.`"));
+
+        let display = RuleSet::compile(&[
+            sample_rule("exact", "Example.COM.", ".*", block()),
+            sample_rule("wild", "*.Example.COM.", ".*", block()),
+            sample_rule("wild-duplicate", "*.example.com", ".*", block()),
+        ])
+        .unwrap();
+        assert_eq!(
+            display.intercepted_host_patterns(),
+            vec!["example.com", "*.example.com"]
+        );
+
+        let template = RuleTemplate {
+            key: "normalized-template",
+            summary: "test",
+            rule: sample_rule("template", "github.com", "/only", Action::Pass),
+        };
+        let existing = [sample_rule(
+            "existing",
+            "GitHub.COM.",
+            "/only",
+            Action::Pass,
+        )];
+        assert_eq!(template.existing_rule(&existing).unwrap().id, "existing");
+        let regex = [sample_rule(
+            "regex",
+            r"^github\.com$",
+            "/only",
+            Action::Pass,
+        )];
+        assert!(template.existing_rule(&regex).is_none());
     }
 
     #[test]
