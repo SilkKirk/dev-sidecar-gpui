@@ -25,6 +25,9 @@ pub struct Config {
     pub server: ServerConfig,
     #[serde(default)]
     pub system_proxy: SystemProxyConfig,
+    /// Explicit user-level developer-tool settings.
+    #[serde(default)]
+    pub toolchain: ToolchainConfig,
     /// Opt-in, process-local DNS preference and user-space upstream routing.
     #[serde(default)]
     pub dns_routing: DnsRoutingConfig,
@@ -138,6 +141,8 @@ impl Config {
         if self.logs.max_archived_files > 32 {
             bail!("logs.max_archived_files 必须在 0..=32 之间");
         }
+        crate::toolchain::normalize_git_no_proxy(&self.toolchain.git_no_proxy)
+            .context("toolchain.git_no_proxy 配置校验失败")?;
 
         let mut ids = std::collections::HashSet::new();
         for rule in &self.rules {
@@ -247,6 +252,16 @@ impl ServerConfig {
 pub struct SystemProxyConfig {
     pub auto_enable: bool,
     pub bypass: Vec<String>,
+}
+
+/// Explicit toolchain preferences that are not owned by a tool snapshot.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ToolchainConfig {
+    /// Git URL-match host patterns that receive empty per-URL proxy overrides
+    /// when the local Git proxy is applied. Exact labels or whole `*` labels
+    /// are accepted (for example `example.com` or `*.example.com`).
+    pub git_no_proxy: Vec<String>,
 }
 
 impl Default for SystemProxyConfig {
@@ -938,5 +953,49 @@ mod tests {
         assert_eq!(fs::read(store.config_path()).unwrap(), original.as_slice());
         assert!(!store.backup_path().exists());
         let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn git_no_proxy_config_defaults_validates_and_accepts_legacy_configs() {
+        assert!(Config::default().toolchain.git_no_proxy.is_empty());
+        let legacy =
+            parse_config_text(r#"{"version":1,"server":{"port":31201},"rules":[]}"#).unwrap();
+        assert!(legacy.toolchain.git_no_proxy.is_empty());
+        let valid = Config {
+            toolchain: ToolchainConfig {
+                git_no_proxy: vec![
+                    "Example.COM.".into(),
+                    "*.example.org".into(),
+                    "*.*.example.net".into(),
+                    "127.0.0.1".into(),
+                ],
+            },
+            ..Config::default()
+        };
+        assert!(valid.validate().is_ok());
+        for invalid in [
+            "",
+            "*example.com",
+            "example..com",
+            "exa mple.com",
+            "*.example.com/path",
+            "-bad.example.com",
+            "例子.example.com",
+        ] {
+            let config = Config {
+                toolchain: ToolchainConfig {
+                    git_no_proxy: vec![invalid.into()],
+                },
+                ..Config::default()
+            };
+            assert!(config.validate().is_err(), "accepted {invalid:?}");
+        }
+        let too_many = Config {
+            toolchain: ToolchainConfig {
+                git_no_proxy: vec!["example.com".into(); 65],
+            },
+            ..Config::default()
+        };
+        assert!(too_many.validate().is_err());
     }
 }
