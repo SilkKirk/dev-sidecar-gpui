@@ -32,7 +32,7 @@
 | 能力 | 状态 | 备注 |
 |---|---|---|
 | 默认配置 / 用户配置加载 | ✅ 已实现 | JSON5；独立 `~/.dev-sidecar-gpui/config.json5`（不读写上游 `~/.dev-sidecar`） |
-| 主机与路径规则匹配 | ✅ 已实现 | 精确、通配、正则；路径正则；首个启用规则；非正则精确/通配 host 模式与请求 host 共用 trim/小写/去尾点归一化，正则保留原文 |
+| 主机与路径规则匹配 | ✅ 已实现 | 精确、通配、正则；路径正则；首个启用规则；非正则精确/通配 host 模式与请求 host 共用 trim/小写/去尾点归一化，正则保留原文；审计警告/主机展示/模板与规则包去重复用同一归一化 |
 | GitHub Release / archive / raw 镜像重定向 | ✅ 已实现 | 使用可替换的 `ghfast.top` 前缀 |
 | Google Fonts / AJAX / reCAPTCHA 改写 | ✅ 已实现 | 三个独立的 `rewrite_host` 规则 |
 | 阻断 / Mock / 直连放行 | ✅ 已实现 | `block` / `mock` / `pass` |
