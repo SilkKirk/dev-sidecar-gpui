@@ -421,3 +421,11 @@
 - 新增 1 项 `ds-gpui` 测试覆盖正常文件读取、超 1 MiB 拒绝、非 UTF-8 拒绝、目录/非普通文件错误、错误不泄露文件名哨兵；原有解析与合并测试保持通过。
 - 源码提交 `cd03679d998a25a5ac14f39b16bec92ec68952d9` 的 run [`51965981643`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51965981643) **全绿**：Windows `ds-core` **313 passed**、`ds-gpui` **5 passed**，文档测试 0；Ubuntu portable core **315 passed**，文档测试 0；release、PE GUI 子系统/图标/版本资源校验与上传成功。`formatted-source`（`17919026647`）仅 `app.rs` 有 rustfmt 差异，已按仓库行尾回写；`cargo-lock`（`17919441406`）与仓库一致。下载 Windows 可执行产物静态核验：`19,752,448` 字节、PE 魔数 `4D 5A`、SHA-256 `4356335AA7F364ED26939F5866AA4FD5A6A2E1B335342272DE4B68D525C47DA4`，未在本机运行。
 - AGENTS、README、CONFIGURATION、SECURITY、MIGRATION、FUP 与方案同步文件选择、有界读取、错误不回显和边界。仍是固定语法的来源扩展，不是完整 GFWList/ABP 引擎或 Overwall；未做真实文件对话框/剪贴板/GUI、浏览器 PAC 引擎或 AutoConfigURL 实机验证。本增量在 `v0.7.1` 之后合并，不包含在现有 `v0.7.1` 附件中。
+
+## 41. 2026-12-26 W09 增量：配置保存失败回滚纯状态与实机验收清单（v0.7.1 后，未发布）
+
+- PR [#100](https://github.com/SilkKirk/dev-sidecar-gpui/pull/100) 新增 `rollback_on_save_error<T, E>`：保存成功保留新值并返回 `Ok`；保存失败把目标恢复为旧值并原样返回错误。接入 `adjust_port`、HTTPS 拦截/上游校验/流式请求体/自动系统代理开关、DNS 启用/自动刷新与完整配置恢复；复杂规则编译/热更新补偿和自启注册表副作用保留显式处理，不由单值 helper 掩盖部分失败。
+- 新增 1 项 `ds-gpui` 测试验证成功保留新值、失败恢复旧值与错误透传；测试不触碰真实用户配置。
+- 新设 [docs/MANUAL-ACCEPTANCE.md](MANUAL-ACCEPTANCE.md)：候选环境/commit/run/产物表，GEN/WIN/MAC/LIN 检查项全部初始“未测”，要求用户填写通过/失败/未测；明确 CI、纯逻辑测试与目标平台 GUI/系统代理/证书/剪贴板/文件对话框边界，禁止把 CI 填入实机通过。
+- 源码提交 `97adfebcc5d8b3d95b677b508e4451292e983142` 的 run [`51968562320`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51968562320) **全绿**：Windows `ds-core` **313 passed**、`ds-gpui` **6 passed**，文档测试 0；Ubuntu portable core **315 passed**，文档测试 0；release、PE GUI 子系统/图标/版本资源校验与上传成功。`formatted-source`（`17919997786`）仅 `app.rs` 有 rustfmt 差异，已回写；`cargo-lock`（`17920182351`）与仓库一致。下载 Windows 可执行产物静态核验：`19,752,448` 字节、PE 魔数 `4D 5A`、SHA-256 `5EA16A0F2FFE3805D0894304EBF562627E6F82E9E89FB786810248C3995DF5F6`，未在本机运行。
+- AGENTS、README、FUP 与方案同步保存回滚约束及实机记录模板。自动化仅覆盖纯逻辑/CI；真实保存失败注入、证书后台结果乱序/取消、退出被阻塞完整交互、目标平台系统代理/证书/剪贴板/文件对话框仍需继续提取可测状态或由用户实机确认；清单中所有未填项保持“未测”。本增量在 `v0.7.1` 之后合并，不包含在现有 `v0.7.1` 附件中。
