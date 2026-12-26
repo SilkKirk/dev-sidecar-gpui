@@ -1449,11 +1449,13 @@ mod tests {
         let runner = FakeRunner::with(vec![
             ok("An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n"),
             ok("Enabled: Yes\nServer: 127.0.0.1\nPort: 31181\nAuthenticated Proxy Enabled: 1\n"),
+            ok(""),
+            ok(""),
         ]);
         let proxy = macos::MacOsProxy::new(runner);
         let error = format!("{:#}", proxy.read_status().unwrap_err());
         assert!(error.contains("需要认证的代理"));
-        assert_eq!(proxy.runner.calls().len(), 2);
+        assert_eq!(proxy.runner.calls().len(), 4);
     }
 
     #[test]
