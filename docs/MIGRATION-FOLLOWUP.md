@@ -378,3 +378,13 @@
 - 新增 4 项测试：配置默认/旧配置兼容/合法模式/非法模式与 65 项上限；用隔离 `.gitconfig` 与 `git config --get-urlmatch` 验证精确主机、单标签 `*`、多层级不匹配、HTTP/HTTPS 空覆盖、非法模式不写文件，以及改列表重应用清理旧覆盖；目标写入后崩溃恢复保留列表并在 `clear_proxy` 还原原文；篡改快照中非法 Git 模式在 inspect/restore 时拒绝并保留目标。
 - 分支提交 `49979857875ef2f82c47d6ceb1b245e45e8ed439` 的 run [`51947073527`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51947073527) **全绿**：Windows `ds-core` **302 passed**（新增 4 项；其他目标 0 项），Ubuntu portable core **304 passed**（新增 4 项）；release、PE GUI 子系统/图标/版本资源校验与上传成功。`formatted-source`（Artifact ID `17911448382`）仅 `toolchain.rs` 有 rustfmt 差异，已回写；`cargo-lock`（`17912220178`）与仓库一致。下载 Windows 产物静态核验：`19,637,248` 字节、PE 魔数 `4D 5A`、SHA-256 `45C2CCBD43BB78AE03180112041C87E1221DA85F5C917F244988F34CA9C67DE3`，未在本机运行。
 - AGENTS、README、CONFIGURATION、SECURITY、MIGRATION、FUP 与方案状态同步配置结构、Git URL 匹配语义、重应用/恢复、快照校验与边界；历史记录不回写。边界：未执行真实 `git clone/fetch/push` 网络验证，只以本机 Git URL 配置匹配和临时文件验证；仅默认端口主机模式，不支持自定义端口/路径、多标签递归通配、IPv6 字面量、项目级配置或环境变量自动化。本增量在 `v0.7.1` 之后合并，不包含在现有 `v0.7.1` 附件中。
+
+## 36. 2026-12-26 W16/W09 增量：只读当前生效概览（v0.7.1 后，未发布）
+
+- PR [#95](https://github.com/SilkKirk/dev-sidecar-gpui/pull/95) 在“关于与迁移”页新增只读“当前生效概览”，不提供 JSON5 编辑器、不写配置，也不宣称逐项运行态或目标平台实机验证。
+- `DevSidecarApp` 在 `load_or_init` 前记录配置文件是否存在并保存 `ConfigOrigin`：成功读取现有文件、首次生成默认文件、加载或首次写入失败回退默认三种来源分开显示；回退使用警示色并保留原文件不被覆盖的说明。`config_origin_for` 纯逻辑覆盖四种存在/成功组合。
+- 监听信息由 `RunningProxy::local_addr()` 提供实际监听，未启动时明确“没有监听”；保存地址和实际地址不同会分别展示并提示停止后重启，IPv6 等价文本按 `SocketAddr` 解析比较，不以保存值冒充已绑定。
+- 概览还显示当前内存中的 HTTPS 拦截、上游校验、请求体流式、DNS 路由、自动系统代理与自启配置，并注明部分选项的重启/应用条件；显示规则启用/总数、工具链 Applied/Modified/Invalid 计数（不把修改/异常显示成未应用）、Git no-proxy 项数、`system_proxy::is_supported()`、系统代理读取状态及本次运行归属标记。系统代理读取失败显示为未知，不显示为未开启；归属标记不等同于系统代理未开启。
+- 新增首批 3 项 `ds-gpui` 纯逻辑单元测试覆盖配置来源/失败回退、监听停止/运行状态与 IPv6/地址不一致、工具链健康计数；不测试 GPUI 渲染细节。测试目标由 Windows Windows job 的 `cargo test --workspace` 实际运行，不证明 Ubuntu GPUI 构建。
+- 源码提交 `bd13bae7a58c7b373e145170bad03703be05eed5` 的 run [`51952003529`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51952003529) **全绿**：Windows `ds-core` **302 passed**、`ds-gpui` **3 passed**（本轮新增 3 项），文档测试 0；Ubuntu portable core **304 passed**，文档测试 0；release、PE GUI 子系统/图标/版本资源校验与上传成功。`formatted-source`（`17914235255`）仅 `app.rs` 有 rustfmt 差异，已按仓库 CRLF 回写；`cargo-lock`（`17913991723`）与仓库一致。下载 Windows 可执行产物静态核验：`19,659,776` 字节、PE 魔数 `4D 5A`、SHA-256 `2832B0A21F74D82F352390AC17A35D9CE2AEE4D10A966F8C8C05F8AC0420C377`，未在本机运行。
+- AGENTS、README、MIGRATION、FUP 与方案状态同步只读概览、来源/监听判定、实机边界和首批测试。未交付完整 JSON5 编辑器、未知字段保留策略、差异预览、原子备份与热更新失败回滚等受控编辑能力；未在目标平台实机验证 GUI 布局、实际系统代理/工具链/证书、剪贴板/文件对话框与网络行为。本增量在 `v0.7.1` 之后合并，不包含在现有 `v0.7.1` 附件中。

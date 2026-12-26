@@ -1,4 +1,5 @@
 use std::{
+    net::SocketAddr,
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -39,6 +40,33 @@ use crate::theme::*;
 enum GuardContext {
     Stop,
     Exit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigOrigin {
+    ExistingFile,
+    GeneratedDefault,
+    FallbackDefault,
+}
+
+impl ConfigOrigin {
+    fn label(self) -> &'static str {
+        match self {
+            Self::ExistingFile => "现有配置文件",
+            Self::GeneratedDefault => "首次启动生成的默认配置",
+            Self::FallbackDefault => "加载或初始化失败，使用内置回退默认",
+        }
+    }
+
+    fn detail(self) -> &'static str {
+        match self {
+            Self::ExistingFile => "启动时已成功读取并校验磁盘配置。",
+            Self::GeneratedDefault => "启动时配置文件不存在，已写入并加载内置默认配置。",
+            Self::FallbackDefault => {
+                "未能从磁盘加载或首次生成配置，当前只在内存使用内置默认；原文件未被此回退覆盖，详见页面提示。"
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +178,7 @@ pub struct DevSidecarApp {
     home: PathBuf,
     store: ConfigStore,
     config: Config,
+    config_origin: ConfigOrigin,
     page: Page,
     running: Option<RunningProxy>,
     stats: Arc<Stats>,
@@ -197,8 +226,9 @@ impl DevSidecarApp {
     pub fn new(system_proxy_owned: Arc<AtomicBool>, cx: &mut Context<Self>) -> Self {
         let home = default_home();
         let store = ConfigStore::new(home.clone());
-        let (config, mut notice) = match store.load_or_init() {
-            Ok(config) => (config, None),
+        let config_path_existed = store.config_path().exists();
+        let (config, mut notice, config_origin) = match store.load_or_init() {
+            Ok(config) => (config, None, config_origin_for(config_path_existed, true)),
             Err(error) => {
                 let backup = home.join("config.invalid.json5");
                 let backup_note = if store.config_path().exists()
@@ -213,6 +243,7 @@ impl DevSidecarApp {
                     Some(Notice::error(format!(
                         "配置加载失败，已临时使用内置默认配置：{error:#}{backup_note}"
                     ))),
+                    config_origin_for(config_path_existed, false),
                 )
             }
         };
@@ -412,6 +443,7 @@ impl DevSidecarApp {
             home,
             store,
             config,
+            config_origin,
             page: Page::Overview,
             running: None,
             stats,
@@ -5543,6 +5575,86 @@ impl DevSidecarApp {
                 ),
         );
 
+        let origin = self.config_origin;
+        let config_path = self.store.config_path().display().to_string();
+        let data_home = self.home.display().to_string();
+        let origin_body = format!(
+            "{} 配置文件：{}；数据目录：{}。",
+            origin.detail(),
+            config_path,
+            data_home
+        );
+        let origin_heading = format!("配置来源与文件：{}", origin.label());
+        let configured_host_port = self.config.server.client_address();
+        let listener_body = listener_summary(
+            &configured_host_port,
+            self.running.as_ref().map(RunningProxy::local_addr),
+        );
+        let behavior_body = format!(
+            "HTTPS 拦截：{}；上游 TLS 校验：{}；请求体流式转发：{}；DNS 优选路由：{}；启动后自动系统代理：{}；开机自启配置：{}。这些是当前内存配置值；服务级选项按界面提示需要重启代理，DNS 路由仅在显式开启或应用后生效。",
+            toggle_text(self.config.server.intercept),
+            toggle_text(self.config.server.verify_upstream_tls),
+            toggle_text(self.config.server.stream_request_body),
+            toggle_text(self.config.dns_routing.enabled),
+            toggle_text(self.config.system_proxy.auto_enable),
+            toggle_text(self.config.autostart),
+        );
+        let enabled_rules = self.config.rules.iter().filter(|rule| rule.enabled).count();
+        let rules_body = format!(
+            "当前配置中启用 {} / 共 {} 条。保存与规则热更新成功后才影响运行时；此计数不代表规则命中情况。",
+            enabled_rules,
+            self.config.rules.len(),
+        );
+        let health = toolchain_health(&self.toolchain_statuses);
+        let toolchain_body = format!(
+            "已应用 {}；外部修改 {}；异常 {}；Git no-proxy 模式 {} 项。状态来自最近一次工具链检查（启动或操作后刷新），外部修改与异常均会单列，不会显示成未应用；各工具详情见“开发工具”。",
+            health.applied,
+            health.modified,
+            health.invalid,
+            self.config.toolchain.git_no_proxy.len(),
+        );
+        let platform_capability = if system_proxy::is_supported() {
+            "已编译系统代理后端（CI 与 fake 测试不等同于目标平台实机验证）"
+        } else {
+            "当前平台不支持自动系统代理，仅提供手动配置说明"
+        };
+        let system_state = match &self.system_status {
+            Ok(status) if !status.supported => "后端报告当前平台不支持".to_string(),
+            Ok(status) if status.enabled => match &status.server {
+                Some(server) => format!("已读取为启用（端点 {server}）"),
+                None => "已读取为启用，但后端未报告端点".to_string(),
+            },
+            Ok(_) => "已读取为未开启".to_string(),
+            Err(error) => format!("状态未知（{error}），未按未开启处理"),
+        };
+        let ownership = if self.system_proxy_owned.load(Ordering::SeqCst) {
+            "本次运行已标记为应用设置"
+        } else {
+            "本次运行未标记应用归属（不代表系统代理一定未开启）"
+        };
+        let system_body = format!(
+            "平台能力：{platform_capability}。当前系统代理：{system_state}。归属标记：{ownership}。"
+        );
+        let verification_body = "此面板只读，不编辑 JSON5，也不更改任何配置。CI 与单元测试不等同于目标平台实机验证；系统代理、证书信任、剪贴板、文件对话框、真实工具链和网络行为仍需按平台人工验收。";
+        let overview_panel = list_panel(
+            "当前生效概览",
+            if origin == ConfigOrigin::FallbackDefault {
+                WARN
+            } else {
+                ACCENT
+            },
+            vec![
+                ("i", origin_heading.as_str(), origin_body.as_str()),
+                ("i", "监听与运行状态", listener_body.as_str()),
+                ("i", "行为配置（当前内存值）", behavior_body.as_str()),
+                ("i", "规则", rules_body.as_str()),
+                ("i", "开发工具配置状态", toolchain_body.as_str()),
+                ("i", "系统代理与平台能力", system_body.as_str()),
+                ("!", "验证边界", verification_body),
+            ],
+        );
+        root = root.child(overview_panel);
+
         let implemented = [
             (
                 "JSON5 配置与校验",
@@ -5778,6 +5890,64 @@ impl Drop for DevSidecarApp {
             let _ = system_proxy::disable_owned(&self.home);
         }
     }
+}
+
+fn config_origin_for(path_existed: bool, load_succeeded: bool) -> ConfigOrigin {
+    if !load_succeeded {
+        ConfigOrigin::FallbackDefault
+    } else if path_existed {
+        ConfigOrigin::ExistingFile
+    } else {
+        ConfigOrigin::GeneratedDefault
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ToolchainHealth {
+    applied: usize,
+    modified: usize,
+    invalid: usize,
+}
+
+fn toolchain_health(statuses: &[ToolchainStatus]) -> ToolchainHealth {
+    let mut health = ToolchainHealth {
+        applied: 0,
+        modified: 0,
+        invalid: 0,
+    };
+    for status in statuses {
+        match &status.state {
+            ToolchainState::Applied => health.applied += 1,
+            ToolchainState::Modified => health.modified += 1,
+            ToolchainState::Invalid(_) => health.invalid += 1,
+            ToolchainState::NotApplied => {}
+        }
+    }
+    health
+}
+
+/// Describe the configured and actual listener separately. A saved address is
+/// never presented as an active bind when the runtime is stopped or bound
+/// elsewhere.
+fn listener_summary(configured_host_port: &str, actual: Option<SocketAddr>) -> String {
+    match actual {
+        None => format!(
+            "代理未启动，当前没有监听；已保存配置为 http://{configured_host_port}，下次启动时使用（监听主机/端口修改需重启）。"
+        ),
+        Some(addr) => {
+            if configured_host_port.parse::<SocketAddr>().ok() == Some(addr) {
+                format!("代理运行中，实际监听 http://{addr}（与已保存配置一致）。")
+            } else {
+                format!(
+                    "代理运行中，实际监听 http://{addr}；已保存配置为 http://{configured_host_port}，两者不同。修改监听配置后需停止并重新启动代理。"
+                )
+            }
+        }
+    }
+}
+
+fn toggle_text(enabled: bool) -> &'static str {
+    if enabled { "开启" } else { "关闭" }
 }
 
 fn tool_display_name(tool: Tool) -> &'static str {
@@ -6068,5 +6238,86 @@ fn open_url(url: &str) -> std::io::Result<()> {
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         Command::new("xdg-open").arg(url).spawn().map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_origin_distinguishes_existing_generated_and_fallback() {
+        assert_eq!(config_origin_for(true, true), ConfigOrigin::ExistingFile);
+        assert_eq!(
+            config_origin_for(false, true),
+            ConfigOrigin::GeneratedDefault
+        );
+        assert_eq!(
+            config_origin_for(true, false),
+            ConfigOrigin::FallbackDefault
+        );
+        assert_eq!(
+            config_origin_for(false, false),
+            ConfigOrigin::FallbackDefault
+        );
+    }
+
+    #[test]
+    fn listener_summary_keeps_saved_and_actual_addresses_distinct() {
+        let stopped = listener_summary("127.0.0.1:31181", None);
+        assert!(stopped.contains("未启动"));
+        assert!(stopped.contains("当前没有监听"));
+        assert!(stopped.contains("已保存配置为 http://127.0.0.1:31181"));
+
+        let equivalent_ipv6 = listener_summary(
+            "[0:0:0:0:0:0:0:1]:31181",
+            Some("[::1]:31181".parse().unwrap()),
+        );
+        assert!(equivalent_ipv6.contains("实际监听 http://[::1]:31181"));
+        assert!(equivalent_ipv6.contains("一致"));
+
+        let changed = listener_summary("127.0.0.1:31185", Some("127.0.0.1:31181".parse().unwrap()));
+        assert!(changed.contains("实际监听 http://127.0.0.1:31181"));
+        assert!(changed.contains("已保存配置为 http://127.0.0.1:31185"));
+        assert!(changed.contains("两者不同"));
+    }
+
+    #[test]
+    fn toolchain_health_counts_explicit_states_without_assuming_success() {
+        fn status(tool: Tool, state: ToolchainState) -> ToolchainStatus {
+            ToolchainStatus {
+                tool,
+                config_path: PathBuf::from("test-config"),
+                state,
+                applied_proxy: None,
+                applied_source: None,
+                observed_source: None,
+                config_exists: false,
+            }
+        }
+
+        let statuses = vec![
+            status(Tool::Git, ToolchainState::Applied),
+            status(Tool::Npm, ToolchainState::Applied),
+            status(Tool::Pip, ToolchainState::Modified),
+            status(Tool::YarnClassic, ToolchainState::Invalid("损坏".into())),
+            status(Tool::YarnBerry, ToolchainState::NotApplied),
+        ];
+        assert_eq!(
+            toolchain_health(&statuses),
+            ToolchainHealth {
+                applied: 2,
+                modified: 1,
+                invalid: 1,
+            }
+        );
+        assert_eq!(
+            toolchain_health(&[]),
+            ToolchainHealth {
+                applied: 0,
+                modified: 0,
+                invalid: 0,
+            }
+        );
     }
 }

@@ -364,6 +364,14 @@ cargo build --release -p ds-gpui
 - 5.4 仅完成 [RFC 5.4](docs/RFC-5.4-ENV-AUTOMATION.md)，结论暂缓（No-Go for now）。当前只有 `package_source_environment_snippet` 的只读预览/复制；不得描述成已持久设置；未经用户明确要求并接受 RFC/另开安全评审，不得写用户或系统环境、注册表、配置字段或 UI 应用按钮，也不得调用 setx/shell。
 - 若未来获准：仅 Windows 当前用户 `HKCU\Environment` 的两个固定变量，显式应用/恢复、首次原文快照（含值类型/不存在区分）、Applied/Modified/Invalid 冲突拒绝、部分失败回滚、原值脱敏不记日志；必须用注入 fake backend 测试，CI 不碰真实注册表/环境、不广播。持久值不随停止/退出自动恢复；`WM_SETTINGCHANGE` 仅尽力通知，需用户重启进程/重登并实机验证，其他平台/变量另立门。
 
+### 6.16 只读当前生效概览（`ds-gpui`）
+
+- “关于与迁移”页的“当前生效概览”只读展示配置来源、配置文件/数据目录、已保存与运行中监听差异、当前内存行为配置、规则数量、工具链检查计数、系统代理能力/读取状态与归属标记、Git no-proxy 配置数量及实机验证边界。它不提供 JSON5 编辑、不写配置，也不能把概览说成完整配置编辑器或目标平台实机验证。
+- 配置来源在 `load_or_init` 前记录路径是否存在，只有加载成功才可为 `ExistingFile`（存在）或 `GeneratedDefault`（不存在并生成了初始文件）；加载/首次写入失败的回退默认必须为 `FallbackDefault` 并使用警示样式，不能显示成已加载文件。`validate` 失败会被 `load_or_init` 返回为加载失败，原文件不得被该回退覆盖。
+- 运行中实际监听只取 `RunningProxy::local_addr()`；未启动时明确显示没有监听，活动监听与已保存配置不一致时要分别展示并提示停止后重启。IPv6 的等价文本形式按 `SocketAddr` 比较，不能用保存值冒充实际监听。
+- 行为开关显示的是当前内存配置值，不宣称逐项已是运行态；服务级选项按其重启语义提示。工具链 `Applied`、`Modified`、`Invalid`、`NotApplied` 分开计数，Modified/Invalid 不能被概览归为未应用。系统代理状态未知必须显示未知，不能显示为未开启；`system_proxy_owned` 仅为本进程标记，不代表系统代理一定未开启。
+- `config_origin_for`、`listener_summary`、`toolchain_health`、`toggle_text` 为纯逻辑，至少有配置来源、停止/运行监听与工具链计数的 `ds-gpui` 单元测试；不测 GPUI 渲染细节。`ds-gpui` 测试在 Windows workspace job 计入 `cargo test --workspace`，不代表 Ubuntu GPUI 或真实 GUI 已验证。
+
 ## 7. GPUI 界面规范
 
 - `gpui` 与 `gpui_platform` 必须保持相同版本（当前 `0.3.0`），由 `Cargo.lock` 锁定。
