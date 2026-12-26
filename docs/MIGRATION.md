@@ -32,7 +32,7 @@
 | 能力 | 状态 | 备注 |
 |---|---|---|
 | 默认配置 / 用户配置加载 | ✅ 已实现 | JSON5；独立 `~/.dev-sidecar-gpui/config.json5`（不读写上游 `~/.dev-sidecar`） |
-| 主机与路径规则匹配 | ✅ 已实现 | 精确、通配、正则；路径正则；首个启用规则 |
+| 主机与路径规则匹配 | ✅ 已实现 | 精确、通配、正则；路径正则；首个启用规则；非正则精确/通配 host 模式与请求 host 共用 trim/小写/去尾点归一化，正则保留原文 |
 | GitHub Release / archive / raw 镜像重定向 | ✅ 已实现 | 使用可替换的 `ghfast.top` 前缀 |
 | Google Fonts / AJAX / reCAPTCHA 改写 | ✅ 已实现 | 三个独立的 `rewrite_host` 规则 |
 | 阻断 / Mock / 直连放行 | ✅ 已实现 | `block` / `mock` / `pass` |
@@ -54,7 +54,7 @@
 | npm 镜像环境变量自动化与 xget / free-eye 等插件 | 🟡 部分已迁移 | npm/pip 的 PowerShell/cmd 临时包源环境片段安全导出已完成（仅复制，不落盘不执行），Xget GitHub Release/archive 静态规则模板已完成（默认停用）；持久环境变量自动化、free-eye、远程插件/脚本与 Node 运行时未实现 |
 | P2P / 共享节点 | ❌ 未迁移（当前不立项） | 上游已有受解锁门控的完整子系统；本地缺少鉴权、密钥库、滥用治理与合规评估 |
 | ECH / Cloudflare 优选路由 | ❌ 未迁移 | 依赖较新的 TLS 扩展与网络探测；DNS 扩展边界见新方案 W18 |
-| 增强/Overwall 模式、PAC | 🚧 部分迁移 | 仅静态 PAC host 级只读预览/复制；不读 gfwlist/ABP、不写系统设置、不驱动 Overwall，增强模式未迁移 |
+| 增强/Overwall 模式、PAC | 🚧 部分迁移 | 仅静态 PAC host 级只读预览/复制；非正则精确/通配主机模式与规则匹配共用尾点归一化并避免永不命中条件；不读 gfwlist/ABP、不写系统设置、不驱动 Overwall，增强模式未迁移 |
 | macOS / Linux 自动系统代理 | 🚧 部分迁移（未实机验证） | 已有 networksetup/GNOME gsettings 命令后端与 fake runner 测试；状态读取/解析失败返回错误并显示为未知，不回落关闭；GNOME 保存/恢复六字段并比对完整受管字段，非 manual 时仍返回完整六字段观察但按禁用投影；macOS 保存/恢复每个启用服务的 HTTP/HTTPS 启用状态、端点与 bypass，服务列表变化时拒绝恢复，禁用服务不触碰；仍需持久补偿进度、逐项事务回滚、命令异步取消与目标平台实机验证，其他桌面未支持。 |
 | 开机自启 | ✅ 已实现（Windows 用户级，未实机验证） | 只管理 HKCU Run 的 `DevSidecarGPUI` 显式开关；非 Windows、托盘与登录后自动启代理未实现 |
 | 托盘、自动更新、安装包签名 | ❌ 未迁移 | 当前产物为单个未签名 `.exe`；Windows 用户级开机自启见上一行 |

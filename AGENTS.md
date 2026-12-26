@@ -355,6 +355,7 @@ cargo build --release -p ds-gpui
 
 - `generate_pac_preview(rules, proxy_endpoint)` 是纯文本生成器：只供规则页预览与写剪贴板，不写文件、不写 Windows `AutoConfigURL`/注册表、不联网、不执行 JavaScript；不新增配置字段或应用 PAC 的按钮。持久 PAC 写入/Overwall 是独立设计门，当前未实现。
 - PAC 语义是**保守 host 粒度 over-approximation**：所有启用规则（包括 `pass`）的 host 都视为需要经过代理；只支持精确 host 与 `*`/`?` 通配（按规则同样的小写/trim 语义生成 JS 条件），有意忽略 `path` 粒度——可能比规则多路由，但不得漏掉启用规则的 host；代理仍会执行完整 host+path 规则。命中返回单个 `PROXY <endpoint>`（不得附 `DIRECT` 回退），未命中返回 `DIRECT`；没有启用规则时全部 `DIRECT`。不得把它描述为与全量系统代理或路径精确匹配等价。
+- 非正则的精确/通配 host 模式必须在规则编译（`HostMatcher::compile`）与 PAC 生成两边复用 `normalize_host` 的 trim/小写/去尾点归一化，且必须在正则判定之后进行；这样 `example.com.` 一类配置不会在代理中漏匹配或生成浏览器 host 永不命中的 PAC 条件。正则主机保持原文不归一化，PAC 对任一启用正则主机仍整体回退全 `PROXY` 并报告规则 ID；非正则归一化为空（如纯 `.`）时规则编译拒绝，PAC 记入 unsupported 并全代理回退。回归测试覆盖带尾点的精确/通配规则、PAC 条件去重与无尾点、正则尾点仍安全回退；不得把纯函数测试说成浏览器 PAC 引擎或系统 AutoConfigURL 实机验证。
 - 启用规则的 host 若按现有检测属于正则（`^`/`$`/`(`/`[`/`|`/`\`）或含无法安全表示的非 ASCII/元字符，整个 PAC 必须回退为所有 URL 返回 `PROXY`，并在 `unsupported_rule_ids`/界面列出规则 ID；停用规则忽略，重复模式去重。代理 endpoint 仅接受 ASCII 字母数字、`.`/`:`/`-`/`[`/`]`，拒绝空白/控制字符及超过 255 字节，IPv6 方括号可用；不得将任意用户输入未经此校验拼进 JS 字符串。
 - UI 在“代理规则”页显示只读脚本（稳定 id `pac-preview-script`）与“复制 PAC 文本”按钮（`pac-copy-script`）；点击只写剪贴板并提示未写入系统设置，不修改规则/配置。脚本必须清楚显示 host 粒度、path 忽略、host 正则全代理回退等差异；不得把预览按钮改成自动设置系统 PAC。
 - 测试为纯函数：精确/通配/大小写/trim/停用忽略/pass 纳入/path 不参与、host 正则回退与规则 ID、无启用规则全 DIRECT、代理 endpoint 注入/空白/控制/超长拒绝与 IPv6 接受。不得声称已做浏览器 PAC 引擎执行/实机 AutoConfigURL 验证。
