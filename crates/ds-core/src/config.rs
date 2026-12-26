@@ -102,6 +102,9 @@ impl Config {
         if !(1..=4096).contains(&self.server.max_connections) {
             bail!("server.max_connections 必须在 1..=4096 之间");
         }
+        if !(1..=512).contains(&self.server.max_concurrent_per_target) {
+            bail!("server.max_concurrent_per_target 必须在 1..=512 之间");
+        }
         if !(1..=64).contains(&self.server.max_concurrent_stream_uploads) {
             bail!("server.max_concurrent_stream_uploads 必须在 1..=64 之间");
         }
@@ -165,6 +168,10 @@ pub struct ServerConfig {
     /// Total accepted client connections allowed at once; excess connections
     /// receive 503 before any request bytes are processed.
     pub max_connections: usize,
+    /// Maximum in-flight forwarded exchanges or opaque CONNECT tunnels per
+    /// destination key (protocol, host, port and effective SNI). Excess
+    /// requests receive 503 before upstream I/O or a successful response.
+    pub max_concurrent_per_target: usize,
     /// Maximum simultaneous forwarded streaming request bodies. A permit is
     /// held only until that body has been relayed or failed, not for the
     /// subsequent response download.
@@ -195,6 +202,7 @@ impl Default for ServerConfig {
             max_request_body_bytes: 32 * 1024 * 1024,
             max_header_bytes: 64 * 1024,
             max_connections: 512,
+            max_concurrent_per_target: 32,
             max_concurrent_stream_uploads: 4,
             max_concurrent_buffered_request_bodies: 8,
             transfer_total_timeout_ms: 300_000,
@@ -497,6 +505,34 @@ mod tests {
             let config = Config {
                 server: ServerConfig {
                     max_connections: valid,
+                    ..ServerConfig::default()
+                },
+                ..Config::default()
+            };
+            config.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn per_target_concurrency_is_bounded_and_legacy_compatible() {
+        assert_eq!(Config::default().server.max_concurrent_per_target, 32);
+        let legacy =
+            parse_config_text(r#"{"version":1,"server":{"port":31200},"rules":[]}"#).unwrap();
+        assert_eq!(legacy.server.max_concurrent_per_target, 32);
+        for invalid in [0, 513] {
+            let config = Config {
+                server: ServerConfig {
+                    max_concurrent_per_target: invalid,
+                    ..ServerConfig::default()
+                },
+                ..Config::default()
+            };
+            assert!(config.validate().is_err());
+        }
+        for valid in [1, 32, 512] {
+            let config = Config {
+                server: ServerConfig {
+                    max_concurrent_per_target: valid,
                     ..ServerConfig::default()
                 },
                 ..Config::default()
