@@ -12,7 +12,7 @@
 
 > **W17 主机模式消费点一致性（2026-12-26）**：PR #97 将同一非正则归一化用于规则审计证明/全主机警告、拦截主机展示、模板去重与规则包同语义比较（run `51960560602` Windows `ds-core` 308/`ds-gpui` 3、Ubuntu 310 passed，新增 3 项测试）；正则原文保留，审计仍为保守只读启发式。
 
-> **W17 本地 PAC 域名源导入（2026-12-26）**：PR #98 实现明文/标准 base64 GFWList 与简单 ABP 域名行的剪贴板导入（仅内存、固定语法、原/解码各 1 MiB、最多 2048 模式、错误不回显输入；run `51963319844` Windows `ds-core` 313/`ds-gpui` 4、Ubuntu 315 passed，新增 6 项测试）；不自动下载更新/读取剪贴板，不修改规则或系统设置，不是完整 ABP 引擎或 Overwall，文件选择未实现。
+> **W17 本地 PAC 域名源导入（2026-12-26）**：PR #98 实现明文/标准 base64 GFWList 与简单 ABP 域名行的剪贴板导入（仅内存、固定语法、原/解码各 1 MiB、最多 2048 模式、错误不回显输入；run `51963319844` Windows `ds-core` 313/`ds-gpui` 4、Ubuntu 315 passed，新增 6 项测试）；后续 PR #99 补显式本地文件选择与有界读取（run `51965981643` Windows `ds-core` 313/`ds-gpui` 5、Ubuntu 315 passed）；不自动读取/下载更新、不修改规则或系统设置，不是完整 ABP 引擎或 Overwall。
 
 ## 1. 结论与执行顺序
 
@@ -179,10 +179,10 @@
 ### W17 PAC 仅本地系统应用与上游引擎分开（FUP-33；XL，门）
 
 - **先修 W03 列表中的 PAC 尾点缺口（已由 PR #96 修复）。** 仅预览状态不因修复变成系统应用。
-- **低风险离线增量：** 可先评估从本地文件/剪贴板读取并解析 GFWList/base64 或 ABP 域名规则，只把可静态证明的域名并入现有只读 PAC 预览；不自动下载/更新、不驱动代理、不写系统设置，以固定 fixture 和隐私边界测试验收。这只是规则来源扩展，不等于 Overwall 或上游引擎。剪贴板部分已由 PR #98 实现（仅简单固定语法、仅内存）；本地文件选择与更完整解析未实现。
+- **低风险离线增量：** 可先评估从本地文件/剪贴板读取并解析 GFWList/base64 或 ABP 域名规则，只把可静态证明的域名并入现有只读 PAC 预览；不自动下载/更新、不驱动代理、不写系统设置，以固定 fixture 和隐私边界测试验收。这只是规则来源扩展，不等于 Overwall 或上游引擎。剪贴板与显式本地文件选择已分别由 PR #98/#99 实现（仅简单固定语法、仅内存、文件有界读取）；更完整解析未实现。
 - **本地新能力另立设计：** 若决定做系统 PAC，再选 loopback PAC 文件/URL 托管方案，明确浏览器兼容、代理与 PAC 互斥、原 AutoConfigURL/WPAD 快照、崩溃恢复与回滚、权限范围；Windows 先做，其他平台随后。没有可靠还原就不写系统设置。
 - **上游迁移线不混算：** GFWList/ABP 解析、更新缓存、域名匹配、多服务器 Overwall 等仍为独立增强模式门；静态 PAC 预览不是它们的部分实现。当前不实施 Overwall。
-- **实施状态（2026-12-26）：** 尾点修复已完成：`HostMatcher::compile` 与 `generate_pac_preview` 对非正则精确/通配 host 模式在正则判定后复用 `normalize_host`（trim/小写/去尾点），纯尾点模式规则拒绝/PAC 回退，PAC 条件去重，正则模式原文保留且全代理回退；PR #96 的 run `51957060903` Windows `ds-core` 305/`ds-gpui` 3、Ubuntu portable core 307 passed，新增 3 项纯函数测试。PR #97 补齐同一归一化在审计主机集合证明、全主机拦截警告、证书页拦截主机展示、模板去重与规则包同语义比较中的一致性（run `51960560602` Windows 308/`ds-gpui` 3、Ubuntu 310 passed，新增 3 项测试）；正则原文保留、审计仍为保守只读启发式。PR #98 实现本地剪贴板 GFWList/base64 与简单 ABP 域名行抽取并只读合并 PAC 预览（仅内存、固定语法、1 MiB、2048 模式、错误不回显输入；run `51963319844` Windows `ds-core` 313/`ds-gpui` 4、Ubuntu 315 passed，新增 6 项测试）；未做本地文件选择、自动下载/更新/缓存、完整 ABP 语义、系统 PAC 托管与 Overwall；无浏览器 PAC 引擎或真实 AutoConfigURL 实机验证。
+- **实施状态（2026-12-26）：** 尾点修复已完成：`HostMatcher::compile` 与 `generate_pac_preview` 对非正则精确/通配 host 模式在正则判定后复用 `normalize_host`（trim/小写/去尾点），纯尾点模式规则拒绝/PAC 回退，PAC 条件去重，正则模式原文保留且全代理回退；PR #96 的 run `51957060903` Windows `ds-core` 305/`ds-gpui` 3、Ubuntu portable core 307 passed，新增 3 项纯函数测试。PR #97 补齐同一归一化在审计主机集合证明、全主机拦截警告、证书页拦截主机展示、模板去重与规则包同语义比较中的一致性（run `51960560602` Windows 308/`ds-gpui` 3、Ubuntu 310 passed，新增 3 项测试）；正则原文保留、审计仍为保守只读启发式。PR #98 实现本地剪贴板 GFWList/base64 与简单 ABP 域名行抽取并只读合并 PAC 预览（仅内存、固定语法、1 MiB、2048 模式、错误不回显输入；run `51963319844` Windows `ds-core` 313/`ds-gpui` 4、Ubuntu 315 passed，新增 6 项测试）；PR #99 补显式本地文件选择、metadata+有界读取双重 1 MiB 校验、UTF-8 校验与不回显路径/文件名的错误（run `51965981643` Windows `ds-core` 313/`ds-gpui` 5、Ubuntu 315 passed，新增 1 项测试）；未做自动读取/下载/更新/缓存、完整 ABP 语义、系统 PAC 托管与 Overwall；无真实文件对话框/剪贴板、浏览器 PAC 引擎或 AutoConfigURL 实机验证。
 
 ### W18 DNS 优选扩展（FUP-35；L，门）
 
