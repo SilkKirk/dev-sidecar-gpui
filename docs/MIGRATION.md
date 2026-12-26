@@ -44,7 +44,7 @@
 | 原生桌面 UI | ✅ 已实现 | 八个页面；无 Vue/WebView |
 | Windows 当前用户系统代理 | ✅ 已实现（老版本可恢复性仍有边界） | 启动自动/手动设置，停止/退出恢复；原值快照/恢复仅 fake 与静态核对，真实注册表重启仍待用户实机；状态读取/解析失败已改为可观察错误，不再伪装未开启，完整事务见新方案 W04 |
 | Git / npm / pip / Yarn Classic / Yarn Berry 本地代理配置 | ✅ 已实现（工具链迁移增量） | 显式应用、状态检查与快照恢复；代理动作只写用户级代理键，不关闭 TLS 校验、不写环境变量或包源（包源有独立显式预设）；Yarn Classic 支持 `~/.yarnrc` 的 `proxy`/`https-proxy`，Yarn Berry 支持用户主目录 `~/.yarnrc.yml` 顶层 `httpProxy`/`httpsProxy`（不改项目级 rc，可能被更近层配置覆盖），两者当前不管理包源；应用私有快照用原子私有写入，Windows ACL 已实现但真实工具配置/崩溃恢复仍见新方案 W10 |
-| npm / pip HTTPS 包源预设切换 | ✅ 已实现（工具链迁移第二增量） | 官方/npmmirror（npm）、官方/清华（pip）；显式按钮、HTTPS-only、与代理共用原文快照；仅管理 `registry`/`[global] index-url`，不清理其他范围或 extra 源；代理停止/退出只清除代理，显式包源持久保留至手动整体恢复；开发工具卡片只读脱敏展示当前文件实际源（区别于已应用快照） |
+| npm / pip HTTPS 包源预设切换 | ✅ 已实现（工具链迁移增量） | 官方/npmmirror/腾讯云/华为云（npm）、官方/清华/阿里云/腾讯云/华为云（pip）；预设表由 core `package_source_presets` 统一提供并测试校验；显式按钮、HTTPS-only、与代理共用原文快照；仅管理 `registry`/`[global] index-url`，不清理其他范围或 extra 源；代理停止/退出只清除代理，显式包源持久保留至手动整体恢复；开发工具卡片只读脱敏展示当前文件实际源（区别于已应用快照） |
 | DoH 解析、候选 IP 延迟测速、GitHub 分层诊断 | ✅ 已实现（只读诊断） | 固定 `github.com:443`，手动触发；系统 DNS + DoH A 记录（AliDNS / DNSPod / 360 地区优先，Google / Cloudflare 国际回退）+ 最多 4 个候选 TCP 延迟 + TLS + HTTP；结果仅存内存 |
 | GitHub Actions 格式化/检查/测试/构建 | ✅ 已实现 | Windows fmt/clippy/test/build；另有 Ubuntu `ds-core` portable clippy/test（仅 fake/回环）；macOS 因托管 runner 排队不列当前必需门禁，本地不安装 Rust |
 | 自动 DNS 优选与上游路由切换 | ✅ 已实现（opt-in，默认关闭） | 固定 7 个 GitHub 白名单目标；系统 DNS + DoH 候选、逐候选 TCP + 可信 TLS + 最小 HTTP `HEAD /` 响应校验、30 分钟内存缓存；显式“应用最快 IP”后仅用于未被 `rewrite_host` 改写的原始目标，保留 Host/SNI 与证书校验；失败淘汰并回退一次系统 DNS；自动刷新仅在显式开启且代理运行时生效；不改系统 DNS/hosts |

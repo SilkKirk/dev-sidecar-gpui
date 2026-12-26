@@ -224,8 +224,15 @@
 |---|---|---|
 | npm | `npm 官方源` | `https://registry.npmjs.org/` |
 | npm | `npmmirror 镜像` | `https://registry.npmmirror.com/` |
+| npm | `腾讯云 npm 镜像` | `https://mirrors.cloud.tencent.com/npm/` |
+| npm | `华为云 npm 镜像` | `https://repo.huaweicloud.com/repository/npm/` |
 | pip | `PyPI 官方源` | `https://pypi.org/simple/` |
 | pip | `清华 PyPI 镜像` | `https://pypi.tuna.tsinghua.edu.cn/simple/` |
+| pip | `阿里云 PyPI 镜像` | `https://mirrors.aliyun.com/pypi/simple/` |
+| pip | `腾讯云 PyPI 镜像` | `https://mirrors.cloud.tencent.com/pypi/simple/` |
+| pip | `华为云 PyPI 镜像` | `https://repo.huaweicloud.com/repository/pypi/simple/` |
+
+以上预设表由 `ds-core::package_source_presets` 统一提供，UI 不再另维护副本；core 测试逐条校验预设 URL 通过 HTTPS/无凭据/无查询串校验、标签/slug/URL 唯一且可生成 PowerShell/cmd/POSIX 临时片段。预设只表示静态地址选择，不代表本应用对镜像当前可用性、内容完整性或长期存续作保证。
 
 包源只接受 HTTPS URL，拒绝内嵌凭据、查询串、片段、空白或控制字符。npm 只编辑默认 `registry` 键，已有 `@scope:registry` 更具体范围仍可能优先；pip 只编辑 `[global] index-url`，保留的 `extra-index-url`/`trusted-host` 仍会生效。预设不会清理这些其他自定义源，切换前应自行审计。包源切换不要求本地代理已启动；它和代理配置共用同一快照。包源不会随代理停止或应用退出自动撤销。
 
