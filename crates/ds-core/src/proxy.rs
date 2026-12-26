@@ -85,6 +85,8 @@ struct ProxyOptions {
     max_requests_per_second: u32,
     stream_request_body: bool,
     websocket_idle_timeout_secs: u64,
+    opaque_connect_idle_timeout_secs: u64,
+    tunnel_total_timeout_secs: u64,
 }
 
 const UPSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -335,6 +337,8 @@ impl RunningProxy {
             max_requests_per_second: config.server.max_requests_per_second,
             stream_request_body: config.server.stream_request_body,
             websocket_idle_timeout_secs: config.server.websocket_idle_timeout_secs,
+            opaque_connect_idle_timeout_secs: config.server.opaque_connect_idle_timeout_secs,
+            tunnel_total_timeout_secs: config.server.tunnel_total_timeout_secs,
         };
         let max_connections = options.max_connections;
         let runtime_state = Arc::new(ProxyRuntime {
@@ -728,7 +732,25 @@ async fn handle_connect(
     .await
     .map_err(anyhow::Error::msg)
     .context("无法回复 CONNECT 200")?;
-    match tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
+    let idle_timeout = (state.options.opaque_connect_idle_timeout_secs > 0)
+        .then(|| Duration::from_secs(state.options.opaque_connect_idle_timeout_secs));
+    let total_timeout = (state.options.tunnel_total_timeout_secs > 0)
+        .then(|| Duration::from_secs(state.options.tunnel_total_timeout_secs));
+    let copied = if idle_timeout.is_none() && total_timeout.is_none() {
+        tokio::io::copy_bidirectional(&mut client, &mut upstream)
+            .await
+            .map_err(|error| TunnelStop::Io(format!("隧道中断: {error}")))
+    } else {
+        copy_bidirectional_with_tunnel_limits(
+            &mut client,
+            &mut upstream,
+            TunnelKind::Connect,
+            idle_timeout,
+            total_timeout,
+        )
+        .await
+    };
+    match copied {
         Ok((sent, received)) => record_traffic(
             &state.stats,
             "CONNECT",
@@ -742,9 +764,10 @@ async fn handle_connect(
             sent.saturating_add(received),
             None,
         ),
-        Err(error) => {
-            let message = format!("隧道中断: {error}");
-            if let Some(ip) = active_route_ip {
+        Err(stop) => {
+            let local_timeout = stop.is_local_timeout();
+            let message = stop.into_message();
+            if !local_timeout && let Some(ip) = active_route_ip {
                 state.dns_router.route_failed(&host, ip, &message);
             }
             record_traffic(
@@ -2492,6 +2515,7 @@ where
             timeout_duration,
             total_timeout,
             state.options.websocket_idle_timeout_secs,
+            state.options.tunnel_total_timeout_secs,
         )
         .await
         {
@@ -2610,6 +2634,7 @@ where
             timeout_duration,
             total_timeout,
             state.options.websocket_idle_timeout_secs,
+            state.options.tunnel_total_timeout_secs,
         )
         .await
         {
@@ -3322,35 +3347,75 @@ where
     Ok((written, clean))
 }
 
-async fn copy_websocket_direction<R, W>(
+#[derive(Clone, Copy)]
+enum TunnelKind {
+    WebSocket,
+    Connect,
+}
+
+impl TunnelKind {
+    fn error_prefix(self) -> &'static str {
+        match self {
+            Self::WebSocket => "WebSocket 升级隧道中断",
+            Self::Connect => "CONNECT 隧道中断",
+        }
+    }
+
+    fn timeout_subject(self) -> &'static str {
+        match self {
+            Self::WebSocket => "WebSocket",
+            Self::Connect => "CONNECT",
+        }
+    }
+}
+
+enum TunnelStop {
+    Io(String),
+    Idle(String),
+    Total(String),
+}
+
+impl TunnelStop {
+    fn into_message(self) -> String {
+        match self {
+            Self::Io(message) | Self::Idle(message) | Self::Total(message) => message,
+        }
+    }
+
+    fn is_local_timeout(&self) -> bool {
+        matches!(self, Self::Idle(_) | Self::Total(_))
+    }
+}
+
+async fn copy_tunnel_direction<R, W>(
     reader: &mut R,
     writer: &mut W,
     activity: &Notify,
+    kind: TunnelKind,
 ) -> std::result::Result<u64, String>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let error_prefix = kind.error_prefix();
     let mut buffer = [0u8; 16 * 1024];
     let mut copied = 0u64;
     loop {
         let read = match reader.read(&mut buffer).await {
             Ok(0) => {
                 if let Err(error) = writer.shutdown().await {
-                    return Err(format!(
-                        "WebSocket 升级隧道中断: 关闭隧道写方向失败: {error}"
-                    ));
+                    return Err(format!("{error_prefix}: 关闭隧道写方向失败: {error}"));
                 }
                 break;
             }
             Ok(read) => read,
             Err(error) => {
-                return Err(format!("WebSocket 升级隧道中断: 读取隧道数据失败: {error}"));
+                return Err(format!("{error_prefix}: 读取隧道数据失败: {error}"));
             }
         };
         activity.notify_one();
         if let Err(error) = writer.write_all(&buffer[..read]).await {
-            return Err(format!("WebSocket 升级隧道中断: 写入隧道数据失败: {error}"));
+            return Err(format!("{error_prefix}: 写入隧道数据失败: {error}"));
         }
         activity.notify_one();
         copied = copied.saturating_add(read as u64);
@@ -3358,46 +3423,67 @@ where
     Ok(copied)
 }
 
-/// Bidirectional raw byte relay with a shared inactivity deadline.
+/// Bidirectional raw byte relay with optional shared inactivity and total
+/// lifetime deadlines.
 ///
-/// Data in either direction resets the deadline for both directions. Bytes are
-/// never interpreted as WebSocket frames. When no byte moves in either
-/// direction for `idle_timeout`, the relay future is cancelled and dropped;
-/// no WebSocket Close frame is synthesized.
-async fn copy_bidirectional_with_idle_timeout<S>(
+/// Data in either direction resets the inactivity deadline, while the total
+/// lifetime is measured once from tunnel establishment and is never extended by
+/// activity. When either deadline expires, the relay future is cancelled and
+/// dropped; no protocol-specific Close frame or payload is synthesized.
+async fn copy_bidirectional_with_tunnel_limits<S, U>(
     client: &mut S,
-    upstream: &mut Box<dyn IoStream>,
-    idle_timeout: Duration,
-) -> std::result::Result<(u64, u64), String>
+    upstream: &mut U,
+    kind: TunnelKind,
+    idle_timeout: Option<Duration>,
+    total_timeout: Option<Duration>,
+) -> std::result::Result<(u64, u64), TunnelStop>
 where
     S: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
 {
     let (mut client_reader, mut client_writer) = tokio::io::split(client);
     let (mut upstream_reader, mut upstream_writer) = tokio::io::split(upstream);
     let activity = Notify::new();
     let relay = async {
         tokio::try_join!(
-            copy_websocket_direction(&mut client_reader, &mut upstream_writer, &activity),
-            copy_websocket_direction(&mut upstream_reader, &mut client_writer, &activity),
+            copy_tunnel_direction(&mut client_reader, &mut upstream_writer, &activity, kind),
+            copy_tunnel_direction(&mut upstream_reader, &mut client_writer, &activity, kind),
         )
     };
-    let watchdog = async {
-        loop {
-            if tokio::time::timeout(idle_timeout, activity.notified())
-                .await
-                .is_err()
-            {
-                return format!(
-                    "WebSocket 空闲超时（{} ms 内无双向数据）",
-                    idle_timeout.as_millis()
-                );
+    let subject = kind.timeout_subject();
+    let idle = async {
+        match idle_timeout {
+            Some(timeout) => loop {
+                if tokio::time::timeout(timeout, activity.notified())
+                    .await
+                    .is_err()
+                {
+                    return TunnelStop::Idle(format!(
+                        "{subject} 空闲超时（{} ms 内无双向数据）",
+                        timeout.as_millis()
+                    ));
+                }
+            },
+            None => std::future::pending::<TunnelStop>().await,
+        }
+    };
+    let total = async {
+        match total_timeout {
+            Some(timeout) => {
+                tokio::time::sleep(timeout).await;
+                TunnelStop::Total(format!(
+                    "{subject} 隧道总寿命超时（{} ms）",
+                    timeout.as_millis()
+                ))
             }
+            None => std::future::pending::<TunnelStop>().await,
         }
     };
     tokio::pin!(relay);
     tokio::select! {
-        result = &mut relay => result,
-        message = watchdog => Err(message),
+        result = &mut relay => result.map_err(TunnelStop::Io),
+        stop = idle => Err(stop),
+        stop = total => Err(stop),
     }
 }
 
@@ -3448,22 +3534,30 @@ async fn relay_response_or_upgrade<S>(
     response_timeout: Duration,
     total_timeout: Duration,
     websocket_idle_timeout_secs: u64,
+    tunnel_total_timeout_secs: u64,
 ) -> std::result::Result<u64, String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     if websocket_upgrade && upstream_status == Some(101) {
-        let copied = if websocket_idle_timeout_secs == 0 {
+        let websocket_idle_timeout = (websocket_idle_timeout_secs > 0)
+            .then(|| Duration::from_secs(websocket_idle_timeout_secs));
+        let tunnel_total_timeout =
+            (tunnel_total_timeout_secs > 0).then(|| Duration::from_secs(tunnel_total_timeout_secs));
+        let copied = if websocket_idle_timeout.is_none() && tunnel_total_timeout.is_none() {
             tokio::io::copy_bidirectional(stream, upstream)
                 .await
                 .map_err(|error| format!("WebSocket 升级隧道中断: {error}"))
         } else {
-            copy_bidirectional_with_idle_timeout(
+            copy_bidirectional_with_tunnel_limits(
                 stream,
                 upstream,
-                Duration::from_secs(websocket_idle_timeout_secs),
+                TunnelKind::WebSocket,
+                websocket_idle_timeout,
+                tunnel_total_timeout,
             )
             .await
+            .map_err(TunnelStop::into_message)
         };
         match copied {
             Ok((sent, received)) => Ok(already_written
@@ -4687,6 +4781,23 @@ mod tests {
         String::from_utf8(head).unwrap()
     }
 
+    fn echo_test_tunnel_until_eof(socket: &mut std::net::TcpStream) -> usize {
+        let mut buffer = [0u8; 1024];
+        let mut echoed = 0usize;
+        loop {
+            match socket.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    socket.write_all(&buffer[..read]).unwrap();
+                    socket.flush().unwrap();
+                    echoed += read;
+                }
+                Err(error) => panic!("test echo tunnel read failed: {error}"),
+            }
+        }
+        echoed
+    }
+
     fn read_chunked_response(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
         let mut head = Vec::new();
         let mut byte = [0u8; 1];
@@ -5232,17 +5343,64 @@ mod tests {
             let mut upstream: Box<dyn IoStream> = Box::new(upstream);
             let result = timeout(
                 Duration::from_millis(200),
-                copy_bidirectional_with_idle_timeout(
+                copy_bidirectional_with_tunnel_limits(
                     &mut client,
                     &mut upstream,
-                    Duration::from_secs(30),
+                    TunnelKind::WebSocket,
+                    Some(Duration::from_secs(30)),
+                    None,
                 ),
             )
             .await;
             let error = result
                 .expect("relay must cancel a pending peer direction when one direction errors")
-                .unwrap_err();
+                .unwrap_err()
+                .into_message();
             assert!(error.contains("injected read failure"));
+        });
+    }
+
+    #[test]
+    fn tunnel_total_lifetime_cancels_active_relay_even_with_a_longer_idle_deadline() {
+        body_test_runtime().block_on(async {
+            let (mut client, mut client_peer) = tokio::io::duplex(1024);
+            let (mut upstream, _upstream_peer) = tokio::io::duplex(1024);
+            let writer = tokio::spawn(async move {
+                let mut writes = 0u64;
+                while client_peer.write_all(b"x").await.is_ok() {
+                    writes += 1;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                writes
+            });
+            let started = Instant::now();
+            let result = timeout(
+                Duration::from_secs(1),
+                copy_bidirectional_with_tunnel_limits(
+                    &mut client,
+                    &mut upstream,
+                    TunnelKind::Connect,
+                    Some(Duration::from_secs(5)),
+                    Some(Duration::from_millis(140)),
+                ),
+            )
+            .await
+            .expect("total lifetime must cancel an active relay before the test timeout");
+            let error = result.unwrap_err();
+            assert!(error.is_local_timeout());
+            let message = error.into_message();
+            assert!(
+                message.contains("CONNECT 隧道总寿命超时（140 ms）"),
+                "{message}"
+            );
+            assert!(started.elapsed() >= Duration::from_millis(100));
+            drop(client);
+            drop(upstream);
+            let writes = writer.await.unwrap();
+            assert!(
+                writes >= 2,
+                "traffic must be active before expiry: {writes}"
+            );
         });
     }
 
@@ -9862,6 +10020,320 @@ mod tests {
         assert_eq!(snapshot.total, expected_total);
         assert_eq!(snapshot.forwarded, 2);
         assert_eq!(snapshot.failed, rejected_attempts);
+        proxy.stop();
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn opaque_connect_idle_timeout_resets_on_raw_traffic_and_closes_silent_tunnel() {
+        let upstream = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let upstream_thread = thread::spawn(move || {
+            let (mut socket, _) = upstream.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            echo_test_tunnel_until_eof(&mut socket)
+        });
+
+        let mut config = test_config(vec![]);
+        config.server.opaque_connect_idle_timeout_secs = 1;
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        let mut client = std::net::TcpStream::connect(proxy.local_addr()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let request = format!(
+            "CONNECT 127.0.0.1:{upstream_port} HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).unwrap();
+        client.flush().unwrap();
+        let response_head = read_test_response_head(&mut client);
+        assert!(
+            response_head.starts_with("HTTP/1.1 200 Connection Established\r\n"),
+            "{response_head}"
+        );
+
+        let active_started = Instant::now();
+        for value in [0x00u8, 0x11, 0x22, 0x33, 0x44] {
+            thread::sleep(Duration::from_millis(250));
+            client.write_all(&[value]).unwrap();
+            client.flush().unwrap();
+            let mut echoed = [0u8; 1];
+            client.read_exact(&mut echoed).unwrap();
+            assert_eq!(echoed, [value]);
+        }
+        assert!(
+            active_started.elapsed() > Duration::from_secs(1),
+            "active CONNECT phase must outlast the one-second idle limit"
+        );
+
+        let last_activity = Instant::now();
+        let mut eof = [0u8; 1];
+        let read = client.read(&mut eof).unwrap();
+        assert_eq!(read, 0, "idle timeout must close without extra bytes");
+        let idle_elapsed = last_activity.elapsed();
+        assert!(
+            idle_elapsed >= Duration::from_millis(600),
+            "CONNECT tunnel closed before the idle deadline: {idle_elapsed:?}"
+        );
+        assert!(idle_elapsed < Duration::from_secs(4));
+        assert_eq!(upstream_thread.join().unwrap(), 5);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.forwarded, 0);
+        assert_eq!(snapshot.failed, 1);
+        assert_eq!(snapshot.recent[0].status, Some(200));
+        assert!(
+            snapshot.recent[0]
+                .error
+                .as_deref()
+                .is_some_and(|message| message.contains("CONNECT 空闲超时")),
+            "{:?}",
+            snapshot.recent[0].error
+        );
+        proxy.stop();
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn opaque_connect_total_lifetime_closes_active_tunnel_without_evicting_route() {
+        let upstream = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let upstream_thread = thread::spawn(move || {
+            let (mut socket, _) = upstream.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            echo_test_tunnel_until_eof(&mut socket)
+        });
+
+        let mut config = test_config(vec![]);
+        config.server.tunnel_total_timeout_secs = 1;
+        config.dns_routing.enabled = true;
+        let router = Arc::new(DnsRouter::new());
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy =
+            RunningProxy::start_with_router(&config, &home, stats.clone(), router.clone()).unwrap();
+        install_test_route(&router, "github.com", "127.0.0.1".parse().unwrap());
+
+        let mut client = std::net::TcpStream::connect(proxy.local_addr()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let request = format!(
+            "CONNECT github.com:{upstream_port} HTTP/1.1\r\nHost: github.com:{upstream_port}\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).unwrap();
+        client.flush().unwrap();
+        let response_head = read_test_response_head(&mut client);
+        assert!(
+            response_head.starts_with("HTTP/1.1 200 Connection Established\r\n"),
+            "{response_head}"
+        );
+
+        let tunnel_started = Instant::now();
+        let mut exchanges = 0usize;
+        let mut closed = false;
+        for value in 1u8..=12 {
+            thread::sleep(Duration::from_millis(150));
+            if client.write_all(&[value]).is_err() || client.flush().is_err() {
+                closed = true;
+                break;
+            }
+            let mut echoed = [0u8; 1];
+            match client.read_exact(&mut echoed) {
+                Ok(()) => {
+                    assert_eq!(echoed, [value]);
+                    exchanges += 1;
+                }
+                Err(_) => {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            closed,
+            "total lifetime must close an active opaque CONNECT tunnel"
+        );
+        let elapsed = tunnel_started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(800),
+            "CONNECT tunnel closed before its total lifetime: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(4));
+        assert!(
+            exchanges >= 2,
+            "CONNECT traffic must be active before total expiry: {exchanges}"
+        );
+        let echoed_bytes = upstream_thread.join().unwrap();
+        assert!(
+            echoed_bytes >= exchanges,
+            "upstream saw {echoed_bytes} echoed bytes, expected at least {exchanges}"
+        );
+        assert!(
+            router.route_for("github.com").is_some(),
+            "local tunnel lifetime expiry must not evict a working DNS route"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.forwarded, 0);
+        assert_eq!(snapshot.failed, 1);
+        assert_eq!(snapshot.recent[0].status, Some(200));
+        assert!(
+            snapshot.recent[0]
+                .error
+                .as_deref()
+                .is_some_and(|message| message.contains("CONNECT 隧道总寿命超时")),
+            "{:?}",
+            snapshot.recent[0].error
+        );
+        proxy.stop();
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn websocket_total_lifetime_closes_active_tunnel_and_records_failed_101() {
+        let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_thread = thread::spawn(move || {
+            let (mut socket, _) = origin.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let _request = read_test_origin_head(&mut socket);
+            socket
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: test-accept\r\n\r\n",
+                )
+                .unwrap();
+            socket.flush().unwrap();
+            echo_test_tunnel_until_eof(&mut socket)
+        });
+
+        let mut config = test_config(vec![rule(
+            "websocket-total-origin",
+            "origin.test",
+            ".*",
+            Action::RewriteHost {
+                host: "127.0.0.1".into(),
+                port: Some(origin_port),
+                sni: None,
+                insecure: false,
+                request_headers: BTreeMap::new(),
+                response_headers: BTreeMap::new(),
+            },
+        )]);
+        config.server.tunnel_total_timeout_secs = 1;
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        let mut client = std::net::TcpStream::connect(proxy.local_addr()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .write_all(
+                b"GET http://origin.test/socket HTTP/1.1\r\nHost: origin.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .unwrap();
+        client.flush().unwrap();
+        let response_head = read_test_response_head(&mut client);
+        assert!(
+            response_head.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
+            "{response_head}"
+        );
+
+        let tunnel_started = Instant::now();
+        let mut exchanges = 0usize;
+        let mut closed = false;
+        for value in 1u8..=12 {
+            thread::sleep(Duration::from_millis(150));
+            if client.write_all(&[value]).is_err() || client.flush().is_err() {
+                closed = true;
+                break;
+            }
+            let mut echoed = [0u8; 1];
+            match client.read_exact(&mut echoed) {
+                Ok(()) => {
+                    assert_eq!(echoed, [value]);
+                    exchanges += 1;
+                }
+                Err(_) => {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            closed,
+            "total lifetime must close an active WebSocket tunnel"
+        );
+        let elapsed = tunnel_started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(800),
+            "WebSocket tunnel closed before its total lifetime: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(4));
+        assert!(
+            exchanges >= 2,
+            "WebSocket traffic must be active before total expiry: {exchanges}"
+        );
+        let echoed_bytes = origin_thread.join().unwrap();
+        assert!(
+            echoed_bytes >= exchanges,
+            "origin saw {echoed_bytes} echoed bytes, expected at least {exchanges}"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.forwarded, 0);
+        assert_eq!(snapshot.failed, 1);
+        assert_eq!(snapshot.recent[0].status, Some(101));
+        assert!(
+            snapshot.recent[0]
+                .error
+                .as_deref()
+                .is_some_and(|message| message.contains("WebSocket 隧道总寿命超时")),
+            "{:?}",
+            snapshot.recent[0].error
+        );
         proxy.stop();
         let _ = fs::remove_dir_all(home);
     }
