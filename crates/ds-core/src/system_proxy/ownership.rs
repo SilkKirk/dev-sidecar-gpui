@@ -13,9 +13,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{OriginalSystemProxy, SystemProxyStatus, disable, enable, status};
+use super::{
+    GnomeOriginalProxy, ObservedSystemProxy, OriginalSystemProxy, SystemProxyStatus,
+    WindowsObservedProxy, disable, enable, proxy_host_port, status, validate_bypass,
+};
 
-const OWNERSHIP_VERSION: u32 = 2;
+const OWNERSHIP_VERSION: u32 = 3;
+const LEGACY_V2_OWNERSHIP_VERSION: u32 = 2;
 const LEGACY_OWNERSHIP_VERSION: u32 = 1;
 const OWNERSHIP_DIR: &str = "system_proxy";
 const OWNERSHIP_FILE: &str = "ownership.json";
@@ -28,6 +32,11 @@ pub struct SystemProxyOwnership {
     /// overwrote. `None` keeps legacy v1 markers on the disable-only path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original: Option<OriginalSystemProxy>,
+    /// Raw managed fields expected immediately after the last apply. Present
+    /// on v3 records for Windows/GNOME; legacy records fall back to endpoint
+    /// matching, as do platforms without complete observation (macOS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied: Option<ObservedSystemProxy>,
 }
 
 impl SystemProxyOwnership {
@@ -36,17 +45,30 @@ impl SystemProxyOwnership {
         Self::with_original(endpoint, None)
     }
 
+    #[cfg(test)]
     fn with_original(endpoint: &str, original: Option<OriginalSystemProxy>) -> Result<Self> {
+        Self::with_observation(endpoint, original, None)
+    }
+
+    fn with_observation(
+        endpoint: &str,
+        original: Option<OriginalSystemProxy>,
+        applied: Option<ObservedSystemProxy>,
+    ) -> Result<Self> {
         if !valid_endpoint(endpoint) {
             bail!("系统代理归属记录的目标地址无效");
         }
         if let Some(original) = &original {
             validate_original(original)?;
         }
+        if let Some(applied) = &applied {
+            validate_observed(applied)?;
+        }
         Ok(Self {
             version: OWNERSHIP_VERSION,
             endpoint: endpoint.to_string(),
             original,
+            applied,
         })
     }
 }
@@ -79,6 +101,29 @@ fn validate_original(original: &OriginalSystemProxy) -> Result<()> {
     Ok(())
 }
 
+fn validate_observed(observed: &ObservedSystemProxy) -> Result<()> {
+    match observed {
+        ObservedSystemProxy::Windows(windows) => {
+            for value in [&windows.proxy_server, &windows.proxy_override]
+                .into_iter()
+                .flatten()
+            {
+                if value.len() > 8192 || value.chars().any(|character| character.is_control()) {
+                    bail!("系统代理应用后观察快照中的字符串无效");
+                }
+            }
+        }
+        ObservedSystemProxy::Gnome(gnome) => {
+            validate_original(&OriginalSystemProxy {
+                gnome: Some(gnome.clone()),
+                ..Default::default()
+            })
+            .context("系统代理应用后观察快照中的 GNOME 字段无效")?;
+        }
+    }
+    Ok(())
+}
+
 fn valid_endpoint(endpoint: &str) -> bool {
     !endpoint.is_empty()
         && endpoint.len() <= 300
@@ -105,11 +150,15 @@ pub fn load_ownership(home: &Path) -> Result<Option<SystemProxyOwnership>> {
     };
     let record: SystemProxyOwnership = serde_json::from_str(&text)
         .with_context(|| format!("系统代理归属记录格式无效 {}", path.display()))?;
-    if record.version != OWNERSHIP_VERSION && record.version != LEGACY_OWNERSHIP_VERSION {
+    if record.version != OWNERSHIP_VERSION
+        && record.version != LEGACY_V2_OWNERSHIP_VERSION
+        && record.version != LEGACY_OWNERSHIP_VERSION
+    {
         bail!(
-            "系统代理归属记录版本 {} 不受支持（当前支持 {} 或旧版 {}）",
+            "系统代理归属记录版本 {} 不受支持（当前支持 {} 或旧版 {} / {}）",
             record.version,
             OWNERSHIP_VERSION,
+            LEGACY_V2_OWNERSHIP_VERSION,
             LEGACY_OWNERSHIP_VERSION
         );
     }
@@ -118,6 +167,12 @@ pub fn load_ownership(home: &Path) -> Result<Option<SystemProxyOwnership>> {
     }
     if let Some(original) = &record.original {
         validate_original(original)?;
+    }
+    if let Some(applied) = &record.applied {
+        if record.version != OWNERSHIP_VERSION {
+            bail!("旧版系统代理归属记录不能包含应用后字段快照");
+        }
+        validate_observed(applied)?;
     }
     Ok(Some(record))
 }
@@ -134,7 +189,14 @@ fn save_record(home: &Path, record: &SystemProxyOwnership) -> Result<()> {
 /// wrote. A marker pointing elsewhere is not proof of ownership and must not
 /// cause automatic disabling of a user's later proxy change.
 pub fn ownership_matches(status: &SystemProxyStatus, record: &SystemProxyOwnership) -> bool {
-    status.supported && status.enabled && status.server.as_deref() == Some(record.endpoint.as_str())
+    if !status.enabled || !status.supported || status.server.as_deref() != Some(record.endpoint.as_str())
+    {
+        return false;
+    }
+    match (&record.applied, &status.observed) {
+        (Some(applied), Some(observed)) => applied == observed,
+        _ => true,
+    }
 }
 
 /// Only return a marker when the current system state still points to the
@@ -164,11 +226,14 @@ pub fn enable_owned(home: &Path, address: &str, bypass: &[String]) -> Result<()>
     let original = original_for_enable(existing, &current, || {
         super::platform::capture_original().context("无法读取系统代理原配置，未修改系统代理")
     })?;
-    enable_with_snapshot_backend(
+    let applied = expected_applied_observation(address, bypass, original.as_ref())
+        .context("无法计算系统代理应用后的受管字段，未修改系统代理")?;
+    enable_with_applied_backend(
         home,
         address,
         bypass,
         original,
+        applied,
         enable,
         super::platform::restore_original,
         status,
@@ -184,6 +249,39 @@ fn original_for_enable(
         Some(record) if ownership_matches(current, &record) => Ok(record.original),
         _ => capture(),
     }
+}
+
+fn expected_applied_observation(
+    address: &str,
+    bypass: &[String],
+    original: Option<&OriginalSystemProxy>,
+) -> Result<Option<ObservedSystemProxy>> {
+    let Some(original) = original else {
+        return Ok(None);
+    };
+    if let Some(gnome) = &original.gnome {
+        let (host, port) = proxy_host_port(address)?;
+        let bypass = validate_bypass(bypass)?;
+        let ignore_hosts = if bypass.is_empty() {
+            gnome.ignore_hosts.clone()
+        } else {
+            bypass
+        };
+        return Ok(Some(ObservedSystemProxy::Gnome(GnomeOriginalProxy {
+            mode: "manual".into(),
+            http_host: host.clone(),
+            http_port: port,
+            https_host: host,
+            https_port: port,
+            ignore_hosts,
+        })));
+    }
+    let bypass = validate_bypass(bypass)?;
+    Ok(Some(ObservedSystemProxy::Windows(WindowsObservedProxy {
+        proxy_enable: Some(1),
+        proxy_server: Some(address.to_string()),
+        proxy_override: (!bypass.is_empty()).then(|| bypass.join(";")),
+    })))
 }
 
 #[cfg(test)]
@@ -205,6 +303,7 @@ fn enable_with_backend(
     )
 }
 
+#[cfg(test)]
 fn enable_with_snapshot_backend(
     home: &Path,
     address: &str,
@@ -214,7 +313,30 @@ fn enable_with_snapshot_backend(
     restore_fn: impl FnOnce(&OriginalSystemProxy) -> Result<()>,
     status_fn: impl FnOnce() -> Result<SystemProxyStatus>,
 ) -> Result<()> {
-    let record = SystemProxyOwnership::with_original(address, original)?;
+    enable_with_applied_backend(
+        home,
+        address,
+        bypass,
+        original,
+        None,
+        enable_fn,
+        restore_fn,
+        status_fn,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enable_with_applied_backend(
+    home: &Path,
+    address: &str,
+    bypass: &[String],
+    original: Option<OriginalSystemProxy>,
+    applied: Option<ObservedSystemProxy>,
+    enable_fn: impl FnOnce(&str, &[String]) -> Result<()>,
+    restore_fn: impl FnOnce(&OriginalSystemProxy) -> Result<()>,
+    status_fn: impl FnOnce() -> Result<SystemProxyStatus>,
+) -> Result<()> {
+    let record = SystemProxyOwnership::with_observation(address, original, applied)?;
     save_record(home, &record).context("无法写入系统代理归属记录，未修改系统代理")?;
     match enable_fn(address, bypass) {
         Ok(()) => Ok(()),
@@ -343,6 +465,7 @@ mod tests {
             supported: true,
             enabled: true,
             server: Some("127.0.0.1:31181".into()),
+            observed: None,
         };
         assert!(ownership_matches(&matching, &record));
         for status in [
@@ -395,6 +518,7 @@ mod tests {
                     supported: true,
                     enabled: true,
                     server: Some("127.0.0.1:31181".into()),
+                    observed: None,
                 })
             },
         );
@@ -411,6 +535,7 @@ mod tests {
                     supported: true,
                     enabled: false,
                     server: None,
+                    observed: None,
                 })
             },
         );
@@ -512,6 +637,7 @@ mod tests {
                     supported: true,
                     enabled: true,
                     server: Some("127.0.0.1:31181".into()),
+                    observed: None,
                 })
             },
         )
@@ -565,6 +691,7 @@ mod tests {
                     supported: true,
                     enabled: true,
                     server: Some("127.0.0.1:31181".into()),
+                    observed: None,
                 })
             },
         )
@@ -670,6 +797,7 @@ mod tests {
                     supported: true,
                     enabled: true,
                     server: Some("127.0.0.1:8080".into()),
+                    observed: None,
                 })
             },
         );
@@ -738,6 +866,7 @@ mod tests {
             supported: true,
             enabled: true,
             server: Some("127.0.0.1:31181".into()),
+            observed: None,
         };
         let kept = original_for_enable(Some(existing.clone()), &matching, || {
             panic!("must not recapture while the recorded endpoint is still active")
@@ -752,5 +881,265 @@ mod tests {
         let recaptured =
             original_for_enable(Some(existing), &changed, || Ok(Some(original.clone()))).unwrap();
         assert_eq!(recaptured, Some(original));
+    }
+
+    fn windows_observed(
+        proxy_enable: Option<u32>,
+        proxy_server: &str,
+        proxy_override: Option<&str>,
+    ) -> ObservedSystemProxy {
+        ObservedSystemProxy::Windows(WindowsObservedProxy {
+            proxy_enable,
+            proxy_server: Some(proxy_server.into()),
+            proxy_override: proxy_override.map(str::to_string),
+        })
+    }
+
+    fn gnome_observed(https_port: u16, ignore_hosts: &[&str]) -> ObservedSystemProxy {
+        ObservedSystemProxy::Gnome(GnomeOriginalProxy {
+            mode: "manual".into(),
+            http_host: "127.0.0.1".into(),
+            http_port: 31181,
+            https_host: "127.0.0.1".into(),
+            https_port,
+            ignore_hosts: ignore_hosts.iter().map(|value| (*value).to_string()).collect(),
+        })
+    }
+
+    fn enabled_status_with(observed: ObservedSystemProxy) -> SystemProxyStatus {
+        SystemProxyStatus {
+            supported: true,
+            enabled: true,
+            server: Some("127.0.0.1:31181".into()),
+            observed: Some(observed),
+        }
+    }
+
+    #[test]
+    fn complete_fields_detect_external_changes_with_legacy_endpoint_fallback() {
+        let endpoint = "127.0.0.1:31181";
+        let windows = windows_observed(Some(1), endpoint, Some("localhost;127.*"));
+        let record =
+            SystemProxyOwnership::with_observation(endpoint, None, Some(windows.clone())).unwrap();
+        assert!(ownership_matches(
+            &enabled_status_with(windows),
+            &record
+        ));
+
+        for changed in [
+            windows_observed(Some(1), endpoint, None),
+            windows_observed(Some(1), endpoint, Some("localhost;127.*;evil.test")),
+            windows_observed(Some(2), endpoint, Some("localhost;127.*")),
+            gnome_observed(31181, &[]),
+        ] {
+            assert!(
+                !ownership_matches(&enabled_status_with(changed), &record),
+                "external field change must break ownership"
+            );
+        }
+        let unobserved = SystemProxyStatus {
+            observed: None,
+            ..enabled_status_with(windows_observed(Some(1), endpoint, None))
+        };
+        assert!(
+            ownership_matches(&unobserved, &record),
+            "unobserved status keeps legacy endpoint fallback"
+        );
+
+        let gnome = gnome_observed(31181, &["localhost"]);
+        let gnome_record =
+            SystemProxyOwnership::with_observation(endpoint, None, Some(gnome.clone())).unwrap();
+        assert!(ownership_matches(
+            &enabled_status_with(gnome),
+            &gnome_record
+        ));
+        for changed in [
+            gnome_observed(31200, &["localhost"]),
+            gnome_observed(31181, &["localhost", "*.external"]),
+            gnome_observed(31181, &[]),
+        ] {
+            assert!(!ownership_matches(
+                &enabled_status_with(changed),
+                &gnome_record
+            ));
+        }
+
+        let home = temp_home();
+        save_record(&home, &record).unwrap();
+        let serialized = fs::read_to_string(ownership_path(&home)).unwrap();
+        assert!(serialized.contains("\"version\": 3"));
+        assert!(serialized.contains("\"applied\""));
+        assert_eq!(load_ownership(&home).unwrap().unwrap().applied, record.applied);
+        let path = ownership_path(&home);
+        fs::write(&path, br#"{"version":2,"endpoint":"127.0.0.1:31181"}"#).unwrap();
+        let legacy = load_ownership(&home).unwrap().unwrap();
+        assert_eq!(legacy.version, LEGACY_V2_OWNERSHIP_VERSION);
+        assert_eq!(legacy.applied, None);
+        let changed_override = enabled_status_with(windows_observed(Some(1), endpoint, None));
+        assert!(
+            ownership_matches(&changed_override, &legacy),
+            "v2 marker without field snapshot must retain endpoint fallback"
+        );
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn expected_fields_cover_windows_bypass_and_gnome_https_and_empty_bypass() {
+        let endpoint = "127.0.0.1:31181";
+        let windows_original = OriginalSystemProxy::default();
+        assert_eq!(
+            expected_applied_observation(
+                endpoint,
+                &[" localhost ".into(), "".into(), "127.*".into()],
+                Some(&windows_original),
+            )
+            .unwrap(),
+            Some(windows_observed(
+                Some(1),
+                endpoint,
+                Some("localhost;127.*")
+            ))
+        );
+        assert_eq!(
+            expected_applied_observation(endpoint, &[], Some(&windows_original)).unwrap(),
+            Some(windows_observed(Some(1), endpoint, None))
+        );
+
+        let gnome_original = OriginalSystemProxy {
+            gnome: Some(GnomeOriginalProxy {
+                mode: "auto".into(),
+                http_host: "proxy.corp".into(),
+                http_port: 8080,
+                https_host: "secure.corp".into(),
+                https_port: 8443,
+                ignore_hosts: vec!["intranet.local".into()],
+            }),
+            ..Default::default()
+        };
+        let kept_bypass = expected_applied_observation(endpoint, &[], Some(&gnome_original))
+            .unwrap()
+            .unwrap();
+        let expected_gnome = |ignore_hosts: &[&str]| {
+            Some(ObservedSystemProxy::Gnome(GnomeOriginalProxy {
+                mode: "manual".into(),
+                http_host: "127.0.0.1".into(),
+                http_port: 31181,
+                https_host: "127.0.0.1".into(),
+                https_port: 31181,
+                ignore_hosts: ignore_hosts.iter().map(|value| (*value).to_string()).collect(),
+            }))
+        };
+        assert_eq!(kept_bypass, expected_gnome(&["intranet.local"]).unwrap());
+        assert_eq!(
+            expected_applied_observation(
+                endpoint,
+                &[" localhost ".into(), "".into(), "*.local".into()],
+                Some(&gnome_original),
+            )
+            .unwrap(),
+            expected_gnome(&["localhost", "*.local"])
+        );
+        assert!(
+            expected_applied_observation("::1:31181", &[], Some(&gnome_original)).is_err(),
+            "GNOME field prediction must validate the endpoint"
+        );
+    }
+
+    #[test]
+    fn invalid_observed_snapshot_is_rejected_before_persisting() {
+        let invalid = ObservedSystemProxy::Windows(WindowsObservedProxy {
+            proxy_enable: Some(1),
+            proxy_server: Some("127.0.0.1:31181\n".into()),
+            proxy_override: None,
+        });
+        assert!(
+            SystemProxyOwnership::with_observation("127.0.0.1:31181", None, Some(invalid)).is_err()
+        );
+        let oversized = windows_observed(Some(1), "127.0.0.1:31181", Some(&"a".repeat(8193)));
+        assert!(
+            SystemProxyOwnership::with_observation(
+                "127.0.0.1:31181",
+                None,
+                Some(oversized)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn disable_refuses_changed_https_or_bypass_then_restores_when_fields_match() {
+        let home = temp_home();
+        let endpoint = "127.0.0.1:31181";
+        let original = OriginalSystemProxy {
+            gnome: Some(GnomeOriginalProxy {
+                mode: "manual".into(),
+                http_host: "proxy.corp".into(),
+                http_port: 8080,
+                https_host: "secure.corp".into(),
+                https_port: 8443,
+                ignore_hosts: vec!["intranet.local".into()],
+            }),
+            ..Default::default()
+        };
+        let applied = expected_applied_observation(
+            endpoint,
+            &["localhost".into(), "*.local".into()],
+            Some(&original),
+        )
+        .unwrap();
+        enable_with_applied_backend(
+            &home,
+            endpoint,
+            &["localhost".into(), "*.local".into()],
+            Some(original.clone()),
+            applied.clone(),
+            |_, _| Ok(()),
+            |_| Ok(()),
+            || panic!("status must not run on successful enable"),
+        )
+        .unwrap();
+        let record = load_ownership(&home).unwrap().unwrap();
+        assert_eq!(record.version, OWNERSHIP_VERSION);
+        assert_eq!(record.original.as_ref(), Some(&original));
+        assert_eq!(record.applied, applied);
+
+        for changed in [
+            gnome_observed(31200, &["localhost", "*.local"]),
+            gnome_observed(31181, &["localhost", "*.local", "*.external"]),
+        ] {
+            let called = Cell::new(false);
+            let result = disable_with_backend(
+                &home,
+                || panic!("disable must not run when observed fields changed"),
+                |_| {
+                    called.set(true);
+                    Ok(())
+                },
+                || Ok(enabled_status_with(changed)),
+            );
+            assert!(result.is_err());
+            assert!(!called.get(), "changed fields must not be overwritten");
+            assert_eq!(load_ownership(&home).unwrap().unwrap().original, Some(original.clone()));
+        }
+
+        let restored = RefCell::new(None);
+        disable_with_backend(
+            &home,
+            || panic!("legacy disable must not run for v3 observed record"),
+            |value| {
+                restored.borrow_mut().replace(value.clone());
+                Ok(())
+            },
+            || {
+                Ok(enabled_status_with(gnome_observed(
+                    31181,
+                    &["localhost", "*.local"],
+                )))
+            },
+        )
+        .unwrap();
+        assert_eq!(restored.borrow().as_ref(), Some(&original));
+        assert_eq!(load_ownership(&home).unwrap(), None);
+        let _ = fs::remove_dir_all(home);
     }
 }
