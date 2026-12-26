@@ -1,9 +1,10 @@
 //! Explicit, reversible proxy and package-source configuration for local developer tools.
 //!
 //! Only user-level configuration is managed: `~/.gitconfig` (through `git config
-//! --file`), `~/.npmrc`, and the per-user pip INI file. Every apply stores a snapshot
-//! in the dev-sidecar home directory so restore can put back exactly what existed
-//! before. If a managed file is edited after apply, restore refuses to overwrite it.
+//! --file`), `~/.npmrc`, the per-user pip INI file, and Yarn Classic `~/.yarnrc`.
+//! Every apply stores a snapshot in the dev-sidecar home directory so restore can
+//! put back exactly what existed before. If a managed file is edited after apply,
+//! restore refuses to overwrite it.
 
 use std::{
     env,
@@ -33,16 +34,18 @@ pub enum Tool {
     Git,
     Npm,
     Pip,
+    YarnClassic,
 }
 
 impl Tool {
-    pub const ALL: [Self; 3] = [Self::Git, Self::Npm, Self::Pip];
+    pub const ALL: [Self; 4] = [Self::Git, Self::Npm, Self::Pip, Self::YarnClassic];
 
     pub const fn key(self) -> &'static str {
         match self {
             Self::Git => "git",
             Self::Npm => "npm",
             Self::Pip => "pip",
+            Self::YarnClassic => "yarn-classic",
         }
     }
 }
@@ -93,6 +96,7 @@ struct ToolchainPaths {
     git_config: PathBuf,
     npmrc: PathBuf,
     pip_config: PathBuf,
+    yarnrc: PathBuf,
 }
 
 impl ToolchainPaths {
@@ -123,6 +127,7 @@ impl ToolchainPaths {
             git_config: home.join(".gitconfig"),
             npmrc: home.join(".npmrc"),
             pip_config,
+            yarnrc: home.join(".yarnrc"),
         }
     }
 }
@@ -203,7 +208,7 @@ enum SettingValue {
     PackageSource(String),
 }
 
-/// Manages user-level proxy settings for Git, npm and pip, plus npm/pip package sources.
+/// Manages user-level proxy settings for Git, npm, pip and Yarn Classic, plus npm/pip package sources.
 #[derive(Debug, Clone)]
 pub struct ToolchainManager {
     state_dir: PathBuf,
@@ -238,6 +243,7 @@ impl ToolchainManager {
             Tool::Git => &self.paths.git_config,
             Tool::Npm => &self.paths.npmrc,
             Tool::Pip => &self.paths.pip_config,
+            Tool::YarnClassic => &self.paths.yarnrc,
         }
     }
 
@@ -380,8 +386,8 @@ impl ToolchainManager {
     /// This shares the original snapshot with proxy settings: applying one never removes
     /// the other, and `restore` returns the whole file to its pre-application content.
     pub fn set_package_source(&self, tool: Tool, source_url: &str) -> Result<()> {
-        if tool == Tool::Git {
-            bail!("Git 集成仅管理本地代理，不支持切换包源");
+        if matches!(tool, Tool::Git | Tool::YarnClassic) {
+            bail!("{} 集成当前仅管理本地代理，不支持切换包源", tool.key());
         }
         let source_url = normalize_package_source_url(source_url)?;
         self.apply_setting(tool, SettingValue::PackageSource(source_url))
@@ -580,6 +586,10 @@ impl ToolchainManager {
                     set_pip_global_value(before.unwrap_or(""), "index-url", url)
                 }
             }),
+            Tool::YarnClassic => match setting {
+                SettingValue::Proxy(url) => Ok(set_yarnrc_proxy(before.unwrap_or(""), url)),
+                SettingValue::PackageSource(_) => bail!("Yarn Classic 集成当前不管理包源"),
+            },
         }
     }
 
@@ -947,6 +957,7 @@ pub fn package_source_environment_snippet(
         Tool::Npm => "NPM_CONFIG_REGISTRY",
         Tool::Pip => "PIP_INDEX_URL",
         Tool::Git => bail!("Git 不使用包源环境变量片段"),
+        Tool::YarnClassic => bail!("Yarn Classic 当前不生成包源环境变量片段"),
     };
     Ok(match shell {
         ShellFlavor::PowerShell => format!("$env:{variable} = '{normalized}'"),
@@ -965,6 +976,7 @@ fn observe_package_source(tool: Tool, current: Option<&str>) -> Option<String> {
         Tool::Git => return None,
         Tool::Npm => npmrc_registry(text)?,
         Tool::Pip => pip_global_index_url(text)?,
+        Tool::YarnClassic => return None,
     };
     display_package_source(raw)
 }
@@ -1350,6 +1362,76 @@ fn set_npmrc_values(original: &str, entries: &[(&str, &str)]) -> String {
     output
 }
 
+fn set_yarnrc_proxy(original: &str, proxy_url: &str) -> String {
+    set_yarnrc_values(
+        original,
+        &[("proxy", proxy_url), ("https-proxy", proxy_url)],
+    )
+}
+
+fn set_yarnrc_values(original: &str, entries: &[(&str, &str)]) -> String {
+    let eol = if original.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut seen = vec![false; entries.len()];
+    let mut output = String::with_capacity(original.len() + 128);
+
+    for line in original.split_inclusive('\n') {
+        let (content, ending) = split_line_ending(line);
+        let trimmed = content.trim_start();
+        let managed = if trimmed.is_empty() || trimmed.starts_with('#') {
+            None
+        } else {
+            let token = trimmed.split_whitespace().next().unwrap_or(trimmed);
+            let key = token.split_once('=').map_or(token, |(key, _)| key);
+            entries
+                .iter()
+                .position(|(candidate, _)| candidate.eq_ignore_ascii_case(key))
+        };
+        if let Some(index) = managed {
+            // Yarn Classic uses `key "value"` lines. Keep one canonical entry
+            // and drop later duplicates so they cannot silently override us.
+            if !seen[index] {
+                output.push_str(entries[index].0);
+                output.push(' ');
+                output.push_str(&yarnrc_quoted(entries[index].1));
+                output.push_str(ending);
+                seen[index] = true;
+            }
+        } else {
+            output.push_str(line);
+        }
+    }
+
+    for (index, (key, value)) in entries.iter().enumerate() {
+        if !seen[index] {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push_str(eol);
+            }
+            output.push_str(key);
+            output.push(' ');
+            output.push_str(&yarnrc_quoted(value));
+            output.push_str(eol);
+        }
+    }
+    output
+}
+
+fn yarnrc_quoted(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    for character in value.chars() {
+        if matches!(character, '"' | '\\') {
+            quoted.push('\\');
+        }
+        quoted.push(character);
+    }
+    quoted.push('"');
+    quoted
+}
+
 fn pip_key(content: &str) -> Option<&str> {
     let trimmed = content.trim_start();
     let delimiter = trimmed.find(['=', ':'])?;
@@ -1465,6 +1547,7 @@ mod tests {
                 git_config: root.join(".gitconfig"),
                 npmrc: root.join(".npmrc"),
                 pip_config: root.join("AppData").join("pip").join("pip.ini"),
+                yarnrc: root.join(".yarnrc"),
             },
         )
     }
@@ -1515,6 +1598,150 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         assert_eq!(manager.inspect(Tool::Npm).state, ToolchainState::NotApplied);
         assert!(!manager.state_path(Tool::Npm).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn yarn_classic_preserves_unrelated_entries_and_restores_exact_original() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::YarnClassic).to_path_buf();
+        assert!(path.ends_with(".yarnrc"));
+        let original = "# keep this comment\r\nregistry \"https://registry.yarnpkg.com\"\r\n--install.offline true\r\nproxy \"http://old.proxy:8080\"\r\n# proxy \"commented\"\r\nhttps-proxy=http://old.secure:8443\r\nproxy \"http://duplicate:1\"\r\n";
+        write_file(&path, original);
+
+        let proxy = "http://127.0.0.1:45690";
+        manager.apply(Tool::YarnClassic, proxy).unwrap();
+        let applied = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            applied
+                .lines()
+                .filter(|line| line.starts_with("proxy "))
+                .count(),
+            1
+        );
+        assert_eq!(
+            applied
+                .lines()
+                .filter(|line| line.starts_with("https-proxy "))
+                .count(),
+            1
+        );
+        assert!(applied.contains(&format!("proxy \"{proxy}\"\r\n")));
+        assert!(applied.contains(&format!("https-proxy \"{proxy}\"\r\n")));
+        assert!(applied.contains("registry \"https://registry.yarnpkg.com\"\r\n"));
+        assert!(applied.contains("--install.offline true\r\n"));
+        assert!(applied.contains("# proxy \"commented\"\r\n"));
+        assert!(!applied.contains("old.proxy"));
+        assert!(!applied.contains("old.secure"));
+        assert!(!applied.contains("duplicate:1"));
+        assert!(matches!(
+            manager.inspect(Tool::YarnClassic).state,
+            ToolchainState::Applied
+        ));
+        assert!(
+            manager
+                .state_path(Tool::YarnClassic)
+                .ends_with("yarn-classic.json")
+        );
+
+        manager.restore(Tool::YarnClassic).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(
+            manager.inspect(Tool::YarnClassic).state,
+            ToolchainState::NotApplied
+        );
+        assert!(!manager.state_path(Tool::YarnClassic).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn yarn_classic_only_manages_proxy_and_rejects_external_edits() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::YarnClassic).to_path_buf();
+        let original = "registry \"https://registry.yarnpkg.com\"\n--network-timeout 100000\n";
+        write_file(&path, original);
+
+        assert!(
+            manager
+                .set_package_source(Tool::YarnClassic, "https://registry.npmmirror.com/")
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(
+            manager.inspect(Tool::YarnClassic).state,
+            ToolchainState::NotApplied
+        );
+        assert!(!manager.state_path(Tool::YarnClassic).exists());
+
+        let proxy = "http://127.0.0.1:45691";
+        manager.apply(Tool::YarnClassic, proxy).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{original}proxy \"{proxy}\"\nhttps-proxy \"{proxy}\"\n")
+        );
+        assert_eq!(manager.inspect(Tool::YarnClassic).observed_source, None);
+        assert!(
+            package_source_environment_snippet(
+                Tool::YarnClassic,
+                "https://registry.yarnpkg.com/",
+                ShellFlavor::PowerShell
+            )
+            .is_err()
+        );
+
+        let externally_modified = format!(
+            "{}# manual external edit\n",
+            fs::read_to_string(&path).unwrap()
+        );
+        write_file(&path, &externally_modified);
+        let error = manager.restore(Tool::YarnClassic).unwrap_err();
+        assert!(format!("{error:#}").contains("已被修改"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), externally_modified);
+        assert!(matches!(
+            manager.inspect(Tool::YarnClassic).state,
+            ToolchainState::Modified
+        ));
+        assert!(manager.clear_proxy(Tool::YarnClassic).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), externally_modified);
+        assert!(manager.state_path(Tool::YarnClassic).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn interrupted_yarn_classic_apply_recovers_and_clear_restores_original() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::YarnClassic).to_path_buf();
+        let original = "registry \"https://registry.yarnpkg.com\"\n";
+        write_file(&path, original);
+        let proxy = "http://127.0.0.1:45692";
+
+        let failed = crash_at(TransactionPoint::TargetWritten, || {
+            manager.apply(Tool::YarnClassic, proxy)
+        });
+        assert!(failed.is_err());
+        assert!(matches!(
+            manager.inspect(Tool::YarnClassic).state,
+            ToolchainState::Invalid(_)
+        ));
+        manager.recover_pending(Tool::YarnClassic).unwrap();
+        assert!(matches!(
+            manager.inspect(Tool::YarnClassic).state,
+            ToolchainState::Applied
+        ));
+        let applied = fs::read_to_string(&path).unwrap();
+        assert!(applied.contains(&format!("proxy \"{proxy}\"\n")));
+        assert!(applied.contains(&format!("https-proxy \"{proxy}\"\n")));
+
+        assert!(manager.clear_proxy(Tool::YarnClassic).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(
+            manager.inspect(Tool::YarnClassic).state,
+            ToolchainState::NotApplied
+        );
+        assert!(!manager.state_path(Tool::YarnClassic).exists());
         let _ = fs::remove_dir_all(root);
     }
 
