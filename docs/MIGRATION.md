@@ -24,7 +24,7 @@
 | `node-forge` / 自签证书中心 | `rcgen`（ring） | ECDSA P-256 根证书，按主机签发叶证书 |
 | `sysproxy.exe` / `winreg` | `winreg` + WinINet `InternetSetOptionW` | 当前用户代理；不含 UAC 或服务模式 |
 | `log4js` 与流量监控 | `stats.rs` | 内存环形缓冲 + JSONL |
-| 上游 `git` / `node` / `pip` 插件 | `ds-core::toolchain` + `ds-gpui` 开发工具页 | 实现 Git、npm、pip 用户级**代理配置**与 npm/pip HTTPS **包源预设**的显式应用与共享快照恢复；不写持久环境变量，不等价于上游插件全部能力 |
+| 上游 `git` / `node` / `pip` / Yarn 插件 | `ds-core::toolchain` + `ds-gpui` 开发工具页 | 实现 Git、npm、pip 与 Yarn Classic 用户级**代理配置**及 npm/pip HTTPS **包源预设**的显式应用与共享快照恢复；Yarn Classic 仅代理、不适用于 Berry；不写持久环境变量，不等价于上游插件全部能力 |
 | 上游 `free-eye` 分层检查思路 | `ds-core::diagnostics`、`ds-core::dns_routing` + `ds-gpui` 网络诊断页 | 手动触发的只读单目标诊断：系统 DNS → DoH → TCP → TLS → HTTP；另有默认关闭的 opt-in DNS 优选与用户态上游 IP 路由，不改系统 DNS/hosts |
 
 ## 功能状态
@@ -43,7 +43,7 @@
 | 流量统计 / 最近请求 / JSONL 日志 | ✅ 已实现；可靠性待补 | 查询串与请求头不落盘；写失败静默、无轮转等限制见新方案 W08 |
 | 原生桌面 UI | ✅ 已实现 | 八个页面；无 Vue/WebView |
 | Windows 当前用户系统代理 | ✅ 已实现（老版本可恢复性仍有边界） | 启动自动/手动设置，停止/退出恢复；原值快照/恢复仅 fake 与静态核对，真实注册表重启仍待用户实机；状态读取/解析失败已改为可观察错误，不再伪装未开启，完整事务见新方案 W04 |
-| Git / npm / pip 本地代理配置 | ✅ 已实现（工具链迁移第一增量） | 显式应用、状态检查与快照恢复；代理动作只写用户级代理键，不关闭 TLS 校验、不写环境变量或包源（包源有独立显式预设）；应用私有快照用原子私有写入，Windows ACL 已实现但真实工具配置/崩溃恢复仍见新方案 W10 |
+| Git / npm / pip / Yarn Classic 本地代理配置 | ✅ 已实现（工具链迁移增量） | 显式应用、状态检查与快照恢复；代理动作只写用户级代理键，不关闭 TLS 校验、不写环境变量或包源（包源有独立显式预设）；Yarn Classic 独立支持 `~/.yarnrc` 的 `proxy`/`https-proxy`，不适用于 Yarn Berry，且当前不管理包源；应用私有快照用原子私有写入，Windows ACL 已实现但真实工具配置/崩溃恢复仍见新方案 W10 |
 | npm / pip HTTPS 包源预设切换 | ✅ 已实现（工具链迁移第二增量） | 官方/npmmirror（npm）、官方/清华（pip）；显式按钮、HTTPS-only、与代理共用原文快照；仅管理 `registry`/`[global] index-url`，不清理其他范围或 extra 源；代理停止/退出只清除代理，显式包源持久保留至手动整体恢复；开发工具卡片只读脱敏展示当前文件实际源（区别于已应用快照） |
 | DoH 解析、候选 IP 延迟测速、GitHub 分层诊断 | ✅ 已实现（只读诊断） | 固定 `github.com:443`，手动触发；系统 DNS + DoH A 记录（AliDNS / DNSPod / 360 地区优先，Google / Cloudflare 国际回退）+ 最多 4 个候选 TCP 延迟 + TLS + HTTP；结果仅存内存 |
 | GitHub Actions 格式化/检查/测试/构建 | ✅ 已实现 | Windows fmt/clippy/test/build；另有 Ubuntu `ds-core` portable clippy/test（仅 fake/回环）；macOS 因托管 runner 排队不列当前必需门禁，本地不安装 Rust |
@@ -74,7 +74,7 @@
 3. **不执行远程脚本**：上游的油猴脚本/响应脚本注入能实现更丰富的 GitHub 页面增强；本项目不在代理中执行 JS，因此这部分功能不在当前范围。
 4. **默认镜像只是示例**：上游的镜像地址随远程配置变化；本项目内置 `ghfast.top` 等公共地址作为可编辑的起点，不能保证长期可用。
 5. **HTTP/1.1 简化传输**：为了在无 Node 生态依赖的情况下获得可审计的核心，默认每个普通转发请求仍使用独立上游连接并在上游请求中强制 `Connection: close`；不使用 HTTP/2。大文件响应按块流式转发，不整体缓存在内存；请求体默认按上限整块缓冲（chunked 解码后重写 `Content-Length`），以保证请求头上限、正文上限和上游 `Content-Length` 一致；显式开启 `server.stream_request_body` 后，已知正数固定 `Content-Length` 或唯一精确 `chunked` 的转发请求体改为有界流式上传（不整体缓存、仍受 `max_request_body_bytes` 约束）；chunked 流式保留 `Transfer-Encoding: chunked`、原样转发长度行/数据并剥离 trailer。上游连接池资格与客户端 keep-alive 解耦：仅非 WebSocket、未命中 DNS 路由、无 Content-Length/Transfer-Encoding/Expect/Upgrade 的 HTTP/1.1 上游安全无体请求（GET/HEAD/OPTIONS/TRACE）向上游发送 Connection: keep-alive，且只有 HTTP/1.1、Connection/Proxy-Connection token 仅 keep-alive（或缺失）、且响应为完整无多余字节的定长正文、完整合法且终止块后无多余字节的 chunked 响应（或 HEAD 无消息体且头后无额外字节）才把连接放入有界空闲池（30 秒、每 key 4 条、总 16 条，key 含 scheme/host/port/有效 SNI/insecure）；池中陈旧连接失败只丢弃并仅对同一安全无体请求重试一次新连接；客户端 Connection: close 或 HTTP/1.0 不排除上游池资格，非复用客户端的可池化定长/chunked/HEAD 响应改写为 Connection: close 并关闭；close-delimited 及存在终止块后多余字节的 chunked 上游连接不放回池。客户端侧受控顺序复用包括：成功的本地 Redirect/Block/Mock；完整上游响应头（可跨首读有界聚合）、恰有单一定长 `Content-Length` 且无 TE 的转发 GET；完整上游响应头（可跨首读有界聚合）、恰有唯一 `Transfer-Encoding: chunked` 且无 CL、状态 200–599（不含 204/205/304）的转发 GET；以及完整 HTTP/1.1 头（可跨首读有界聚合）、无 CL 且无 TE、状态 200–599（不含 204/205/304）的 close-delimited 转发 GET。定长路径重写客户端 Connection 为 keep-alive、只复制精确长度；满足上游池条件时连接返回空闲池，否则丢弃上游，截断则失败关闭；chunked 路径保留原始分块帧/扩展/trailer 流式转发，跟踪有界分块边界直到终止块与空 trailer 行；`clean` 且响应可保持时上游连接返回空闲池，存在终止块后多余字节或响应不允许保持时丢弃上游，畸形/截断/超限按旧路径失败关闭且不回显分块内容；close-delimited 路径增加 `Transfer-Encoding: chunked`、移除 `Trailer`，把已读取的正文前缀及后续每次上游读取编码为分块，在干净 EOF 写入终止块后复用客户端连接并丢弃上游，读写出错不写终止块并失败关闭。每轮重新匹配并受空闲超时限制，不支持流水线，HTTP/1.0、未知或多重 TE 等不符合条件的转发仍关闭；跨首读聚合超限/提前 EOF/畸形在写客户端前按 502/Failed 关闭，超时按 504/Failed。标准 WebSocket 升级在上游返回 `101` 后同一连接退出请求生命周期，转为双向原始字节隧道，以便长连接帧持续通行。
-6. **工具链集成必须显式且可恢复**：应用不会在启动代理时自动改动 Git、npm 或 pip 配置，也不会关闭 `http.sslVerify` / `strict-ssl` 或修改工具信任库。用户点击代理“应用”或 npm/pip 包源预设后才写入用户级键并保存原文快照；代理与包源共用第一份原文快照，可任意顺序更新并整体恢复。正常停止代理或退出应用只清除本地代理键，显式包源作为持久设置保留（`clear_proxy` 若同时有包源会从原文重建仅含包源的内容并保留快照），直到用户点击“恢复应用前配置”才整体还原。若文件在应用后被外部修改，自动清理/恢复与任何新的写入都会拒绝覆盖并提示检查。包源仅接受 HTTPS，不自动探测镜像，不清理作用域 registry、extra-index-url 或 trusted-host。
+6. **工具链集成必须显式且可恢复**：应用不会在启动代理时自动改动 Git、npm、pip 或 Yarn Classic 配置，也不会关闭 `http.sslVerify` / `strict-ssl` 或修改工具信任库。用户点击代理“应用”或 npm/pip 包源预设后才写入用户级键并保存原文快照；代理与包源共用第一份原文快照，可任意顺序更新并整体恢复。正常停止代理或退出应用只清除本地代理键，显式包源作为持久设置保留（`clear_proxy` 若同时有包源会从原文重建仅含包源的内容并保留快照），直到用户点击“恢复应用前配置”才整体还原。若文件在应用后被外部修改，自动清理/恢复与任何新的写入都会拒绝覆盖并提示检查。包源仅接受 HTTPS，不自动探测镜像，不清理作用域 registry、extra-index-url 或 trusted-host。
 7. **网络诊断只读且有固定边界**：只有用户点击按钮才向固定目标 `github.com:443` 与内置 DoH 服务发起请求；不接受任意主机/端口输入，不经过本地代理，不携带本地配置或流量内容，不写 `traffic.jsonl`，也不自动修改 DNS、系统代理或规则。所有 TLS 连接使用可信根校验证书，不提供“忽略证书错误”的诊断开关。
 8. **头编辑只做静态、经过校验的替换**：只有 `rewrite_host` 动作支持 `request_headers` / `response_headers`（写死 ASCII 文本或 `null` 删除），本地 `redirect`/`block`/`mock` 支持只追加的静态 `headers`（写死文本）；不支持模板、变量、正则或脚本，不允许修改影响消息帧、连接语义、内容编码或升级握手的受保护头，本地动作另禁止用 `headers` 覆盖 `Content-Type`，Redirect 还禁止覆盖生成的 `Location`。用户配置删除/覆盖何种非受保护头由其自己负责，默认规则不携带任何头编辑。
 
