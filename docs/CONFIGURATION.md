@@ -59,17 +59,19 @@
 | `port` | `31181` | 与上游一致的默认端口，范围 1024–65535（界面限制；配置校验只要求非 0）。 |
 | `intercept` | `true` | 是否对命中启用非 `pass` 规则的 HTTPS 主机做 MITM。关闭后 HTTPS 只做隧道转发，HTTPS 上的规则动作不生效。 |
 | `verify_upstream_tls` | `true` | 校验上游 TLS 证书。关闭会接受任意上游证书，仅建议排障时使用。 |
-| `default_timeout_ms` | `20000` | 上游 TCP 连接、TLS 握手、首次读取上游响应头、响应头跨首读聚合阶段后续读取的完成截止时间，以及 `stream_request_body` 开启时请求体每次读取/写入/flush 的时限（毫秒）。缓冲请求体（含 `Expect: 100-continue` 写）从开始读取到完整缓冲共享一个该毫秒数总期限，超时返回 400/Failed、释放并发额度且不连上游；带响应头编辑的收集使用 `min(default_timeout_ms, transfer_total_timeout_ms)`，超时在写客户端前返回 504/Failed（其他读取/改写错误为 502）。普通转发响应的客户端响应头/已读正文前缀写入与正文流式中继（定长、chunked、close-delimited 重分帧及未改写响应）同样对每次客户端写入/上游读取应用该无进展时限；超时在已写部分后只记 Failed 并关闭连接，不伪造新状态或终止块。本地 Redirect/Block/Mock 响应、本地错误响应及 `100 Continue` 的整次写入也受该毫秒数上限（整次完成时限，非分段无进展重置）；超时按写失败处理，不进入本地 keep-alive。CONNECT 200 回复、上游请求写/flush 与失败收尾的 flush/shutdown 也有期限。错误日志不拼接原始 Content-Length、Transfer-Encoding、chunk 长度或行文本。不透明 CONNECT、WebSocket 升级隧道与不缓存正文的整体响应仍不等同于总下载寿命上限。 |
+| `default_timeout_ms` | `20000` | 上游 TCP 连接、TLS 握手、首次读取上游响应头、响应头跨首读聚合阶段后续读取的完成截止时间，以及 `stream_request_body` 开启时请求体每次读取/写入/flush 的时限（毫秒）。缓冲请求体（含 `Expect: 100-continue` 写）从开始读取到完整缓冲共享一个该毫秒数总期限，超时返回 400/Failed、释放并发额度且不连上游；带响应头编辑的收集使用 `min(default_timeout_ms, transfer_total_timeout_ms)`，超时在写客户端前返回 504/Failed（其他读取/改写错误为 502）。普通转发响应的客户端响应头/已读正文前缀写入与正文流式中继（定长、chunked、close-delimited 重分帧及未改写响应）同样对每次客户端写入/上游读取应用该无进展时限；超时在已写部分后只记 Failed 并关闭连接，不伪造新状态或终止块。本地 Redirect/Block/Mock 响应、本地错误响应及 `100 Continue` 的整次写入也受该毫秒数上限（整次完成时限，非分段无进展重置）；超时按写失败处理，不进入本地 keep-alive。CONNECT 200 回复、上游请求写/flush 与失败收尾的 flush/shutdown 也有期限。错误日志不拼接原始 Content-Length、Transfer-Encoding、chunk 长度或行文本。不透明 CONNECT、WebSocket 升级隧道与不缓存正文的整体响应不受该毫秒数作为隧道总寿命约束；可选空闲/总寿命见 `opaque_connect_idle_timeout_secs`、`websocket_idle_timeout_secs` 与 `tunnel_total_timeout_secs`。 |
 | `max_request_body_bytes` | `33554432` | 单请求体上限（32 MiB）。 |
 | `max_header_bytes` | `65536` | 请求头上限，以及需完整收集的转发响应头上限（64 KiB）。 |
 | `max_connections` | `512` | 同时接受的客户端连接总数上限，允许 1–4096；包含握手、普通请求、keep-alive 与不透明 CONNECT 隧道。超限连接不进入处理任务，立即尝试返回 `503 Service Unavailable` 并关闭。每目标并发另由 `max_concurrent_per_target` 限制；请求速率、总墙钟、流式上传与缓冲请求体并发另有以下上限。 |
 | `max_concurrent_per_target` | `32` | 每个目的地在途转发交换或不透明 CONNECT 隧道上限，允许 1–512，旧配置缺字段取默认值。键为 `(协议, 规范化上游主机, 上游端口, 有效 SNI)`：HTTP/HTTPS/WS/WSS 使用实际协议，HTTPS/WSS 的有效 SNI 取 `rewrite_host.sni` 或上游主机，HTTP/WS 忽略 SNI；不透明 CONNECT 使用 `connect` 协议键。本地 Redirect/Block/Mock 不占额度；MITM 外层 CONNECT 不单独计数，按内层每个请求的实际目标计数；上游池空闲连接不计，只计在途 HTTP 交换、WebSocket 隧道或 CONNECT 隧道。许可在读取/转发请求体、连接上游或写成功响应头前非排队获取，覆盖整个交换/隧道并在结束或失败后自动释放；超限在成功响应头前返回 `503 Service Unavailable`/Failed，不排队、不重试。该配额不是隧道或下载总寿命限制。 |
 | `max_concurrent_stream_uploads` | `4` | 同时处于流式请求体转发的数量上限，允许 1–64，旧配置缺字段取默认值。只对启用 `stream_request_body` 后实际进入固定长度/精确 chunked 流式路径的转发请求生效；额度在向上游发送正文（或失败）后立即释放，不覆盖后续响应下载。额满时在发送 `100 Continue`、读取正文或连接上游前返回 `503 Service Unavailable` 并记 Failed，不排队等待。 |
 | `max_concurrent_buffered_request_bodies` | `8` | 同时缓冲的非流式转发请求体数量上限，允许 1–64，旧配置缺字段取默认值。适用于未进入流式上传、但声明了 `Content-Length` 或 `Transfer-Encoding` 的转发请求（本地 Redirect/Block/Mock 不读取正文、不占额度）；在读取正文前取额度，额满返回 `503 Service Unavailable`/Failed，不读取正文、不连接上游、不排队。正文发送完成或失败并读完首段响应后释放，同时丢弃原始缓冲与发送副本。每个请求体仍受 `max_request_body_bytes` 限制；默认最坏保守估算约 `2 × 32 MiB × 8 = 512 MiB`（原缓冲与发送副本，另加解析/头开销）。该缓冲并发与 `max_concurrent_per_target` 相互独立。 |
-| `transfer_total_timeout_ms` | `300000` | 单个普通转发响应体流式中继（定长/chunked/close-delimited 重分帧/未改写响应）或单个流式请求体上传的总墙钟预算，允许 100–86400000，旧配置缺字段取默认值。与每次读写的 `default_timeout_ms` 无进展超时独立：即使上游/客户端持续滴速也可在总预算耗尽后记 Failed；流式上传返回 504/Failed 并关闭上游，不重试、不放池。不覆盖不透明 CONNECT、WebSocket 隧道或本地小响应（后者已有整次 `default_timeout_ms` 上限）。 |
+| `transfer_total_timeout_ms` | `300000` | 单个普通转发响应体流式中继（定长/chunked/close-delimited 重分帧/未改写响应）或单个流式请求体上传的总墙钟预算，允许 100–86400000，旧配置缺字段取默认值。与每次读写的 `default_timeout_ms` 无进展超时独立：即使上游/客户端持续滴速也可在总预算耗尽后记 Failed；流式上传返回 504/Failed 并关闭上游，不重试、不放池。不覆盖不透明 CONNECT、WebSocket 隧道或本地小响应（后者已有整次 `default_timeout_ms` 上限）；隧道期限由 `opaque_connect_idle_timeout_secs`/`tunnel_total_timeout_secs` 单独控制。 |
 | `max_requests_per_second` | `1000` | 全进程令牌桶请求速率上限（`CONNECT` 计一次，普通 HTTP 请求在解析目标后计一次），允许 0–100000，0 表示关闭限速；突发容量等于该速率。桶空时在进入规则/建立上游前返回 `429 Too Many Requests` 并记 `Failed`/429，不排队、不重试；默认配置与旧配置兼容。该限制不区分客户端/目标，不是每 IP 或每主机配额。 |
 | `stream_request_body` | `false` | 是否对将被转发的正数固定 `Content-Length` 或唯一精确 `Transfer-Encoding: chunked` 请求体启用有界流式上传。默认关闭；开启后仍受 `max_request_body_bytes` 与 `default_timeout_ms` 限制，不进入上游池、不重试。chunked 流式路径保留分块 framing（trailer 不转发），零长度与无体请求仍走原有缓冲/无体路径。需要重启代理生效。 |
-| `websocket_idle_timeout_secs` | `0` | 已确认 WebSocket `101` 隧道的可选空闲超时（秒）。`0` 关闭并保持既有无限长原始双向复制；`1..=3600` 开启，双向均无原始字节活动达到该秒数后关闭隧道并记 Failed/101。不解析帧、不按总寿命截断、不合成 Close 帧；仅配置文件设置，重启生效。 |
+| `websocket_idle_timeout_secs` | `0` | 已确认 WebSocket `101` 隧道的可选空闲超时（秒）。`0` 关闭并保持既有无限长原始双向复制；`1..=3600` 开启，双向均无原始字节活动达到该秒数后关闭隧道并记 Failed/101。不解析帧、本字段不按总寿命截断（总寿命由 `tunnel_total_timeout_secs` 单独控制）、不合成 Close 帧；仅配置文件设置，重启生效。 |
+| `opaque_connect_idle_timeout_secs` | `0` | 不透明 CONNECT 隧道可选空闲超时（秒）。`0` 关闭并保持既有无限长原始双向复制；`1..=3600` 开启，双向均无原始字节活动达到该秒数后取消中继、关闭两侧并记 Failed/200，错误信息含 `CONNECT 空闲超时`。仅作用于不透明 CONNECT（含 `wss://` 透传），不作用于 MITM 外层 TLS 会话、WebSocket `101` 或普通响应；不解析帧、不合成额外载荷；仅配置文件设置，重启生效。 |
+| `tunnel_total_timeout_secs` | `0` | 不透明 CONNECT 与已确认 WebSocket `101` 隧道（转发路径及 MITM 内层）的可选总寿命（秒）。`0` 关闭并保持无限寿命；`1..=86400` 开启，从隧道建立（写回 CONNECT `200` 或 WebSocket `101` 后进入中继）起一次性计时，活动不延长；到期立即取消中继、关闭两侧并记 Failed（CONNECT status `200`，WebSocket status `101`），错误信息分别含 `CONNECT 隧道总寿命超时` / `WebSocket 隧道总寿命超时`。不合成 Close 帧、不重试；本地超时不淘汰 DNS 路由。不作用于 MITM 外层 CONNECT、普通 HTTP 响应或 `transfer_total_timeout_ms` 的转发响应体/流式上传预算；仅配置文件设置，重启生效。 |
 
 ### `dns_routing`
 
@@ -121,7 +123,7 @@
 
 ### WebSocket 升级（HTTP/1.1 Upgrade）
 
-该行为适用于会被转发的 `ws://` 请求，以及进入按需 MITM 的 HTTPS 连接内层 HTTP/1.1 请求（`server.intercept = true` 且主机命中启用的非 `pass` 规则）；未命中规则的外层 CONNECT 本来就是不透明双向隧道，自然可承载 `wss://`。Redirect/Block/Mock 等本地动作仍在读取升级前直接返回自身响应，不建立上游隧道。可选 `server.websocket_idle_timeout_secs` 默认 `0` 关闭；仅对确认的 `101` WebSocket 隧道生效，详见下文。
+该行为适用于会被转发的 `ws://` 请求，以及进入按需 MITM 的 HTTPS 连接内层 HTTP/1.1 请求（`server.intercept = true` 且主机命中启用的非 `pass` 规则）；未命中规则的外层 CONNECT 本来就是不透明双向隧道，自然可承载 `wss://`。Redirect/Block/Mock 等本地动作仍在读取升级前直接返回自身响应，不建立上游隧道。可选 `server.websocket_idle_timeout_secs` 与 `server.tunnel_total_timeout_secs` 默认均为 `0` 关闭；`websocket_idle_timeout_secs` 仅对确认的 `101` WebSocket 隧道生效，`tunnel_total_timeout_secs` 另作用于不透明 CONNECT，详见下文；不透明 CONNECT 的空闲超时由 `opaque_connect_idle_timeout_secs` 单独控制。
 
 满足以下全部条件才识别为标准 WebSocket 升级，否则沿用普通请求处理并移除 `Connection`/`Upgrade` 等逐跳头：
 
@@ -132,10 +134,10 @@
 启用后，上游请求由代理重新生成 `Connection: Upgrade` 与 `Upgrade: websocket`；`Host` 指向改写后的目标，保留 `Sec-WebSocket-Key`、`Sec-WebSocket-Version`、`Sec-WebSocket-Protocol`、`Sec-WebSocket-Extensions` 等握手头，`rewrite_host.request_headers` 仍可设置/删除非受保护头。代理不解析或改写 WebSocket 帧、掩码、压缩扩展或关闭握手；`permessage-deflate` 等协商后的扩展按原始字节端到端传递。
 
 - 请求头结束后若客户端已经附带后续字节（例如提前发送的帧），在等待上游响应前原样转发给上游；`read_head` 的多余缓冲不会丢失。
-- 上游状态为 `101 Switching Protocols` 时，将响应头（若规则配置 `response_headers`，先按同一受保护头规则编辑）和已经读取到的响应缓冲字节写给客户端，随后客户端与上游之间进行原始字节双向转发，直到任一侧 EOF、出错或（仅当开启 `websocket_idle_timeout_secs > 0`）双向空闲超时。默认 `0` 使用 `copy_bidirectional`；开启时使用不解析帧的原始双向中继。`Connection`、`Upgrade` 与全部 `Sec-WebSocket-*` 握手头列为受保护头，头编辑不能破坏升级语义。
+- 上游状态为 `101 Switching Protocols` 时，将响应头（若规则配置 `response_headers`，先按同一受保护头规则编辑）和已经读取到的响应缓冲字节写给客户端，随后客户端与上游之间进行原始字节双向转发，直到任一侧 EOF、出错或已开启的空闲/总寿命期限到期。`websocket_idle_timeout_secs = 0` 且 `tunnel_total_timeout_secs = 0` 时使用 `copy_bidirectional`；开启任一限制时使用不解析帧的原始双向中继，总寿命从 `101` 写回后进入中继时开始计时，任何活动都不延长。`Connection`、`Upgrade` 与全部 `Sec-WebSocket-*` 握手头列为受保护头，头编辑不能破坏升级语义。
 - 上游返回任何非 101 状态（如 403）时，不进入隧道，按普通的一次性 HTTP 响应把完整结果返回客户端；连接仍按 `Connection: close` 结束。
-- `default_timeout_ms` 仍约束 TCP 连接、TLS 握手与首次读取上游响应；升级为 101 后默认隧道是不受该读超时或 `max_request_body_bytes` 限制的长连接。显式设置 `server.websocket_idle_timeout_secs` 为 `1..=3600` 时，只有双向均无任何原始字节移动达到该秒数才关闭；任一方向的数据（包括任意非帧字节或控制帧）都会重置共享空闲期限，活动中的长连接不按总寿命截断。超时不发送 WebSocket Close 帧、不自动重连；停止代理/退出应用仍会关闭运行时与连接（短 grace period）。隧道期间不解析业务流量，也不写请求/响应内容日志；正常/半关闭完成只记一条 `TrafficRecord`（状态 101、`Forwarded`，字节数包含握手/缓冲与双向隧道字节），空闲超时或中断记 `Failed`/101，错误信息含 `WebSocket 空闲超时`。
-- 不支持 HTTP/2 Extended CONNECT、非 HTTP/1.1 的升级、`h2c` 等其他 Upgrade 协议，也不对 WebSocket 消息做内容过滤、消息大小/速率限制或自动重连。空闲超时仅检查原始字节活动，不解析帧、不识别 ping/pong 或关闭握手；不新增握手审计字段。
+- `default_timeout_ms` 仍约束 TCP 连接、TLS 握手与首次读取上游响应；升级为 101 后默认隧道是不受该读超时或 `max_request_body_bytes` 限制的长连接。显式设置 `server.websocket_idle_timeout_secs` 为 `1..=3600` 时，只有双向均无任何原始字节移动达到该秒数才关闭；任一方向的数据（包括任意非帧字节或控制帧）都会重置共享空闲期限。默认 `server.tunnel_total_timeout_secs = 0` 不按总寿命截断；显式设置为 `1..=86400` 时，即使活动持续也在从 `101` 写回后进入中继起该秒数到期关闭，空闲与总寿命同时开启时先到期者生效。超时不发送 WebSocket Close 帧、不自动重连；停止代理/退出应用仍会关闭运行时与连接（短 grace period）。隧道期间不解析业务流量，也不写请求/响应内容日志；正常/半关闭完成只记一条 `TrafficRecord`（状态 101、`Forwarded`，字节数包含握手/缓冲与双向隧道字节），空闲超时或总寿命到期记 `Failed`/101，错误信息分别含 `WebSocket 空闲超时` / `WebSocket 隧道总寿命超时`，其他中断仍按原失败记录。
+- 不支持 HTTP/2 Extended CONNECT、非 HTTP/1.1 的升级、`h2c` 等其他 Upgrade 协议，也不对 WebSocket 消息做内容过滤、消息大小/速率限制或自动重连。空闲与总寿命期限只检查原始字节活动/墙钟，不解析帧、不识别 ping/pong 或关闭握手；不新增握手审计字段。
 
 ### 客户端 keep-alive（本地响应、定长、chunked 与 close-delimited 重分帧转发响应）
 

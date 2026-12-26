@@ -15,7 +15,9 @@
     "transfer_total_timeout_ms": 300000,
     "max_requests_per_second": 1000,
     "stream_request_body": false,
-    "websocket_idle_timeout_secs": 0
+    "websocket_idle_timeout_secs": 0,
+    "opaque_connect_idle_timeout_secs": 0,
+    "tunnel_total_timeout_secs": 0
   },
   "system_proxy": {
     "auto_enable": true,
