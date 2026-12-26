@@ -652,9 +652,7 @@ impl RuleSet {
     pub fn intercepted_host_patterns(&self) -> Vec<String> {
         let mut patterns = Vec::new();
         for compiled in &self.rules {
-            if compiled.rule.enabled
-                && compiled.rule.action.needs_interception()
-            {
+            if compiled.rule.enabled && compiled.rule.action.needs_interception() {
                 let pattern = normalize_host_pattern(&compiled.rule.host);
                 if !patterns.contains(&pattern) {
                     patterns.push(pattern);
@@ -1081,10 +1079,7 @@ mod tests {
             "/only",
             Action::Pass,
         )];
-        assert_eq!(
-            template.existing_rule(&existing).unwrap().id,
-            "existing"
-        );
+        assert_eq!(template.existing_rule(&existing).unwrap().id, "existing");
         let regex = [sample_rule(
             "regex",
             r"^github\.com$",
