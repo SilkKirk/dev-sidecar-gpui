@@ -3404,9 +3404,7 @@ where
         let read = match reader.read(&mut buffer).await {
             Ok(0) => {
                 if let Err(error) = writer.shutdown().await {
-                    return Err(format!(
-                        "{error_prefix}: 关闭隧道写方向失败: {error}"
-                    ));
+                    return Err(format!("{error_prefix}: 关闭隧道写方向失败: {error}"));
                 }
                 break;
             }
@@ -3544,10 +3542,9 @@ where
     if websocket_upgrade && upstream_status == Some(101) {
         let websocket_idle_timeout = (websocket_idle_timeout_secs > 0)
             .then(|| Duration::from_secs(websocket_idle_timeout_secs));
-        let tunnel_total_timeout = (tunnel_total_timeout_secs > 0)
-            .then(|| Duration::from_secs(tunnel_total_timeout_secs));
-        let copied =
-            if websocket_idle_timeout.is_none() && tunnel_total_timeout.is_none() {
+        let tunnel_total_timeout =
+            (tunnel_total_timeout_secs > 0).then(|| Duration::from_secs(tunnel_total_timeout_secs));
+        let copied = if websocket_idle_timeout.is_none() && tunnel_total_timeout.is_none() {
             tokio::io::copy_bidirectional(stream, upstream)
                 .await
                 .map_err(|error| format!("WebSocket 升级隧道中断: {error}"))
@@ -5400,7 +5397,10 @@ mod tests {
             drop(client);
             drop(upstream);
             let writes = writer.await.unwrap();
-            assert!(writes >= 2, "traffic must be active before expiry: {writes}");
+            assert!(
+                writes >= 2,
+                "traffic must be active before expiry: {writes}"
+            );
         });
     }
 

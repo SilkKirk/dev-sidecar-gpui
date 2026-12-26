@@ -696,10 +696,7 @@ mod tests {
 
     #[test]
     fn opaque_connect_idle_timeout_is_opt_in_bounded_and_legacy_compatible() {
-        assert_eq!(
-            Config::default().server.opaque_connect_idle_timeout_secs,
-            0
-        );
+        assert_eq!(Config::default().server.opaque_connect_idle_timeout_secs, 0);
         let legacy =
             parse_config_text(r#"{"version":1,"server":{"port":31200},"rules":[]}"#).unwrap();
         assert_eq!(legacy.server.opaque_connect_idle_timeout_secs, 0);
