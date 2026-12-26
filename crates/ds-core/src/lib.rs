@@ -5,6 +5,7 @@
 
 pub mod autostart;
 pub mod ca;
+pub mod certutil;
 pub mod config;
 pub mod config_backup;
 pub mod diagnostics;
@@ -29,6 +30,11 @@ pub use autostart::{
     registry as autostart_registry, state as autostart_state,
 };
 pub use ca::{CaPaths, CertificateAuthority, MAX_LEAF_CACHE_ENTRIES};
+pub use certutil::{
+    CERTUTIL_HELPER_TIMEOUT, CERTUTIL_MUTATION_TIMEOUT, CERTUTIL_OUTPUT_LIMIT, CertutilOutput,
+    CertutilRunner, SystemCertutilRunner, certutil_root_contains, certutil_sha1,
+    install_certutil_root, prepare_certutil_removal, remove_certutil_root, verify_certutil_install,
+};
 pub use config::{
     CONFIG_VERSION, Config, ConfigStore, DnsRoutingConfig, LoggingConfig, MAX_CONFIG_RULES,
     ServerConfig, SystemProxyConfig, default_home,
