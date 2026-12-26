@@ -4507,6 +4507,10 @@ impl DevSidecarApp {
                 "写入当前用户的 pip 配置文件（Windows 为 %APPDATA%\\pip\\pip.ini）；只管理 [global] 段的 proxy 与 index-url。",
                 "global.proxy、global.index-url",
             ),
+            Tool::YarnClassic => (
+                "写入用户主目录的 ~/.yarnrc（Yarn 1.x Classic）；仅管理 proxy 与 https-proxy，不适用于 Yarn Berry 的 .yarnrc.yml。",
+                "proxy、https-proxy",
+            ),
         };
         let (state_text, state_fg, state_bg, can_restore, can_apply) = match &status.state {
             ToolchainState::Applied => ("已应用", ACCENT, ACCENT_SOFT, true, true),
@@ -5751,6 +5755,7 @@ fn tool_display_name(tool: Tool) -> &'static str {
         Tool::Git => "Git",
         Tool::Npm => "npm",
         Tool::Pip => "pip",
+        Tool::YarnClassic => "Yarn Classic",
     }
 }
 
@@ -5777,6 +5782,7 @@ fn package_source_presets(tool: Tool) -> &'static [(&'static str, &'static str, 
         Tool::Npm => &NPM_SOURCE_PRESETS,
         Tool::Pip => &PIP_SOURCE_PRESETS,
         Tool::Git => &[],
+        Tool::YarnClassic => &[],
     }
 }
 
