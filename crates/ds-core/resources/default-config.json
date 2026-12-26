@@ -9,6 +9,7 @@
     "max_request_body_bytes": 33554432,
     "max_header_bytes": 65536,
     "max_connections": 512,
+    "max_concurrent_per_target": 32,
     "max_concurrent_stream_uploads": 4,
     "max_concurrent_buffered_request_bodies": 8,
     "transfer_total_timeout_ms": 300000,
