@@ -78,6 +78,7 @@ struct ProxyOptions {
     max_request_body_bytes: usize,
     max_header_bytes: usize,
     max_connections: usize,
+    max_concurrent_per_target: usize,
     max_concurrent_stream_uploads: usize,
     max_concurrent_buffered_request_bodies: usize,
     transfer_total_timeout_ms: u64,
@@ -180,6 +181,90 @@ impl RequestRateLimit {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TargetQuotaKey {
+    protocol: String,
+    host: String,
+    port: u16,
+    sni: Option<String>,
+}
+
+impl TargetQuotaKey {
+    fn connect(host: &str, port: u16) -> Self {
+        Self {
+            protocol: "connect".into(),
+            host: normalize_host(host),
+            port,
+            sni: None,
+        }
+    }
+
+    fn for_http(protocol: &str, host: &str, port: u16, sni_override: Option<&str>) -> Self {
+        let protocol = protocol.to_ascii_lowercase();
+        let host = normalize_host(host);
+        let uses_tls = protocol == "https" || protocol == "wss";
+        let sni = uses_tls.then(|| normalize_host(sni_override.unwrap_or(&host)));
+        Self {
+            protocol,
+            host,
+            port,
+            sni,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct TargetConcurrencyLimit {
+    max_per_target: usize,
+    active: Arc<Mutex<HashMap<TargetQuotaKey, usize>>>,
+}
+
+impl TargetConcurrencyLimit {
+    fn new(max_per_target: usize) -> Self {
+        Self {
+            max_per_target,
+            active: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn try_acquire(&self, key: TargetQuotaKey) -> Option<TargetPermit> {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count = active.entry(key.clone()).or_insert(0);
+        if *count >= self.max_per_target {
+            return None;
+        }
+        *count += 1;
+        Some(TargetPermit {
+            active: self.active.clone(),
+            key,
+        })
+    }
+}
+
+struct TargetPermit {
+    active: Arc<Mutex<HashMap<TargetQuotaKey, usize>>>,
+    key: TargetQuotaKey,
+}
+
+impl Drop for TargetPermit {
+    fn drop(&mut self) {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let remove = active.get_mut(&self.key).is_some_and(|count| {
+            *count = count.saturating_sub(1);
+            *count == 0
+        });
+        if remove {
+            active.remove(&self.key);
+        }
+    }
+}
+
 struct ProxyRuntime {
     rules: Arc<RwLock<Arc<RuleSet>>>,
     stats: Arc<Stats>,
@@ -191,6 +276,7 @@ struct ProxyRuntime {
     stream_upload_limit: Arc<Semaphore>,
     buffered_body_limit: Arc<Semaphore>,
     request_rate: RequestRateLimit,
+    target_limit: TargetConcurrencyLimit,
     dns_router: Arc<DnsRouter>,
 }
 
@@ -240,6 +326,7 @@ impl RunningProxy {
             max_request_body_bytes: config.server.max_request_body_bytes,
             max_header_bytes: config.server.max_header_bytes,
             max_connections: config.server.max_connections,
+            max_concurrent_per_target: config.server.max_concurrent_per_target,
             max_concurrent_stream_uploads: config.server.max_concurrent_stream_uploads,
             max_concurrent_buffered_request_bodies: config
                 .server
@@ -265,6 +352,7 @@ impl RunningProxy {
                 config.server.max_concurrent_buffered_request_bodies,
             )),
             request_rate: RequestRateLimit::new(config.server.max_requests_per_second),
+            target_limit: TargetConcurrencyLimit::new(config.server.max_concurrent_per_target),
             dns_router: dns_router.clone(),
         });
 
@@ -564,6 +652,39 @@ async fn handle_connect(
     }
 
     // No matching rule: keep the connection opaque. This is also the safe mode for HTTPS.
+    let Some(_target_permit) = state
+        .target_limit
+        .try_acquire(TargetQuotaKey::connect(&host, port))
+    else {
+        let message = format!(
+            "目标 {host}:{port} 的并发连接数已达上限（{}），请稍后重试",
+            state.options.max_concurrent_per_target
+        );
+        let timeout_duration = Duration::from_millis(state.options.timeout_ms);
+        let _ = write_simple_response_with_timeout(
+            &mut client,
+            503,
+            "Service Unavailable",
+            &text_headers(),
+            message.as_bytes(),
+            timeout_duration,
+        )
+        .await;
+        record_traffic(
+            &state.stats,
+            "CONNECT",
+            &host,
+            "/",
+            "CONNECT 目标并发限制",
+            Outcome::Failed,
+            None,
+            Some(503),
+            started,
+            message.len() as u64,
+            Some(message),
+        );
+        return Ok(());
+    };
     let timeout_duration = Duration::from_millis(state.options.timeout_ms);
     let mut upstream = match connect_tcp_with_route(&state, &host, port, timeout_duration).await {
         Ok(stream) => stream,
@@ -1633,6 +1754,50 @@ where
     }
 
     let websocket_upgrade = is_websocket_upgrade(head);
+    let quota_protocol = if websocket_upgrade {
+        if target.scheme == "https" {
+            "wss"
+        } else {
+            "ws"
+        }
+    } else {
+        target.scheme.as_str()
+    };
+    let quota_key = TargetQuotaKey::for_http(
+        quota_protocol,
+        &upstream_host,
+        upstream_port,
+        upstream_sni.as_deref(),
+    );
+    let Some(_target_permit) = state.target_limit.try_acquire(quota_key) else {
+        let message = format!(
+            "目标 {upstream_host}:{upstream_port} 的并发连接数已达上限（{}），请稍后重试",
+            state.options.max_concurrent_per_target
+        );
+        let _ = write_simple_response_with_timeout(
+            stream,
+            503,
+            "Service Unavailable",
+            &text_headers(),
+            message.as_bytes(),
+            Duration::from_millis(state.options.timeout_ms),
+        )
+        .await;
+        record_traffic(
+            &state.stats,
+            &method,
+            &target.host,
+            &log_path,
+            "目标并发限制",
+            Outcome::Failed,
+            rule_id,
+            Some(503),
+            started,
+            message.len() as u64,
+            Some(message),
+        );
+        return Ok(());
+    };
     let streaming_plan = if !websocket_upgrade && state.options.stream_request_body {
         // Invalid framing falls back to read_request_body so the existing
         // 400 path validates and reports it before any upstream connection.
@@ -4510,6 +4675,16 @@ mod tests {
         let mut response = Vec::new();
         stream.read_to_end(&mut response).unwrap();
         String::from_utf8_lossy(&response).to_string()
+    }
+
+    fn read_test_response_head(socket: &mut std::net::TcpStream) -> String {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            socket.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        String::from_utf8(head).unwrap()
     }
 
     fn read_chunked_response(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
@@ -9269,6 +9444,457 @@ mod tests {
         assert_eq!(snapshot.total, 3);
         assert_eq!(snapshot.forwarded, 2);
         assert_eq!(snapshot.failed, 1);
+        proxy.stop();
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn target_quota_key_normalizes_and_separates_protocol_host_port_and_sni() {
+        let tls = TargetQuotaKey::for_http("https", "Example.TEST.", 443, None);
+        assert_eq!(
+            tls,
+            TargetQuotaKey::for_http("HTTPS", " example.test ", 443, None)
+        );
+        assert_eq!(tls.protocol, "https");
+        assert_eq!(tls.host, "example.test");
+        assert_eq!(tls.sni.as_deref(), Some("example.test"));
+        assert_ne!(
+            tls,
+            TargetQuotaKey::for_http("https", "example.test", 444, None)
+        );
+        assert_ne!(
+            tls,
+            TargetQuotaKey::for_http("http", "example.test", 443, None)
+        );
+        assert_ne!(
+            tls,
+            TargetQuotaKey::for_http("https", "example.test", 443, Some("Other.TEST."))
+        );
+        assert_eq!(
+            TargetQuotaKey::for_http("https", "example.test", 443, Some("Other.TEST."))
+                .sni
+                .as_deref(),
+            Some("other.test")
+        );
+
+        let plain = TargetQuotaKey::for_http("http", "Example.TEST.", 80, Some("ignored.test"));
+        assert_eq!(plain.sni, None);
+        assert_eq!(
+            plain,
+            TargetQuotaKey::for_http("http", "example.test", 80, None)
+        );
+        assert_eq!(
+            TargetQuotaKey::for_http("ws", "Example.TEST.", 80, Some("ignored.test")).sni,
+            None
+        );
+        assert_eq!(
+            TargetQuotaKey::for_http("wss", "Example.TEST.", 443, None)
+                .sni
+                .as_deref(),
+            Some("example.test")
+        );
+
+        let connect = TargetQuotaKey::connect("Example.TEST.", 443);
+        assert_eq!(
+            connect,
+            TargetQuotaKey {
+                protocol: "connect".into(),
+                host: "example.test".into(),
+                port: 443,
+                sni: None,
+            }
+        );
+        assert_ne!(connect, tls);
+    }
+
+    #[test]
+    fn target_concurrency_limit_rejects_excess_then_releases_after_drop() {
+        let limiter = TargetConcurrencyLimit::new(2);
+        let key = || TargetQuotaKey::for_http("https", "origin.test", 443, None);
+        let other = TargetQuotaKey::for_http("http", "origin.test", 80, None);
+
+        let first = limiter.try_acquire(key()).unwrap();
+        let second = limiter.try_acquire(key()).unwrap();
+        assert!(limiter.try_acquire(key()).is_none());
+        assert_eq!(
+            limiter
+                .active
+                .lock()
+                .unwrap()
+                .get(&key())
+                .copied(),
+            Some(2)
+        );
+
+        let other_permit = limiter.try_acquire(other.clone()).unwrap();
+        assert_eq!(
+            limiter
+                .active
+                .lock()
+                .unwrap()
+                .get(&other)
+                .copied(),
+            Some(1)
+        );
+
+        drop(first);
+        let replacement = limiter.try_acquire(key()).unwrap();
+        assert!(limiter.try_acquire(key()).is_none());
+        assert_eq!(
+            limiter
+                .active
+                .lock()
+                .unwrap()
+                .get(&key())
+                .copied(),
+            Some(2)
+        );
+
+        drop(second);
+        drop(replacement);
+        drop(other_permit);
+        assert!(limiter.active.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn per_target_quota_rejects_excess_http_without_upstream_io_and_recovers() {
+        let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let other = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let other_port = other.local_addr().unwrap().port();
+        let (received_tx, received_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let origin_thread = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (index, body) in ["first", "third"].into_iter().enumerate() {
+                let (mut socket, _) = origin.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(8)))
+                    .unwrap();
+                let request = read_test_origin_head(&mut socket);
+                if index == 0 {
+                    received_tx.send(()).unwrap();
+                    release_rx
+                        .recv_timeout(Duration::from_secs(8))
+                        .expect("first origin response was not released");
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).unwrap();
+                socket.flush().unwrap();
+                requests.push(
+                    request
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string(),
+                );
+            }
+            requests
+        });
+
+        let other_thread = thread::spawn(move || {
+            let (mut socket, _) = other.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let request = read_test_origin_head(&mut socket);
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nother",
+                )
+                .unwrap();
+            socket.flush().unwrap();
+            request
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        });
+
+        let mut config = test_config(vec![
+            rule(
+                "quota-origin",
+                "origin.test",
+                ".*",
+                Action::RewriteHost {
+                    host: "127.0.0.1".into(),
+                    port: Some(origin_port),
+                    sni: None,
+                    insecure: false,
+                    request_headers: BTreeMap::new(),
+                    response_headers: BTreeMap::new(),
+                },
+            ),
+            rule(
+                "quota-other",
+                "other.test",
+                ".*",
+                Action::RewriteHost {
+                    host: "127.0.0.1".into(),
+                    port: Some(other_port),
+                    sni: None,
+                    insecure: false,
+                    request_headers: BTreeMap::new(),
+                    response_headers: BTreeMap::new(),
+                },
+            ),
+        ]);
+        config.server.max_concurrent_per_target = 1;
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        let proxy_addr = proxy.local_addr();
+
+        let mut first = std::net::TcpStream::connect(proxy_addr).unwrap();
+        first
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        first
+            .write_all(
+                b"GET http://origin.test/first HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        first.flush().unwrap();
+        received_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first request did not reach the origin and hold the target permit");
+
+        let other_response = raw_http(
+            proxy_addr,
+            "GET http://other.test/other HTTP/1.1\r\nHost: other.test\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            other_response.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{other_response}"
+        );
+        assert!(other_response.ends_with("\r\n\r\nother"), "{other_response}");
+
+        let excess_response = raw_http(
+            proxy_addr,
+            "GET http://origin.test/excess HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            excess_response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+            "{excess_response}"
+        );
+        let expected_limit = format!(
+            "目标 127.0.0.1:{origin_port} 的并发连接数已达上限（1），请稍后重试"
+        );
+        assert!(
+            excess_response.contains(&expected_limit),
+            "{excess_response}"
+        );
+        let mut rejected_attempts = 1usize;
+
+        release_tx.send(()).unwrap();
+        let mut first_response = Vec::new();
+        first.read_to_end(&mut first_response).unwrap();
+        let first_response = String::from_utf8(first_response).unwrap();
+        assert!(
+            first_response.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{first_response}"
+        );
+        assert!(
+            first_response.ends_with("\r\n\r\nfirst"),
+            "{first_response}"
+        );
+
+        let recovery_deadline = Instant::now() + Duration::from_secs(5);
+        let third_response = loop {
+            let response = raw_http(
+                proxy_addr,
+                "GET http://origin.test/third HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n",
+            );
+            if response.starts_with("HTTP/1.1 200 OK\r\n") {
+                break response;
+            }
+            assert!(
+                response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+                "{response}"
+            );
+            rejected_attempts += 1;
+            assert!(
+                Instant::now() < recovery_deadline,
+                "third request did not recover after the first exchange released: {response}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            third_response.ends_with("\r\n\r\nthird"),
+            "{third_response}"
+        );
+
+        assert_eq!(
+            origin_thread.join().unwrap(),
+            vec![
+                "GET /first HTTP/1.1".to_string(),
+                "GET /third HTTP/1.1".to_string(),
+            ]
+        );
+        assert_eq!(
+            other_thread.join().unwrap(),
+            "GET /other HTTP/1.1".to_string()
+        );
+
+        let expected_total = 3 + rejected_attempts;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < expected_total && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, expected_total);
+        assert_eq!(snapshot.forwarded, 3);
+        assert_eq!(snapshot.failed, rejected_attempts);
+        proxy.stop();
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn connect_per_target_quota_rejects_excess_until_tunnel_closes() {
+        let upstream = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let (first_ready_tx, first_ready_rx) = std::sync::mpsc::channel();
+        let upstream_thread = thread::spawn(move || {
+            let (mut first, _) = upstream.accept().unwrap();
+            first
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            first
+                .set_write_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            first_ready_tx.send(()).unwrap();
+            let mut ping = [0u8; 4];
+            first.read_exact(&mut ping).unwrap();
+            assert_eq!(&ping, b"ping");
+            first.write_all(b"pong").unwrap();
+            first.flush().unwrap();
+            let mut eof = [0u8; 1];
+            assert_eq!(first.read(&mut eof).unwrap(), 0);
+            drop(first);
+
+            let (mut second, _) = upstream.accept().unwrap();
+            second
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            second
+                .set_write_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let mut next = [0u8; 4];
+            second.read_exact(&mut next).unwrap();
+            assert_eq!(&next, b"next");
+            second.write_all(b"done").unwrap();
+            second.flush().unwrap();
+            assert_eq!(second.read(&mut eof).unwrap(), 0);
+        });
+
+        let mut config = test_config(vec![]);
+        config.server.max_concurrent_per_target = 1;
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        let proxy_addr = proxy.local_addr();
+        let connect_request = format!(
+            "CONNECT 127.0.0.1:{upstream_port} HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\n\r\n"
+        );
+
+        let mut first = std::net::TcpStream::connect(proxy_addr).unwrap();
+        first
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        first
+            .set_write_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        first.write_all(connect_request.as_bytes()).unwrap();
+        first.flush().unwrap();
+        let first_head = read_test_response_head(&mut first);
+        assert!(
+            first_head.starts_with("HTTP/1.1 200 Connection Established\r\n"),
+            "{first_head}"
+        );
+        first_ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first CONNECT did not reach the upstream listener");
+        first.write_all(b"ping").unwrap();
+        first.flush().unwrap();
+        let mut pong = [0u8; 4];
+        first.read_exact(&mut pong).unwrap();
+        assert_eq!(&pong, b"pong");
+
+        let mut excess = std::net::TcpStream::connect(proxy_addr).unwrap();
+        excess
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        excess.write_all(connect_request.as_bytes()).unwrap();
+        excess.flush().unwrap();
+        let mut excess_response = Vec::new();
+        excess.read_to_end(&mut excess_response).unwrap();
+        let excess_response = String::from_utf8(excess_response).unwrap();
+        assert!(
+            excess_response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+            "{excess_response}"
+        );
+        let expected_limit = format!(
+            "目标 127.0.0.1:{upstream_port} 的并发连接数已达上限（1），请稍后重试"
+        );
+        assert!(
+            excess_response.contains(&expected_limit),
+            "{excess_response}"
+        );
+        let mut rejected_attempts = 1usize;
+
+        let _ = first.shutdown(std::net::Shutdown::Both);
+        drop(first);
+
+        let recovery_deadline = Instant::now() + Duration::from_secs(5);
+        let mut third = loop {
+            let mut candidate = std::net::TcpStream::connect(proxy_addr).unwrap();
+            candidate
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            candidate
+                .set_write_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            candidate.write_all(connect_request.as_bytes()).unwrap();
+            candidate.flush().unwrap();
+            let head = read_test_response_head(&mut candidate);
+            if head.starts_with("HTTP/1.1 200 Connection Established\r\n") {
+                break candidate;
+            }
+            assert!(
+                head.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+                "{head}"
+            );
+            let mut rest = Vec::new();
+            candidate.read_to_end(&mut rest).unwrap();
+            rejected_attempts += 1;
+            assert!(
+                Instant::now() < recovery_deadline,
+                "third CONNECT did not recover after the first tunnel closed: {head}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        };
+        third.write_all(b"next").unwrap();
+        third.flush().unwrap();
+        let mut done = [0u8; 4];
+        third.read_exact(&mut done).unwrap();
+        assert_eq!(&done, b"done");
+        let _ = third.shutdown(std::net::Shutdown::Both);
+        drop(third);
+        upstream_thread.join().unwrap();
+
+        let expected_total = 2 + rejected_attempts;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < expected_total && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, expected_total);
+        assert_eq!(snapshot.forwarded, 2);
+        assert_eq!(snapshot.failed, rejected_attempts);
         proxy.stop();
         let _ = fs::remove_dir_all(home);
     }
