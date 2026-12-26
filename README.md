@@ -39,7 +39,7 @@
 - **静态 PAC 预览（只读）**：代理规则页可从当前启用规则生成静态 PAC JavaScript 文本并复制。PAC 按启用规则（含 `pass`）的精确 host 或 `*`/`?` 通配做 host 级保守匹配，忽略 path 粒度（可能多路由但不会漏路由）；命中返回单个 `PROXY`、未命中 `DIRECT`，无启用规则时全部 `DIRECT`；任一启用 host 为正则/无法安全转换时整个 PAC 回退为全部走 `PROXY` 并列出规则 ID。只写剪贴板，不写 Windows `AutoConfigURL`/注册表/文件、不执行脚本；系统 PAC 写入与 Overwall 未实现。
 - **系统代理**：Windows 当前用户 Internet Settings 设置/关闭与 WinINet 刷新；macOS（`networksetup` 对已启用网络服务）与 Linux GNOME（`gsettings` 当前用户手动代理）命令后端已加入，但尚未目标平台实机验证。状态读取/解析失败会显示为“状态未知”，不会被当作“未开启”；归属判断、启用失败后的归属保留和恢复流程都不会用未知状态覆盖当前代理。Windows 修改前会持久化 endpoint 与 `ProxyEnable`/`ProxyServer`/`ProxyOverride` 原值快照及预期应用后字段（v3 `applied`），正常关闭且系统仍指向本应用 endpoint、完整受管字段未变时恢复原值；中途失败尝试恢复，外部修改任一字段则拒绝覆盖并保留快照。Linux GNOME 在应用前读取并保存 `mode`、HTTP/HTTPS host/port 与 `ignore-hosts` 六个原字段及预期应用后字段，正常关闭且端点与全部字段匹配时恢复原值（mode 最后写）；`status()` 对非 manual 模式也返回完整六字段观察，但顶层 `enabled=false`，不作为已启用归属自动恢复；外部仅改 HTTPS 或绕过列表也会拒绝覆盖，旧 v2 记录仍按端点兼容而无法发现未观察字段，部分失败不保证自动回滚。旧 v1 记录仍走端点回退或仅恢复直连；macOS v3 记录逐启用服务的 HTTP/HTTPS 启用状态、端点与 bypass 快照及预期应用后字段，完整字段匹配时恢复原状态，忽略 `*` 禁用服务、服务列表变化时拒绝覆盖并保留记录，空 bypass 以 `Empty` 清除，启用认证的代理拒绝自动捕获/恢复，无快照旧记录仍只关闭直连。Windows/GNOME/macOS 后端尚未目标平台实机验证。启动时只在系统当前仍指向记录 endpoint 时提示并允许恢复遗留设置，不覆盖用户之后的代理选择。命令后端为真实 `networksetup`/`gsettings` 子进程设置 stdin 空、独立排空并截留有界输出，单条命令 15 秒超时会终止并回收直接子进程、报错返回；不承诺清理继承管道的后代进程，调用仍同步，尚未在目标平台实机验证。
 - **流量可观测性**：累计计数、最近 300 条请求、耗时/状态/字节数；`logs/traffic.jsonl` 持久化日志，不记录查询串、请求头和请求体。
-- **开发工具代理配置**：在“开发工具”页显式把 Git、npm、pip、Yarn Classic 的用户级配置指向本地代理；保存原文快照，可手动恢复，停止代理或退出应用时只自动清除本地代理键。不关闭 TLS 校验，不写环境变量；包源切换是另一组显式按钮（见下条）。快照的读-检查-写事务使用跨进程 `.operations.lock` 串行，并通过共享私有写入器提交：同目录唯一临时文件、Unix 从创建起 0600、Windows 受保护 DACL 仅保留当前对象所有者与 LocalSystem、同步后原子替换、失败保留旧版。系统代理归属、CA 成对材料、应用配置及 `.bak` 也使用同一写入语义；完整快照仍可能含原代理凭据或自定义源，不能分享整个数据目录。W10 起每次工具配置写入先保存私有原子待完成意图，再经同目录临时文件原子替换目标并提交/清理快照；启动或首次操作前自动恢复遗留事务，目标既非预期新内容也非操作前内容时保留证据并报告外部冲突，不覆盖外部修改。
+- **开发工具代理配置**：在“开发工具”页显式把 Git、npm、pip、Yarn Classic、Yarn Berry 的用户级配置指向本地代理；保存原文快照，可手动恢复，停止代理或退出应用时只自动清除本地代理键。不关闭 TLS 校验，不写环境变量；包源切换是另一组显式按钮（见下条）。快照的读-检查-写事务使用跨进程 `.operations.lock` 串行，并通过共享私有写入器提交：同目录唯一临时文件、Unix 从创建起 0600、Windows 受保护 DACL 仅保留当前对象所有者与 LocalSystem、同步后原子替换、失败保留旧版。系统代理归属、CA 成对材料、应用配置及 `.bak` 也使用同一写入语义；完整快照仍可能含原代理凭据或自定义源，不能分享整个数据目录。W10 起每次工具配置写入先保存私有原子待完成意图，再经同目录临时文件原子替换目标并提交/清理快照；启动或首次操作前自动恢复遗留事务，目标既非预期新内容也非操作前内容时保留证据并报告外部冲突，不覆盖外部修改。
 - **npm / pip 包源预设**：在“开发工具”页为 npm 选择官方 registry 或 npmmirror 镜像，为 pip 选择官方 PyPI 或清华镜像；只接受 HTTPS，显式点击切换。包源作为显式持久设置，停止代理或退出应用后仍保留，直到点击“恢复应用前配置”才与代理快照一起整体还原。卡片还只读显示当前文件中的包源（即使不是本应用应用），并隐藏其中内嵌凭据、查询串和片段。不写环境变量或工具信任库。
 - **GitHub 分层网络诊断**：在“网络诊断”页按需检查系统 DNS、DoH A 记录、候选 IP 的 TCP 连接延迟、TLS 握手与 HTTP 响应；只读、固定目标、不自动改 DNS 或路由，也不写入流量日志。
 - **自动 DNS 优选与用户态上游路由（opt-in）**：在“网络诊断”页对固定 GitHub 白名单目标做 DoH/系统 DNS 候选测速，逐候选检查可信 TLS 与最小 HTTP `HEAD /` 响应（排除能握手但不回包的 IP）；只有用户显式开启并点击“应用最快 IP”后，代理才对未改写的主站/资源目标使用已通过双重校验的 IP，保留原 Host/SNI 与证书校验，失败时淘汰并回退系统 DNS。默认关闭，不改系统 DNS/hosts；自动刷新默认关闭，仅在显式开启且代理运行时按有界间隔刷新，已手动应用过的目标被淘汰或撤下后，后续刷新找到校验通过的候选会自动恢复；从未点击过的目标不会被自动应用。
@@ -61,7 +61,7 @@
 - **流量日志**：按时间倒序展示方法、主机、路径、动作、状态码、耗时和流量，可清空列表或打开日志目录；JSONL 按默认 16 MiB/保留 4 份自动轮转，新日志文件与 `traffic.jsonl.lock` 锁文件使用私有权限，写入或轮转异常时显示累计失败次数与可操作警告。协作的多个应用实例共用同一目录时，归档清理/轮转/追加/flush 由同一私有 OS 文件锁串行（最多等待 500 ms，失败进入健康告警，不阻塞代理）；各实例 `seq` 独立，外部工具绕过锁或删锁不在保证内。
 - **证书中心**：根证书状态与指纹、证书/私钥路径、安装/重新生成/打开目录，以及“可能被解密的 HTTPS 主机模式”列表。
 - **系统与设置**：系统代理状态与设置/恢复按钮，监听端口步进器，HTTPS 解密、上游证书校验、自动系统代理开关，绕过列表。
-- **开发工具**：Git、npm、pip、Yarn Classic 的本地代理应用/恢复按钮，npm / pip 包源预设切换按钮，工具级状态、受管配置路径与外部修改冲突提示。
+- **开发工具**：Git、npm、pip、Yarn Classic、Yarn Berry 的本地代理应用/恢复按钮，npm / pip 包源预设切换按钮，工具级状态、受管配置路径与外部修改冲突提示。
 - **网络诊断**：GitHub 连通性一键分层探测，展示系统 DNS、DoH、TCP 候选 IP 延迟、TLS 与 HTTP 的状态、耗时和详情。
 - **关于与迁移**：项目来源、实现范围、未迁移项、许可证与仓库链接。
 
@@ -82,7 +82,7 @@
 │  ca      ── rcgen 根/叶证书  │
 │  stats   ── 内存环形缓冲+JSONL│
 │  system_proxy ── Windows 注册表│
-│  toolchain ── Git/npm/pip/Yarn Classic 用户配置│
+│  toolchain ── Git/npm/pip/Yarn 用户配置│
 │  diagnostics ─ GitHub 分层只读探测│
 └──────────────┬───────────────┘
                │ 127.0.0.1:31181
@@ -126,7 +126,7 @@
 
 1. 打开 **证书中心**，点击 **安装到当前用户**，在 Windows 弹出的证书向导中确认，然后重启浏览器。
 2. 回到 **总览** 点击 **启动代理**。默认 `system_proxy.auto_enable = true`，启动成功后会尝试把当前用户系统代理设为 `127.0.0.1:31181`。
-3. 如需让 Git、npm、pip 或 Yarn Classic 经本地代理访问网络，打开 **开发工具** 页，在代理运行中按需点击 **应用本地代理**；停止或退出时尝试恢复。需要切换 npm / pip 下载源时，在同一页显式点击包源预设。详见[开发工具代理与包源配置](#开发工具代理与包源配置)。
+3. 如需让 Git、npm、pip、Yarn Classic 或 Yarn Berry 经本地代理访问网络，打开 **开发工具** 页，在代理运行中按需点击 **应用本地代理**；停止或退出时尝试恢复。需要切换 npm / pip 下载源时，在同一页显式点击包源预设。详见[开发工具代理与包源配置](#开发工具代理与包源配置)。
 4. 访问 GitHub Release 下载地址，命中规则的请求会在 **流量日志** 中显示为“重定向镜像”；其他 HTTPS 主机只显示为 `CONNECT 隧道`。
 5. 不用时点击 **停止代理**；应用也会在退出时尝试恢复系统代理和已应用的工具配置。若异常退出导致无法上网，请在 Windows 设置中关闭手动代理，或重新打开应用点击 **恢复直连** 并检查 **开发工具** 页。
 
@@ -183,7 +183,7 @@
 
 ### 开发工具代理配置
 
-启动代理后，在**开发工具**页可分别把 Git（`http.proxy`、`https.proxy`）、npm（`proxy`、`https-proxy`）、pip（`[global] proxy`）或 Yarn 1.x Classic（`~/.yarnrc` 的 `proxy`、`https-proxy`）的默认用户级配置指向 `http://127.0.0.1:<端口>`。Yarn Classic 使用独立的 `key "value"` 语法，仅管理代理，不适用于 Yarn Berry `.yarnrc.yml`，也不支持包源或环境变量片段。同一页还可为 npm 显式选择官方 registry 或 npmmirror 镜像，为 pip 选择官方 PyPI 或清华镜像；包源只接受 HTTPS，不需要本地代理已启动，也不写环境变量。代理和包源共用 `toolchain/` 中的第一份原文快照，可任意顺序更新。停止代理或退出应用只清除本应用写入且未被外部修改的本地代理键，显式应用的包源会继续保留；点击“恢复应用前配置”才把整个文件还原到第一次操作前。如果应用后手工改过受管文件，自动清理和手动恢复都会拒绝覆盖并提示检查。该功能不会关闭 `sslVerify` / `strict-ssl`，不会自动安装根证书；第三方镜像的可用性与隐私策略需自行评估。npm/pip 工具卡片还可预览并复制当前包源（或官方默认/已识别的内置预设）对应的 PowerShell、cmd 与 POSIX shell 临时环境片段，只设置当前 shell 的 `NPM_CONFIG_REGISTRY` 或 `PIP_INDEX_URL`；应用只写剪贴板，不执行片段、不落盘、不修改用户/系统环境变量或注册表。路径、冲突处理和限制见[配置参考](docs/CONFIGURATION.md#开发工具代理与包源配置)。
+启动代理后，在**开发工具**页可分别把 Git（`http.proxy`、`https.proxy`）、npm（`proxy`、`https-proxy`）、pip（`[global] proxy`）、Yarn 1.x Classic（`~/.yarnrc` 的 `proxy`、`https-proxy`）或 Yarn 2+ Berry（`~/.yarnrc.yml` 顶层 `httpProxy`、`httpsProxy`）的默认用户级配置指向 `http://127.0.0.1:<端口>`。Yarn Classic 使用独立的 `key "value"` 语法；Yarn Berry 使用顶层 YAML 映射并保留嵌套设置/注释，只修改用户主目录文件，项目级 `.yarnrc.yml` 可能覆盖该设置。两种 Yarn 当前仅管理代理，不支持包源或环境变量片段。同一页还可为 npm 显式选择官方 registry 或 npmmirror 镜像，为 pip 选择官方 PyPI 或清华镜像；包源只接受 HTTPS，不需要本地代理已启动，也不写环境变量。代理和包源共用 `toolchain/` 中的第一份原文快照，可任意顺序更新。停止代理或退出应用只清除本应用写入且未被外部修改的本地代理键，显式应用的包源会继续保留；点击“恢复应用前配置”才把整个文件还原到第一次操作前。如果应用后手工改过受管文件，自动清理和手动恢复都会拒绝覆盖并提示检查。该功能不会关闭 `sslVerify` / `strict-ssl`，不会自动安装根证书；第三方镜像的可用性与隐私策略需自行评估。npm/pip 工具卡片还可预览并复制当前包源（或官方默认/已识别的内置预设）对应的 PowerShell、cmd 与 POSIX shell 临时环境片段，只设置当前 shell 的 `NPM_CONFIG_REGISTRY` 或 `PIP_INDEX_URL`；应用只写剪贴板，不执行片段、不落盘、不修改用户/系统环境变量或注册表。路径、冲突处理和限制见[配置参考](docs/CONFIGURATION.md#开发工具代理与包源配置)。
 
 ### GitHub 连通性诊断
 
@@ -251,11 +251,11 @@ GPUI 依赖通过 crates.io 的 `gpui = "0.3.0"` 与 `gpui_platform = "0.3.0"` �
 - 统计计数与 JSONL 落盘；
 - 通过真实本地监听端口验证 HTTP 重定向、Mock、上游主机改写和流量记录；
 - 系统代理：Windows HKCU/WinINet，归属记录含原代理值快照并做 fake 后端恢复测试，但真实注册表恢复仍待用户实机验证；Linux GNOME 原六字段捕获/恢复同样只有 fake runner 测试，目标平台实机未验证；macOS/Linux 命令后端在 Windows/Ubuntu 上用 fake runner 验证参数构造、解析与错误传播；macOS 逐服务原值捕获/恢复覆盖 HTTP/HTTPS 启用状态、端点、bypass 与冲突拒绝，但目标平台实机恢复仍未验证；其他 Unix 返回可操作错误。
-- 开发工具配置：npm/pip 保留其他键与换行并精确恢复、缺失 pip 文件创建后删除、Yarn Classic `.yarnrc` 保留注释/其他键与换行并拒绝包源/外部修改后恢复/清理、目标写入后崩溃恢复、重复应用更新端口、外部修改冲突不覆盖、非法代理地址拒绝、损坏快照报告、Git 临时配置往返；所有测试使用临时路径，不读写真实用户工具配置。
+- 开发工具配置：npm/pip 保留其他键与换行并精确恢复、缺失 pip 文件创建后删除、Yarn Classic `.yarnrc` 与 Yarn Berry `.yarnrc.yml` 分别按 Classic/YAML 规则保留注释/无关配置/嵌套设置/换行并拒绝包源/外部修改后恢复/清理、目标写入后崩溃恢复、重复应用更新端口、外部修改冲突不覆盖、非法代理地址拒绝、损坏快照报告、Git 临时配置往返；所有测试使用临时路径，不读写真实用户工具配置。
 - 网络诊断：DoH JSON 正常/错误/空答案解析、解析器地区优先/国际回退顺序、候选 IP 去重与 IPv4 优先、TCP 成功探测和最快候选汇总、HTTP `Content-Length` 与 chunked 读取及截断检测、HEAD 仅读响应头、报告可达性判定；测试使用内存流和本地回环监听，不访问外部网络。
 - chunked 请求体：碎片化分块与扩展/trailers 解码、超限/非法长度/缺 CRLF/提前 EOF 拒绝、TE+Content-Length 冲突与未知编码拒绝、`Expect: 100-continue` 中间响应；通过真实本地 HTTP 上游验证正文解码、`Content-Length: 9` 重写、移除 `Transfer-Encoding`/`Expect` 与转发统计。
 - `rewrite_host` 头改写：旧配置默认空编辑与显示详情、请求/响应头设置与删除、受保护帧/逐跳头拒绝、非法头名/头值注入/大小写重复拒绝；真实本地上游验证客户端请求头在到达上游前被覆盖/新增/删除，响应头对客户端生效且正文与 `Content-Length` 保持完整。
-- npm / pip 包源与代理独立清理：仓库未跟踪文件应用包源、与代理任意先后组合且恢复首次原文、重复切换仅保留一个目标键、旧 v1 代理快照兼容迁移、非法/HTTP/内嵌凭据/查询串/换行 URL 拒绝、Git 与 Yarn Classic 不支持包源；停止/退出调用的 `clear_proxy` 在无包源时还原原文，在组合状态只移除本地代理键并保留显式包源与原文快照，后续全量恢复仍还原首次原文，外部修改时拒绝清理，仅包源状态重复清理无操作；所有测试只写临时配置。
+- npm / pip 包源与代理独立清理：仓库未跟踪文件应用包源、与代理任意先后组合且恢复首次原文、重复切换仅保留一个目标键、旧 v1 代理快照兼容迁移、非法/HTTP/内嵌凭据/查询串/换行 URL 拒绝、Git、Yarn Classic 与 Yarn Berry 不支持包源；停止/退出调用的 `clear_proxy` 在无包源时还原原文，在组合状态只移除本地代理键并保留显式包源与原文快照，后续全量恢复仍还原首次原文，外部修改时拒绝清理，仅包源状态重复清理无操作；所有测试只写临时配置。
 - 当前包源只读观察：已有 npm `.npmrc` registry（带引号/空格）与 pip `[global]` 的 `index-url`/`index_url` 可在未应用状态读取，观察过程不改文件；内嵌用户名/密码、查询串、片段被替换为脱敏提示，非 HTTP(S) 或无法解析的环境变量占位值不展示，Git 不展示；应用/切换/清除代理/全量恢复后 observed_source 同步反映实际值，并保留原文中的自定义源。
 - WebSocket 升级：仅识别无请求体帧的标准 GET 握手（Connection token、唯一 Upgrade: websocket）；真实本地 HTTP 上游完成 101 握手与双向帧回显，验证初始缓冲字节不丢失、后续双向数据、受控 `Connection: Upgrade`/`Upgrade: websocket`、Sec-WebSocket-* 保留、统计 status=101；非 101（403）按普通响应返回且不进入隧道。
 - 本地响应 keep-alive：仅 HTTP/1.1 无请求体/Upgrade 且未要求关闭的顺序 GET 符合复用条件；真实本地客户端在同一 TCP 连接上先收到 Mock 200，再发送 Redirect 请求收到 302，两条记录分别计数；HTTP/1.0、非 GET、Content-Length/Transfer-Encoding/Expect/Upgrade、Connection/Proxy-Connection close 与已缓冲额外字节均拒绝复用。
@@ -360,6 +360,8 @@ CI 日志是测试结果的权威来源。
 - **2026-12-26 · W04 GNOME 非 manual 模式完整观察（v0.7.1 后 main，未发布，PR #89）**：分支提交 `87e8aa86c99147adfb7033982e2cfb7327420901` 的 GitHub Actions run [`51932236809`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51932236809) **全绿**：Windows fmt/clippy/test（`ds-core` **288 passed / 0 failed**，新增 1 项；其他目标 0 项）、release 构建、PE GUI 子系统/图标/版本校验及上传成功；Ubuntu portable core **290 passed / 0 failed**（新增 1 项）。GNOME `status()` 在 `mode=manual`、`none`、`auto` 下均读取并校验 `mode`、HTTP/HTTPS `host`/`port` 与 `ignore-hosts` 六个字段并返回完整 `observed`；仅 manual 时顶层 `enabled=true` 并显示端点，非 manual 保持 `enabled=false`/`server=None`，不会被误判为本应用已启用归属。移除未用 `supported_status`；更新既有状态测试并新增 1 项覆盖 none/auto 完整观察、禁用投影与非 manual 畸形 HTTPS 端口报错。`formatted-source`（`17906400881`）与本地源码 0 差异，`cargo-lock`（`17906057732`）与仓库一致；下载 Windows 可执行产物静态核验：`19,548,160` 字节、PE 魔数 `4D 5A`、SHA-256 `AF88E36878C3A0E05371E732EB382A345C0B75983D20846EE2D8EDB9232B2C85`，未在本机运行。真实 GNOME `gsettings` 非 manual 读取/权限/输出与 GUI 提示仍待用户实机确认；持久补偿/逐项事务回滚、命令异步取消/共享预算仍未实现。
 
 - **2026-12-26 · W11 增量：Yarn Classic 用户级代理配置（v0.7.1 后 main，未发布，PR #90）**：分支提交 `64c16a54c24e7954ab8fedd71782da6f8d1e576c` 的 GitHub Actions run [`51934157921`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51934157921) **全绿**：Windows fmt/clippy/test（`ds-core` **291 passed / 0 failed**，新增 3 项；其他目标 0 项）、release 构建、PE GUI 子系统/图标/版本校验及上传成功；Ubuntu portable core **293 passed / 0 failed**（新增 3 项）。新增 `Tool::YarnClassic` 与 `~/.yarnrc` 管理，只按 Yarn 1.x Classic 的 `key "value"` 语法规整 `proxy`/`https-proxy`，保留注释/其他配置/换行与重复键处理，复用私有快照、意图、跨进程锁、外部修改拒绝与崩溃恢复；当前仅管理代理，拒绝包源/环境变量片段、`observed_source=None`，不适用于 Berry `.yarnrc.yml`。UI 增加 Yarn Classic 工具卡片；测试覆盖原文往返、外部修改与目标写入后崩溃恢复/clear。`formatted-source`（`17907245315`）仅 `toolchain.rs` 有 rustfmt 差异并已回写，`cargo-lock`（`17906781991`）与仓库一致；下载 Windows 可执行产物静态核验：`19,607,040` 字节、PE 魔数 `4D 5A`、SHA-256 `FAD014CAA74FC18193A6E57ED5E7872876AF0B95107A4092B889E22248A04E34`，未在本机运行。真实 Yarn 1.x CLI/配置生效与 GUI/权限未实机验证；Yarn Berry、Yarn 包源、更多预设与 Git no-proxy 仍未实现。
+
+- **2026-12-26 · W11 增量：Yarn Berry 用户级代理配置（v0.7.1 后 main，未发布，PR #91）**：分支提交 `4d909209fb4f7c6c5b5949f95dff09b376682769` 的 GitHub Actions run [`51936326267`](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/51936326267) **全绿**：Windows fmt/clippy/test（`ds-core` **294 passed / 0 failed**，新增 3 项；其他目标 0 项）、release 构建、PE GUI 子系统/图标/版本校验及上传成功；Ubuntu portable core **296 passed / 0 failed**（新增 3 项）。新增 `Tool::YarnBerry` 与用户主目录 `~/.yarnrc.yml` 管理，只对顶层零缩进 `httpProxy`/`httpsProxy`（含带引号键）按 `key: "value"` 规整，保留嵌套 `networkSettings`、注释、其他 YAML 行与换行，复用私有快照/意图/跨进程锁/冲突拒绝/崩溃恢复。当前仅管理代理，拒绝包源/环境变量片段且 `observed_source=None`；不改项目级 `.yarnrc.yml`，项目或更近层配置可能覆盖用户级设置。UI 增加 Yarn Berry 卡片；3 项测试覆盖 YAML 保留与精确恢复、外部修改/包源拒绝、目标写入后崩溃恢复与 clear 还原。`formatted-source`（`17907586544`）仅 `toolchain.rs` 有 rustfmt 差异并已回写，`cargo-lock`（`17907407907`）与仓库一致；下载 Windows 可执行产物静态核验：`19,610,624` 字节、PE 魔数 `4D 5A`、SHA-256 `D2B0B14F42DE2905DDF386B51D20875BEAD831C1AAB94F09E06046A33382B03E`，未在本机运行。真实 Yarn Berry CLI、项目级 rc 覆盖与 GUI/权限未实机验证；Yarn 包源、更多 npm/pip 预设与 Git no-proxy 仍未实现。
 
 ## 许可证与致谢
 
