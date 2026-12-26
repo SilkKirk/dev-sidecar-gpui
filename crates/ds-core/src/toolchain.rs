@@ -398,10 +398,7 @@ impl ToolchainManager {
     /// This shares the original snapshot with proxy settings: applying one never removes
     /// the other, and `restore` returns the whole file to its pre-application content.
     pub fn set_package_source(&self, tool: Tool, source_url: &str) -> Result<()> {
-        if matches!(
-            tool,
-            Tool::Git | Tool::YarnClassic | Tool::YarnBerry
-        ) {
+        if matches!(tool, Tool::Git | Tool::YarnClassic | Tool::YarnBerry) {
             bail!("{} 集成当前仅管理本地代理，不支持切换包源", tool.key());
         }
         let source_url = normalize_package_source_url(source_url)?;
@@ -1459,15 +1456,13 @@ fn set_yarn_berry_values(original: &str, entries: &[(&str, &str)]) -> String {
     for line in original.split_inclusive('\n') {
         let (content, ending) = split_line_ending(line);
         let trimmed = content.trim_start();
-        let managed = if trimmed.is_empty()
-            || trimmed.starts_with('#')
-            || trimmed.len() != content.len()
-        {
-            None
-        } else {
-            yaml_top_level_key(content)
-                .and_then(|key| entries.iter().position(|(candidate, _)| *candidate == key))
-        };
+        let managed =
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.len() != content.len() {
+                None
+            } else {
+                yaml_top_level_key(content)
+                    .and_then(|key| entries.iter().position(|(candidate, _)| *candidate == key))
+            };
         if let Some(index) = managed {
             // Berry uses top-level YAML mappings. Keep one canonical entry and
             // replace only the matched top-level line, leaving nested settings
@@ -1918,9 +1913,7 @@ mod tests {
         manager.apply(Tool::YarnBerry, proxy).unwrap();
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            format!(
-                "{original}httpProxy: \"{proxy}\"\nhttpsProxy: \"{proxy}\"\n"
-            )
+            format!("{original}httpProxy: \"{proxy}\"\nhttpsProxy: \"{proxy}\"\n")
         );
         assert_eq!(manager.inspect(Tool::YarnBerry).observed_source, None);
         assert!(
