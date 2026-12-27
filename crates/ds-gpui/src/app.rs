@@ -215,6 +215,73 @@ enum SystemProxyCompletion {
 /// Queue of completed background system-proxy work polled by the UI tick.
 type SystemProxySlot = Arc<Mutex<Vec<SystemProxyCompletion>>>;
 
+/// Outcome of a finished background dev-toolchain configuration action.
+#[derive(Debug, Clone)]
+enum ToolchainCompletion {
+    Proxy {
+        id: u64,
+        tool: Tool,
+        proxy_url: String,
+        git_no_proxy_count: usize,
+        result: std::result::Result<(), String>,
+        statuses: Vec<ToolchainStatus>,
+    },
+    PackageSource {
+        id: u64,
+        tool: Tool,
+        source_url: &'static str,
+        label: &'static str,
+        result: std::result::Result<(), String>,
+        statuses: Vec<ToolchainStatus>,
+    },
+    Restore {
+        id: u64,
+        tool: Tool,
+        result: std::result::Result<(), String>,
+        statuses: Vec<ToolchainStatus>,
+    },
+}
+
+type ToolchainSlot = Arc<Mutex<Vec<ToolchainCompletion>>>;
+
+/// Pure bookkeeping for background toolchain actions: at most one may be in
+/// flight, and results for unknown or finished ids are stale.
+#[derive(Debug, Default)]
+struct ToolchainUi {
+    next_action_id: u64,
+    active_action: Option<u64>,
+}
+
+impl ToolchainUi {
+    fn is_action_running(&self) -> bool {
+        self.active_action.is_some()
+    }
+
+    fn try_start_action(&mut self) -> Option<u64> {
+        if self.active_action.is_some() {
+            return None;
+        }
+        self.next_action_id = self.next_action_id.wrapping_add(1);
+        self.active_action = Some(self.next_action_id);
+        Some(self.next_action_id)
+    }
+
+    fn abort_action(&mut self, id: u64) {
+        if self.active_action == Some(id) {
+            self.active_action = None;
+        }
+    }
+
+    fn finish_action(&mut self, id: u64) -> bool {
+        if self.active_action == Some(id) {
+            self.active_action = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Pure bookkeeping for background system-proxy operations: at most one
 /// enable/disable action runs at a time, and only the result of the most
 /// recently issued status refresh may be applied.
@@ -316,6 +383,8 @@ pub struct DevSidecarApp {
     system_proxy_ui: SystemProxyUi,
     /// Startup reconciliation is still running on its worker thread.
     system_proxy_loading: bool,
+    toolchain_slot: ToolchainSlot,
+    toolchain_ui: ToolchainUi,
     toolchain: ToolchainManager,
     toolchain_statuses: Vec<ToolchainStatus>,
     diagnostics_slot: Arc<Mutex<Option<DiagnosticReport>>>,
@@ -454,6 +523,7 @@ impl DevSidecarApp {
         let cert_install_slot: CertInstallSlot = Arc::new(Mutex::new(None));
         let cert_removal_slot: CertRemovalSlot = Arc::new(Mutex::new(None));
         let restore_slot: RestoreSlot = Arc::new(Mutex::new(None));
+        let toolchain_slot: ToolchainSlot = Arc::new(Mutex::new(Vec::new()));
         let dns_router = Arc::new(DnsRouter::new());
         dns_router.configure(&config.dns_routing);
 
@@ -464,6 +534,7 @@ impl DevSidecarApp {
         let cert_removal_for_tick = cert_removal_slot.clone();
         let system_proxy_for_tick = system_proxy_slot.clone();
         let restore_for_tick = restore_slot.clone();
+        let toolchain_for_tick = toolchain_slot.clone();
         let dns_router_for_tick = dns_router.clone();
         cx.spawn(async move |this, cx| {
             loop {
@@ -497,6 +568,11 @@ impl DevSidecarApp {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .take();
+                let finished_toolchain = toolchain_for_tick
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .drain(..)
+                    .collect::<Vec<_>>();
                 if this
                     .update(cx, |this, cx| {
                         this.snapshot = snapshot;
@@ -591,6 +667,9 @@ impl DevSidecarApp {
                         if let Some((trigger, report)) = finished_restore {
                             this.handle_restore_completion(trigger, report, cx);
                         }
+                        for completion in finished_toolchain {
+                            this.handle_toolchain_completion(completion);
+                        }
                         cx.notify();
                     })
                     .is_err()
@@ -618,6 +697,8 @@ impl DevSidecarApp {
             system_proxy_slot,
             system_proxy_ui: SystemProxyUi::default(),
             system_proxy_loading,
+            toolchain_slot,
+            toolchain_ui: ToolchainUi::default(),
             toolchain,
             toolchain_statuses,
             diagnostics_slot,
@@ -907,14 +988,27 @@ impl DevSidecarApp {
         self.toolchain_statuses = self.toolchain.inspect_all();
     }
 
-    fn apply_toolchain(&mut self, tool: Tool, cx: &mut Context<Self>) {
+    /// Reserve the single background toolchain action slot. Refuses while a
+    /// restore or another toolchain action is in progress.
+    fn begin_toolchain_action(&mut self, cx: &mut Context<Self>) -> Option<u64> {
         if self.restore_in_progress.is_some() {
             self.notice = Some(Notice::info(
                 "正在恢复系统代理/工具链配置，请稍候再操作开发工具配置",
             ));
             cx.notify();
-            return;
+            return None;
         }
+        let Some(id) = self.toolchain_ui.try_start_action() else {
+            self.notice = Some(Notice::info(
+                "开发工具配置操作仍在进行中，请稍候",
+            ));
+            cx.notify();
+            return None;
+        };
+        Some(id)
+    }
+
+    fn apply_toolchain(&mut self, tool: Tool, cx: &mut Context<Self>) {
         if self.running.is_none() {
             self.notice = Some(Notice::error(format!(
                 "请先启动本地代理，再应用{}代理配置",
@@ -923,32 +1017,49 @@ impl DevSidecarApp {
             cx.notify();
             return;
         }
-        let proxy_url = format!("http://{}", self.config.server.client_address());
-        let result = if tool == Tool::Git {
-            self.toolchain
-                .apply_git(&proxy_url, &self.config.toolchain.git_no_proxy)
-        } else {
-            self.toolchain.apply(tool, &proxy_url)
+        let Some(id) = self.begin_toolchain_action(cx) else {
+            return;
         };
-        self.refresh_toolchain_statuses();
-        self.notice = Some(match result {
-            Ok(()) => Notice::ok(format!(
-                "{}已使用本地代理 {proxy_url}{}，停止代理或退出应用时会尝试恢复",
-                tool_display_name(tool),
-                if tool == Tool::Git && !self.config.toolchain.git_no_proxy.is_empty() {
-                    format!(
-                        "（按配置添加 {} 个 no-proxy 主机模式）",
-                        self.config.toolchain.git_no_proxy.len()
-                    )
+        let proxy_url = format!("http://{}", self.config.server.client_address());
+        let git_no_proxy = self.config.toolchain.git_no_proxy.clone();
+        let git_no_proxy_count = git_no_proxy.len();
+        let home = self.home.clone();
+        let slot = self.toolchain_slot.clone();
+        let spawned = std::thread::Builder::new()
+            .name("ds-toolchain".to_string())
+            .spawn(move || {
+                let manager = ToolchainManager::new(home);
+                let result = if tool == Tool::Git {
+                    manager.apply_git(&proxy_url, &git_no_proxy)
                 } else {
-                    String::new()
+                    manager.apply(tool, &proxy_url)
                 }
-            )),
-            Err(error) => Notice::error(format!(
-                "应用{}代理配置失败：{error:#}",
-                tool_display_name(tool)
-            )),
-        });
+                .map_err(|error| format!("{error:#}"));
+                let statuses = manager.inspect_all();
+                let mut queue = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                queue.push(ToolchainCompletion::Proxy {
+                    id,
+                    tool,
+                    proxy_url,
+                    git_no_proxy_count,
+                    result,
+                    statuses,
+                });
+            });
+        match spawned {
+            Ok(_) => {
+                self.notice = Some(Notice::info(format!(
+                    "正在后台应用{}代理配置…",
+                    tool_display_name(tool)
+                )));
+            }
+            Err(error) => {
+                self.toolchain_ui.abort_action(id);
+                self.notice = Some(Notice::error(format!(
+                    "无法启动开发工具后台任务：{error}"
+                )));
+            }
+        }
         cx.notify();
     }
 
@@ -959,25 +1070,43 @@ impl DevSidecarApp {
         label: &'static str,
         cx: &mut Context<Self>,
     ) {
-        if self.restore_in_progress.is_some() {
-            self.notice = Some(Notice::info(
-                "正在恢复系统代理/工具链配置，请稍候再操作开发工具配置",
-            ));
-            cx.notify();
+        let Some(id) = self.begin_toolchain_action(cx) else {
             return;
+        };
+        let home = self.home.clone();
+        let slot = self.toolchain_slot.clone();
+        let spawned = std::thread::Builder::new()
+            .name("ds-toolchain".to_string())
+            .spawn(move || {
+                let manager = ToolchainManager::new(home);
+                let result = manager
+                    .set_package_source(tool, source_url)
+                    .map_err(|error| format!("{error:#}"));
+                let statuses = manager.inspect_all();
+                let mut queue = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                queue.push(ToolchainCompletion::PackageSource {
+                    id,
+                    tool,
+                    source_url,
+                    label,
+                    result,
+                    statuses,
+                });
+            });
+        match spawned {
+            Ok(_) => {
+                self.notice = Some(Notice::info(format!(
+                    "正在后台切换{}包源…",
+                    tool_display_name(tool)
+                )));
+            }
+            Err(error) => {
+                self.toolchain_ui.abort_action(id);
+                self.notice = Some(Notice::error(format!(
+                    "无法启动开发工具后台任务：{error}"
+                )));
+            }
         }
-        let result = self.toolchain.set_package_source(tool, source_url);
-        self.refresh_toolchain_statuses();
-        self.notice = Some(match result {
-            Ok(()) => Notice::ok(format!(
-                "{} 包源已切换为 {label}（{source_url}）；配置原文快照保留，可点击恢复",
-                tool_display_name(tool)
-            )),
-            Err(error) => Notice::error(format!(
-                "切换{}包源失败：{error:#}",
-                tool_display_name(tool)
-            )),
-        });
         cx.notify();
     }
 
@@ -1130,23 +1259,119 @@ impl DevSidecarApp {
     }
 
     fn restore_toolchain(&mut self, tool: Tool, cx: &mut Context<Self>) {
-        if self.restore_in_progress.is_some() {
-            self.notice = Some(Notice::info(
-                "正在恢复系统代理/工具链配置，请稍候再操作开发工具配置",
-            ));
-            cx.notify();
+        let Some(id) = self.begin_toolchain_action(cx) else {
             return;
+        };
+        let home = self.home.clone();
+        let slot = self.toolchain_slot.clone();
+        let spawned = std::thread::Builder::new()
+            .name("ds-toolchain".to_string())
+            .spawn(move || {
+                let manager = ToolchainManager::new(home);
+                let result = manager
+                    .restore(tool)
+                    .map_err(|error| format!("{error:#}"));
+                let statuses = manager.inspect_all();
+                let mut queue = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                queue.push(ToolchainCompletion::Restore {
+                    id,
+                    tool,
+                    result,
+                    statuses,
+                });
+            });
+        match spawned {
+            Ok(_) => {
+                self.notice = Some(Notice::info(format!(
+                    "正在后台恢复{}配置…",
+                    tool_display_name(tool)
+                )));
+            }
+            Err(error) => {
+                self.toolchain_ui.abort_action(id);
+                self.notice = Some(Notice::error(format!(
+                    "无法启动开发工具后台任务：{error}"
+                )));
+            }
         }
-        let result = self.toolchain.restore(tool);
-        self.refresh_toolchain_statuses();
-        self.notice = Some(match result {
-            Ok(()) => Notice::ok(format!("{}已恢复为应用前的配置", tool_display_name(tool))),
-            Err(error) => Notice::error(format!(
-                "恢复{}配置失败：{error:#}",
-                tool_display_name(tool)
-            )),
-        });
         cx.notify();
+    }
+
+    fn handle_toolchain_completion(&mut self, completion: ToolchainCompletion) {
+        match completion {
+            ToolchainCompletion::Proxy {
+                id,
+                tool,
+                proxy_url,
+                git_no_proxy_count,
+                result,
+                statuses,
+            } => {
+                if !self.toolchain_ui.finish_action(id) {
+                    return;
+                }
+                self.toolchain_statuses = statuses;
+                self.notice = Some(match result {
+                    Ok(()) => Notice::ok(format!(
+                        "{}已使用本地代理 {proxy_url}{}，停止代理或退出应用时会尝试恢复",
+                        tool_display_name(tool),
+                        if tool == Tool::Git && git_no_proxy_count > 0 {
+                            format!("（按配置添加 {git_no_proxy_count} 个 no-proxy 主机模式）")
+                        } else {
+                            String::new()
+                        }
+                    )),
+                    Err(error) => Notice::error(format!(
+                        "应用{}代理配置失败：{error}",
+                        tool_display_name(tool)
+                    )),
+                });
+            }
+            ToolchainCompletion::PackageSource {
+                id,
+                tool,
+                source_url,
+                label,
+                result,
+                statuses,
+            } => {
+                if !self.toolchain_ui.finish_action(id) {
+                    return;
+                }
+                self.toolchain_statuses = statuses;
+                self.notice = Some(match result {
+                    Ok(()) => Notice::ok(format!(
+                        "{} 包源已切换为 {label}（{source_url}）；配置原文快照保留，可点击恢复",
+                        tool_display_name(tool)
+                    )),
+                    Err(error) => Notice::error(format!(
+                        "切换{}包源失败：{error}",
+                        tool_display_name(tool)
+                    )),
+                });
+            }
+            ToolchainCompletion::Restore {
+                id,
+                tool,
+                result,
+                statuses,
+            } => {
+                if !self.toolchain_ui.finish_action(id) {
+                    return;
+                }
+                self.toolchain_statuses = statuses;
+                self.notice = Some(match result {
+                    Ok(()) => Notice::ok(format!(
+                        "{}已恢复为应用前的配置",
+                        tool_display_name(tool)
+                    )),
+                    Err(error) => Notice::error(format!(
+                        "恢复{}配置失败：{error}",
+                        tool_display_name(tool)
+                    )),
+                });
+            }
+        }
     }
 
     /// Clear local proxy keys only while the file still matches what this app wrote.
@@ -5078,6 +5303,14 @@ impl DevSidecarApp {
         if let Some(notice) = self.render_notice() {
             root = root.child(notice);
         }
+        if self.toolchain_ui.is_action_running() {
+            root = root.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("开发工具配置操作正在后台执行，完成后自动刷新状态；此期间其他开发工具操作不可用。"),
+            );
+        }
 
         root = root.child(
             div()
@@ -7479,5 +7712,38 @@ mod tests {
         assert_eq!(notice.kind, NoticeKind::Error);
         assert!(notice.text.contains("补偿记录尚未完成"));
         assert!(notice.text.contains("read denied"));
+    }
+
+    #[test]
+    fn toolchain_ui_allows_one_active_action_and_discards_stale_results() {
+        let mut ui = ToolchainUi::default();
+        assert!(!ui.is_action_running());
+        let first = ui.try_start_action().unwrap();
+        assert!(ui.is_action_running());
+        assert_eq!(
+            ui.try_start_action(),
+            None,
+            "a second toolchain action while one is running must be refused"
+        );
+        assert!(
+            !ui.finish_action(first + 1),
+            "a result for an unknown id must be discarded"
+        );
+        assert!(
+            ui.is_action_running(),
+            "a stale result must not clear the active action"
+        );
+        assert!(ui.finish_action(first));
+        assert!(!ui.is_action_running());
+
+        let second = ui.try_start_action().unwrap();
+        assert!(second > first);
+        ui.abort_action(first);
+        assert!(
+            ui.is_action_running(),
+            "aborting an old id must not clear a newer action"
+        );
+        ui.abort_action(second);
+        assert!(!ui.is_action_running());
     }
 }
