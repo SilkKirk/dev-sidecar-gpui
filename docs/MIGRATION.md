@@ -55,7 +55,7 @@
 | P2P / 共享节点 | ❌ 未迁移（当前不立项） | 上游已有受解锁门控的完整子系统；本地缺少鉴权、密钥库、滥用治理与合规评估 |
 | ECH / Cloudflare 优选路由 | ❌ 未迁移 | 依赖较新的 TLS 扩展与网络探测；DNS 扩展边界见新方案 W18 |
 | 增强/Overwall 模式、PAC | 🚧 部分迁移 | 静态 PAC host 级只读预览/复制，可从剪贴板或显式选择的本地 UTF-8 文件导入明文/base64 GFWList 或 ABP 简单域名行（仅内存、固定语法、1 MiB 有界读取、限额与计数，非完整引擎）；非正则精确/通配主机模式与规则匹配共用尾点归一化；不自动读取/下载/更新、不写系统设置、不驱动 Overwall |
-| macOS / Linux 自动系统代理 | 🚧 部分迁移（未实机验证） | 已有 networksetup/GNOME gsettings 命令后端与 fake runner 测试；状态读取/解析失败返回错误并显示为未知，不回落关闭；GNOME 保存/恢复六字段并比对完整受管字段，非 manual 时仍返回完整六字段观察但按禁用投影；macOS 保存/恢复每个启用服务的 HTTP/HTTPS 启用状态、端点与 bypass，服务列表变化时拒绝恢复，禁用服务不触碰；已加入私有 `system_proxy/compensation.json` 持久补偿进度与按受管字段核验、外部冲突拒绝与可重试恢复，GPUI 的设为系统代理/恢复直连与状态读取已后台化并丢弃过期结果；停止/退出/重试恢复也已后台化；仍缺平台级单步原子回滚、命令取消与目标平台实机验证，其他桌面未支持。 |
+| macOS / Linux 自动系统代理 | 🚧 部分迁移（未实机验证） | 已有 networksetup/GNOME gsettings 命令后端与 fake runner 测试；状态读取/解析失败返回错误并显示为未知，不回落关闭；GNOME 保存/恢复六字段并比对完整受管字段，非 manual 时仍返回完整六字段观察但按禁用投影；macOS 保存/恢复每个启用服务的 HTTP/HTTPS 启用状态、端点与 bypass，服务列表变化时拒绝恢复，禁用服务不触碰；已加入私有 `system_proxy/compensation.json` 持久补偿进度与按受管字段核验、外部冲突拒绝与可重试恢复，GPUI 的设为系统代理/恢复直连与状态读取已后台化并丢弃过期结果；停止/退出/重试恢复与启动对账也已后台化；仍缺平台级单步原子回滚、命令取消与目标平台实机验证，其他桌面未支持。 |
 | 开机自启 | ✅ 已实现（Windows 用户级，未实机验证） | 只管理 HKCU Run 的 `DevSidecarGPUI` 显式开关；非 Windows、托盘与登录后自动启代理未实现 |
 | 托盘、自动更新、安装包签名 | ❌ 未迁移 | 当前产物为单个未签名 `.exe`；Windows 用户级开机自启见上一行 |
 | HTTP/2、HTTP/3 | ❌ 未实现（RFC 4.5 预研完成，暂缓实现） | CONNECT 不透明 TCP 隧道可承载客户端到目标的 h2（不解析）；h3 为 QUIC/UDP，不能由当前 TCP CONNECT 承载。MITM 内层只解析 HTTP/1.1；未引入 h2/hyper/quinn，未广告 ALPN h2/h3。详见 `docs/RFC-4.5-HTTP2-HTTP3.md` |

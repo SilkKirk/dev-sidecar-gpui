@@ -188,6 +188,15 @@ enum SystemProxyActionOutcome {
     },
 }
 
+/// Result of startup reconciliation (compensation recovery, status read and
+/// legacy-ownership detection) produced on a worker thread.
+#[derive(Debug, Clone)]
+struct SystemProxyStartupReport {
+    compensation: std::result::Result<bool, String>,
+    status: std::result::Result<system_proxy::SystemProxyStatus, String>,
+    recoverable: std::result::Result<Option<String>, String>,
+}
+
 #[derive(Debug, Clone)]
 enum SystemProxyCompletion {
     Action {
@@ -197,6 +206,9 @@ enum SystemProxyCompletion {
     Status {
         seq: u64,
         result: std::result::Result<system_proxy::SystemProxyStatus, String>,
+    },
+    Startup {
+        report: SystemProxyStartupReport,
     },
 }
 
@@ -302,6 +314,8 @@ pub struct DevSidecarApp {
     system_proxy_owned: Arc<AtomicBool>,
     system_proxy_slot: SystemProxySlot,
     system_proxy_ui: SystemProxyUi,
+    /// Startup reconciliation is still running on its worker thread.
+    system_proxy_loading: bool,
     toolchain: ToolchainManager,
     toolchain_statuses: Vec<ToolchainStatus>,
     diagnostics_slot: Arc<Mutex<Option<DiagnosticReport>>>,
@@ -383,58 +397,35 @@ impl DevSidecarApp {
             Ok(ca) => (Some(ca.fingerprint()), None),
             Err(error) => (None, Some(format!("{error:#}"))),
         };
-        let compensation_recovery = match system_proxy::recover_compensation(&home) {
-            Ok(true) => Some(Notice::warning(
-                "检测到上次未完成的系统代理恢复，已按原配置快照完成补偿并清理归属记录。",
-            )),
-            Ok(false) => None,
-            Err(error) => {
-                system_proxy_owned.store(true, Ordering::SeqCst);
-                Some(Notice::error(format!(
-                    "系统代理补偿记录尚未完成：{error:#}。请到“系统与设置”页检查系统代理状态；停止或退出时会再次尝试恢复，不会覆盖已被外部修改的字段。"
-                )))
+        // Startup reconciliation (compensation recovery, status read and
+        // legacy-ownership detection) runs on a worker thread so Unix system
+        // commands never delay window creation.
+        let system_proxy_slot: SystemProxySlot = Arc::new(Mutex::new(Vec::new()));
+        let startup_slot = system_proxy_slot.clone();
+        let startup_home = home.clone();
+        let startup_spawned = std::thread::Builder::new()
+            .name("ds-system-proxy-startup".to_string())
+            .spawn(move || {
+                let report = perform_system_proxy_startup(&startup_home);
+                let mut queue = startup_slot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                queue.push(SystemProxyCompletion::Startup { report });
+            });
+        let (system_status, system_proxy_loading) = match startup_spawned {
+            Ok(_) => (Err("正在后台读取系统代理状态…".to_string()), true),
+            Err(_) => {
+                // Fallback so compensation recovery and ownership detection
+                // still run when the worker thread cannot be started.
+                let report = perform_system_proxy_startup(&home);
+                let (owned, updated_notice) = system_proxy_startup_result(&report, notice.take());
+                if owned {
+                    system_proxy_owned.store(true, Ordering::SeqCst);
+                }
+                notice = updated_notice;
+                (report.status, false)
             }
         };
-        if let Some(recovery_notice) = compensation_recovery {
-            notice = Some(match notice {
-                Some(existing) => {
-                    let kind = if existing.kind == NoticeKind::Error
-                        || recovery_notice.kind == NoticeKind::Error
-                    {
-                        NoticeKind::Error
-                    } else {
-                        recovery_notice.kind
-                    };
-                    Notice {
-                        text: format!("{}；{}", existing.text, recovery_notice.text),
-                        kind,
-                    }
-                }
-                None => recovery_notice,
-            });
-        }
-        let system_status = system_proxy::status().map_err(|error| format!("{error:#}"));
-        let system_proxy_recovery = match system_proxy::recoverable_ownership(&home) {
-            Ok(Some(record)) => {
-                system_proxy_owned.store(true, Ordering::SeqCst);
-                Some(format!(
-                    "检测到上次运行遗留的系统代理设置 {}，当前仍指向本应用。请到“系统与设置”页点击“恢复直连”，或正常退出以尝试恢复。",
-                    record.endpoint
-                ))
-            }
-            Ok(None) => None,
-            Err(error) => Some(format!(
-                "无法确认上次系统代理设置是否仍生效：{error:#}。请检查“系统与设置”页、后端权限/命令和系统代理状态；本应用不会把未知状态当作未开启，也不会覆盖无法确认的代理设置。"
-            )),
-        };
-        if let Some(recovery_message) = system_proxy_recovery {
-            notice = Some(match notice {
-                Some(existing) if existing.kind == NoticeKind::Error => {
-                    Notice::error(format!("{}；{recovery_message}", existing.text))
-                }
-                _ => Notice::error(recovery_message),
-            });
-        }
         let toolchain = ToolchainManager::new(home.clone());
         let toolchain_recovery_errors = toolchain
             .recover_pending_all()
@@ -462,7 +453,6 @@ impl DevSidecarApp {
         let dns_probe_slot: DnsProbeSlot = Arc::new(Mutex::new(None));
         let cert_install_slot: CertInstallSlot = Arc::new(Mutex::new(None));
         let cert_removal_slot: CertRemovalSlot = Arc::new(Mutex::new(None));
-        let system_proxy_slot: SystemProxySlot = Arc::new(Mutex::new(Vec::new()));
         let restore_slot: RestoreSlot = Arc::new(Mutex::new(None));
         let dns_router = Arc::new(DnsRouter::new());
         dns_router.configure(&config.dns_routing);
@@ -596,7 +586,7 @@ impl DevSidecarApp {
                             )));
                         }
                         for completion in finished_system_proxy {
-                            this.handle_system_proxy_completion(completion);
+                            this.handle_system_proxy_completion(completion, cx);
                         }
                         if let Some((trigger, report)) = finished_restore {
                             this.handle_restore_completion(trigger, report, cx);
@@ -627,6 +617,7 @@ impl DevSidecarApp {
             system_proxy_owned,
             system_proxy_slot,
             system_proxy_ui: SystemProxyUi::default(),
+            system_proxy_loading,
             toolchain,
             toolchain_statuses,
             diagnostics_slot,
@@ -787,6 +778,15 @@ impl DevSidecarApp {
     /// kept open until it succeeds (then the app quits) or the blocking panel
     /// is shown on failure. Returning `false` therefore never fakes success.
     pub(crate) fn begin_guarded_exit(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.system_proxy_loading {
+            // Wait for startup reconciliation before deciding whether
+            // ownership records need restoring; the startup completion
+            // handler continues this exit request.
+            self.exit_requested = true;
+            self.guard_context = GuardContext::Exit;
+            cx.notify();
+            return false;
+        }
         if self.restore_in_progress.is_some() {
             self.exit_requested = true;
             self.guard_context = GuardContext::Exit;
@@ -849,6 +849,11 @@ impl DevSidecarApp {
     }
 
     fn start_proxy(&mut self, cx: &mut Context<Self>) {
+        if self.system_proxy_loading {
+            self.notice = Some(Notice::info("正在后台读取系统代理状态，请稍候再启动代理"));
+            cx.notify();
+            return;
+        }
         if self.restore_in_progress.is_some() {
             self.notice = Some(Notice::info(
                 "正在恢复系统代理/工具链配置，请稍候再启动代理",
@@ -883,6 +888,11 @@ impl DevSidecarApp {
     }
 
     fn stop_proxy(&mut self, cx: &mut Context<Self>) {
+        if self.system_proxy_loading {
+            self.notice = Some(Notice::info("正在后台读取系统代理状态，请稍候再停止代理"));
+            cx.notify();
+            return;
+        }
         // The proxy listener always stops, even if restoring owned state fails.
         if let Some(proxy) = self.running.take() {
             proxy.stop();
@@ -1328,6 +1338,31 @@ impl DevSidecarApp {
         cx.notify();
     }
 
+    fn handle_system_proxy_startup(
+        &mut self,
+        report: SystemProxyStartupReport,
+        cx: &mut Context<Self>,
+    ) {
+        self.system_proxy_loading = false;
+        let (owned, updated_notice) = system_proxy_startup_result(&report, self.notice.take());
+        if owned {
+            self.system_proxy_owned.store(true, Ordering::SeqCst);
+        }
+        self.system_status = report.status;
+        self.notice = updated_notice;
+        if self.exit_requested {
+            // A window close was requested while startup reconciliation ran;
+            // continue it now that ownership and status are known.
+            self.exit_requested = false;
+            if owned || toolchain_owns_proxy(&self.toolchain.inspect_all()) {
+                self.guard_context = GuardContext::Exit;
+                self.start_restore(RestoreTrigger::Exit, cx);
+            } else {
+                cx.quit();
+            }
+        }
+    }
+
     fn enable_system_proxy(&mut self, cx: &mut Context<Self>) {
         if self.restore_in_progress.is_some() {
             self.notice = Some(Notice::info("正在恢复系统代理/工具链配置，请稍候再操作"));
@@ -1355,6 +1390,13 @@ impl DevSidecarApp {
     /// commands never block the GPUI main thread. At most one action may be in
     /// flight; its result is applied by the UI tick through `system_proxy_slot`.
     fn spawn_system_proxy_enable(&mut self, cx: &mut Context<Self>, launched_by_start: bool) {
+        if self.system_proxy_loading {
+            self.notice = Some(Notice::info(
+                "正在后台读取系统代理状态，请稍候再操作系统代理",
+            ));
+            cx.notify();
+            return;
+        }
         let Some(id) = self.system_proxy_ui.try_start_action() else {
             self.notice = Some(Notice::info(if launched_by_start {
                 "代理已启动；系统代理操作仍在进行中，请稍候查看结果"
@@ -1405,6 +1447,13 @@ impl DevSidecarApp {
     }
 
     fn spawn_system_proxy_disable(&mut self, cx: &mut Context<Self>) {
+        if self.system_proxy_loading {
+            self.notice = Some(Notice::info(
+                "正在后台读取系统代理状态，请稍候再操作系统代理",
+            ));
+            cx.notify();
+            return;
+        }
         let Some(id) = self.system_proxy_ui.try_start_action() else {
             self.notice = Some(Notice::info("系统代理操作仍在进行中，请等待其完成后再试"));
             cx.notify();
@@ -1456,12 +1505,19 @@ impl DevSidecarApp {
         }
     }
 
-    fn handle_system_proxy_completion(&mut self, completion: SystemProxyCompletion) {
+    fn handle_system_proxy_completion(
+        &mut self,
+        completion: SystemProxyCompletion,
+        cx: &mut Context<Self>,
+    ) {
         match completion {
             SystemProxyCompletion::Status { seq, result } => {
                 if self.system_proxy_ui.accept_status(seq) {
                     self.system_status = result;
                 }
+            }
+            SystemProxyCompletion::Startup { report } => {
+                self.handle_system_proxy_startup(report, cx);
             }
             SystemProxyCompletion::Action { id, outcome } => {
                 if !self.system_proxy_ui.finish_action(id) {
@@ -4597,7 +4653,18 @@ impl DevSidecarApp {
         } else {
             "当前平台暂不支持自动设置系统代理，请手动将 HTTP 与 HTTPS 代理指向本应用地址。"
         };
-        let (status_label, status_fg, status_bg, server_line, help_line) =
+        let (status_label, status_fg, status_bg, server_line, help_line) = if self
+            .system_proxy_loading
+        {
+            (
+                "读取中",
+                MUTED,
+                PANEL_ALT,
+                "正在后台读取当前用户系统代理状态…".to_string(),
+                "读取完成后会显示真实状态；在此期间启动代理、系统代理操作与退出会等待读取完成。"
+                    .to_string(),
+            )
+        } else {
             match &self.system_status {
                 Err(error) => (
                     "状态未知",
@@ -4625,14 +4692,17 @@ impl DevSidecarApp {
                     ),
                     backend_help.to_string(),
                 ),
-            };
+            }
+        };
         let busy = self.system_proxy_ui.is_action_running();
         let server_line = if busy {
             format!("{server_line}（系统代理操作正在后台执行，完成后会自动刷新状态）")
         } else {
             server_line
         };
-        let (ownership_label, ownership_fg, ownership_bg) = if owned {
+        let (ownership_label, ownership_fg, ownership_bg) = if self.system_proxy_loading {
+            ("读取中", MUTED, PANEL_ALT)
+        } else if owned {
             if self.system_status.is_err() {
                 ("归属记录待确认", WARN, WARN_SOFT)
             } else {
@@ -6465,6 +6535,84 @@ impl Drop for DevSidecarApp {
     }
 }
 
+/// Startup reconciliation run on a worker thread: finish any pending
+/// compensation, read the live system-proxy state and detect a legacy
+/// ownership record that still points at this application.
+fn perform_system_proxy_startup(home: &Path) -> SystemProxyStartupReport {
+    let compensation =
+        system_proxy::recover_compensation(home).map_err(|error| format!("{error:#}"));
+    let status = system_proxy::status().map_err(|error| format!("{error:#}"));
+    let recoverable = system_proxy::recoverable_ownership(home)
+        .map(|record| record.map(|ownership| ownership.endpoint))
+        .map_err(|error| format!("{error:#}"));
+    SystemProxyStartupReport {
+        compensation,
+        status,
+        recoverable,
+    }
+}
+
+/// Turn a startup reconciliation report into the owned flag and user notice,
+/// combining with any notice raised while loading configuration.
+fn system_proxy_startup_result(
+    report: &SystemProxyStartupReport,
+    existing_notice: Option<Notice>,
+) -> (bool, Option<Notice>) {
+    let mut notice = existing_notice;
+    let mut owned = false;
+    let compensation_notice = match &report.compensation {
+        Ok(true) => Some(Notice::warning(
+            "检测到上次未完成的系统代理恢复，已按原配置快照完成补偿并清理归属记录。",
+        )),
+        Ok(false) => None,
+        Err(error) => {
+            owned = true;
+            Some(Notice::error(format!(
+                "系统代理补偿记录尚未完成：{error}。请到“系统与设置”页检查系统代理状态；停止或退出时会再次尝试恢复，不会覆盖已被外部修改的字段。"
+            )))
+        }
+    };
+    if let Some(recovery_notice) = compensation_notice {
+        notice = Some(match notice {
+            Some(existing) => {
+                let kind = if existing.kind == NoticeKind::Error
+                    || recovery_notice.kind == NoticeKind::Error
+                {
+                    NoticeKind::Error
+                } else {
+                    recovery_notice.kind
+                };
+                Notice {
+                    text: format!("{}；{}", existing.text, recovery_notice.text),
+                    kind,
+                }
+            }
+            None => recovery_notice,
+        });
+    }
+    let recovery_message = match &report.recoverable {
+        Ok(Some(endpoint)) => {
+            owned = true;
+            Some(format!(
+                "检测到上次运行遗留的系统代理设置 {endpoint}，当前仍指向本应用。请到“系统与设置”页点击“恢复直连”，或正常退出以尝试恢复。"
+            ))
+        }
+        Ok(None) => None,
+        Err(error) => Some(format!(
+            "无法确认上次系统代理设置是否仍生效：{error}。请检查“系统与设置”页、后端权限/命令和系统代理状态；本应用不会把未知状态当作未开启，也不会覆盖无法确认的代理设置。"
+        )),
+    };
+    if let Some(recovery_message) = recovery_message {
+        notice = Some(match notice {
+            Some(existing) if existing.kind == NoticeKind::Error => {
+                Notice::error(format!("{}；{recovery_message}", existing.text))
+            }
+            _ => Notice::error(recovery_message),
+        });
+    }
+    (owned, notice)
+}
+
 /// Whether any toolchain snapshot still requires proxy-key cleanup. Unreadable
 /// or invalid snapshots count as owned so they are never treated as absent.
 fn toolchain_owns_proxy(statuses: &[ToolchainStatus]) -> bool {
@@ -7273,5 +7421,63 @@ mod tests {
             ToolchainState::Invalid("损坏".into()),
             None
         )]));
+    }
+
+    #[test]
+    fn system_proxy_startup_result_reports_owned_legacy_and_failures() {
+        let ok_status = Ok(system_proxy::SystemProxyStatus {
+            supported: true,
+            enabled: false,
+            server: None,
+            observed: None,
+        });
+        // Clean start: nothing owned and any existing notice stays untouched.
+        let clean = SystemProxyStartupReport {
+            compensation: Ok(false),
+            status: ok_status.clone(),
+            recoverable: Ok(None),
+        };
+        let (owned, notice) = system_proxy_startup_result(&clean, None);
+        assert!(!owned);
+        assert!(notice.is_none());
+
+        // Completed compensation: warning combined with an existing notice.
+        let compensated = SystemProxyStartupReport {
+            compensation: Ok(true),
+            status: ok_status.clone(),
+            recoverable: Ok(None),
+        };
+        let (owned, notice) =
+            system_proxy_startup_result(&compensated, Some(Notice::info("既有提示")));
+        assert!(!owned);
+        let notice = notice.unwrap();
+        assert_eq!(notice.kind, NoticeKind::Warning);
+        assert!(notice.text.contains("既有提示"));
+        assert!(notice.text.contains("补偿"));
+
+        // Legacy ownership record still pointing at this app.
+        let legacy = SystemProxyStartupReport {
+            compensation: Ok(false),
+            status: ok_status.clone(),
+            recoverable: Ok(Some("127.0.0.1:31181".into())),
+        };
+        let (owned, notice) = system_proxy_startup_result(&legacy, Some(Notice::info("既有提示")));
+        assert!(owned);
+        let notice = notice.unwrap();
+        assert_eq!(notice.kind, NoticeKind::Error);
+        assert!(notice.text.contains("127.0.0.1:31181"));
+
+        // Failed compensation and failed ownership check both surface as errors.
+        let failed = SystemProxyStartupReport {
+            compensation: Err("损坏".into()),
+            status: Err("status denied".into()),
+            recoverable: Err("read denied".into()),
+        };
+        let (owned, notice) = system_proxy_startup_result(&failed, None);
+        assert!(owned);
+        let notice = notice.unwrap();
+        assert_eq!(notice.kind, NoticeKind::Error);
+        assert!(notice.text.contains("补偿记录尚未完成"));
+        assert!(notice.text.contains("read denied"));
     }
 }
