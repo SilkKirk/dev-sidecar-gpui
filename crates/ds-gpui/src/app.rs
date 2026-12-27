@@ -999,9 +999,7 @@ impl DevSidecarApp {
             return None;
         }
         let Some(id) = self.toolchain_ui.try_start_action() else {
-            self.notice = Some(Notice::info(
-                "开发工具配置操作仍在进行中，请稍候",
-            ));
+            self.notice = Some(Notice::info("开发工具配置操作仍在进行中，请稍候"));
             cx.notify();
             return None;
         };
@@ -1055,9 +1053,7 @@ impl DevSidecarApp {
             }
             Err(error) => {
                 self.toolchain_ui.abort_action(id);
-                self.notice = Some(Notice::error(format!(
-                    "无法启动开发工具后台任务：{error}"
-                )));
+                self.notice = Some(Notice::error(format!("无法启动开发工具后台任务：{error}")));
             }
         }
         cx.notify();
@@ -1102,9 +1098,7 @@ impl DevSidecarApp {
             }
             Err(error) => {
                 self.toolchain_ui.abort_action(id);
-                self.notice = Some(Notice::error(format!(
-                    "无法启动开发工具后台任务：{error}"
-                )));
+                self.notice = Some(Notice::error(format!("无法启动开发工具后台任务：{error}")));
             }
         }
         cx.notify();
@@ -1268,9 +1262,7 @@ impl DevSidecarApp {
             .name("ds-toolchain".to_string())
             .spawn(move || {
                 let manager = ToolchainManager::new(home);
-                let result = manager
-                    .restore(tool)
-                    .map_err(|error| format!("{error:#}"));
+                let result = manager.restore(tool).map_err(|error| format!("{error:#}"));
                 let statuses = manager.inspect_all();
                 let mut queue = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 queue.push(ToolchainCompletion::Restore {
@@ -1289,9 +1281,7 @@ impl DevSidecarApp {
             }
             Err(error) => {
                 self.toolchain_ui.abort_action(id);
-                self.notice = Some(Notice::error(format!(
-                    "无法启动开发工具后台任务：{error}"
-                )));
+                self.notice = Some(Notice::error(format!("无法启动开发工具后台任务：{error}")));
             }
         }
         cx.notify();
@@ -1344,10 +1334,9 @@ impl DevSidecarApp {
                         "{} 包源已切换为 {label}（{source_url}）；配置原文快照保留，可点击恢复",
                         tool_display_name(tool)
                     )),
-                    Err(error) => Notice::error(format!(
-                        "切换{}包源失败：{error}",
-                        tool_display_name(tool)
-                    )),
+                    Err(error) => {
+                        Notice::error(format!("切换{}包源失败：{error}", tool_display_name(tool)))
+                    }
                 });
             }
             ToolchainCompletion::Restore {
@@ -1361,14 +1350,12 @@ impl DevSidecarApp {
                 }
                 self.toolchain_statuses = statuses;
                 self.notice = Some(match result {
-                    Ok(()) => Notice::ok(format!(
-                        "{}已恢复为应用前的配置",
-                        tool_display_name(tool)
-                    )),
-                    Err(error) => Notice::error(format!(
-                        "恢复{}配置失败：{error}",
-                        tool_display_name(tool)
-                    )),
+                    Ok(()) => {
+                        Notice::ok(format!("{}已恢复为应用前的配置", tool_display_name(tool)))
+                    }
+                    Err(error) => {
+                        Notice::error(format!("恢复{}配置失败：{error}", tool_display_name(tool)))
+                    }
                 });
             }
         }
@@ -5304,12 +5291,9 @@ impl DevSidecarApp {
             root = root.child(notice);
         }
         if self.toolchain_ui.is_action_running() {
-            root = root.child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child("开发工具配置操作正在后台执行，完成后自动刷新状态；此期间其他开发工具操作不可用。"),
-            );
+            root = root.child(div().text_xs().text_color(rgb(MUTED)).child(
+                "开发工具配置操作正在后台执行，完成后自动刷新状态；此期间其他开发工具操作不可用。",
+            ));
         }
 
         root = root.child(
