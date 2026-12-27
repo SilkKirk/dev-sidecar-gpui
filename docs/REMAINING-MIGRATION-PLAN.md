@@ -18,13 +18,15 @@
 
 > **W07 统一剩余总预算（2026-12-27）**：PR #105（run `52072795399` Windows `ds-core` 320 / `ds-gpui` 6、Ubuntu portable core 322 passed）引入 `TransferBudget`（`started + transfer_total_timeout_ms` 截止、`min(default_timeout_ms, 剩余)`），覆盖请求体读取、上游连接/TLS、上游请求写/flush、响应头读取/聚合、响应头/正文写回、流式中继与收尾 flush/shutdown、CONNECT 200 写回/TLS 接受/解密首头读取；本地状态/错误响应仍以 `default_timeout_ms` 为整次上限；流式上传整体由剩余预算包裹映射 504，内部单次空闲读仍为 400；隧道建立后的中继不变。真实公网/TLS MITM 长连接与 GUI 仍待实机验证。
 
-> **W04 系统代理失败补偿进度与逐字段回滚（2026-12-27）**：PR #106（run `52079875850` Windows `ds-core` 325 / `ds-gpui` 6、Ubuntu portable core 327 passed）新增私有 `system_proxy/compensation.json`（严格 JSON v1、`deny_unknown_fields`、共享私有原子写入器），在启用失败且记录带 `applied` 时先保存原值/应用后快照、已恢复字段标签与固定原因类别；`recover_compensation` 按受管字段比较当前观察，冲突时拒绝覆盖并保留补偿与归属记录（只报告字段标签），全部等于原值才清理，仍有待恢复字段则保存进度供重试；`enable_owned`/`disable_owned` 与 GPUI 启动先处理遗留补偿记录。仍缺平台级单步原子回滚、GPUI 系统代理操作异步化/取消与目标平台实机验证。
+> **W04 系统代理失败补偿进度与逐字段回滚（2026-12-27）**：PR #106（run `52079875850` Windows `ds-core` 325 / `ds-gpui` 6、Ubuntu portable core 327 passed）新增私有 `system_proxy/compensation.json`（严格 JSON v1、`deny_unknown_fields`、共享私有原子写入器），在启用失败且记录带 `applied` 时先保存原值/应用后快照、已恢复字段标签与固定原因类别；`recover_compensation` 按受管字段比较当前观察，冲突时拒绝覆盖并保留补偿与归属记录（只报告字段标签），全部等于原值才清理，仍有待恢复字段则保存进度供重试；`enable_owned`/`disable_owned` 与 GPUI 启动先处理遗留补偿记录。GPUI 的手动系统代理操作、状态读取、停止/退出/重试恢复、启动对账与开发工具配置操作（应用代理/切换包源/恢复）均已后台化；仍缺平台级单步原子回滚、命令取消/共享总预算与目标平台实机验证。
 
 > **W04 GPUI 系统代理操作异步化（2026-12-27）**：PR #107（run `52082726995` Windows `ds-core` 325 / `ds-gpui` 8、Ubuntu portable core 327 passed，新增 2 项 UI 纯逻辑测试）新增 `SystemProxyUi` 与 `SystemProxySlot`：设为系统代理/恢复直连、启动后自动设置与状态读取改由后台线程执行、800 ms UI tick 应用结果；同一时刻至多一个在途操作（重复点击只提示），只接受最新状态读取（旧结果丢弃），归属标记/状态/提示仅在操作 ID 仍匹配时更新。启动对账仍同步调用；无操作取消与跨命令共享总预算。
 
 > **W04 GPUI 停止/退出/重试恢复后台化（2026-12-27）**：PR #108（run `52085182724` Windows `ds-core` 325 / `ds-gpui` 10、Ubuntu portable core 327 passed，新增 2 项 UI 纯逻辑测试）新增 `RestoreTrigger`/`RestoreReport`/`RestoreCompletion`/`RestoreSlot`：停止代理、窗口退出与“重试恢复”的归属状态恢复改由后台线程 `ds-restore-owned` 执行并由 UI tick 应用；窗口关闭时先保持打开、成功后才退出、失败显示阻塞恢复面板；`exit_requested`/`restore_cancelled` 处理恢复期间再次退出与取消；恢复期间阻止启停代理、系统代理与开发工具操作。启动对账仍同步，无操作取消/共享总预算。
 
 > **W04 GPUI 启动系统代理对账后台化（2026-12-27）**：PR #109（run `52088193217` Windows `ds-core` 325 / `ds-gpui` 11、Ubuntu portable core 327 passed，新增 1 项 UI 纯逻辑测试）新增 `SystemProxyStartupReport`/`SystemProxyCompletion::Startup` 与 `ds-system-proxy-startup` 线程：启动补偿恢复、状态读取与遗留归属识别改由后台执行、UI tick 应用；读取期间系统页显示“读取中”，启停代理、系统代理按钮与窗口关闭等待（关闭请求记录 `exit_requested`），线程创建失败回退同步。无操作取消/共享总预算。
+
+> **W04 GPUI 开发工具配置操作后台化（2026-12-27）**：PR #110（run `52090907820` Windows `ds-core` 325 / `ds-gpui` 12、Ubuntu portable core 327 passed，新增 1 项 UI 纯逻辑测试）新增 `ToolchainCompletion`/`ToolchainSlot`/`ToolchainUi` 与 `ds-toolchain` 线程：应用代理、切换包源、恢复开发工具配置改由后台执行、UI tick 按操作 ID 应用（单在途、未知/过期结果丢弃、线程启动失败报错并释放操作槽，执行期间页面提示）；核心层锁/快照/意图/回滚语义与恢复路径清理不变。无操作取消/共享总预算。
 
 ## 1. 结论与执行顺序
 
