@@ -9121,7 +9121,7 @@ mod tests {
             let error = copy_response_body_with_timeout(&mut reader, &mut client_writer, budget)
                 .await
                 .unwrap_err();
-            assert!(error.contains("读取上游响应体超时"), "{error}");
+            assert!(error.contains("响应体传输超过总时限"), "{error}");
             assert!(
                 started.elapsed() < Duration::from_secs(1),
                 "remaining total budget must cut the 5 s per-I/O timeout: {:?}",
