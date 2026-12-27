@@ -24,6 +24,12 @@ const LEGACY_V2_OWNERSHIP_VERSION: u32 = 2;
 const LEGACY_OWNERSHIP_VERSION: u32 = 1;
 const OWNERSHIP_DIR: &str = "system_proxy";
 const OWNERSHIP_FILE: &str = "ownership.json";
+/// Maximum byte length accepted for a snapshotted Windows `ProxyServer`.
+const WINDOWS_PROXY_SERVER_MAX_BYTES: usize = 8 * 1024;
+/// `ProxyOverride` in the wild can list thousands of bypass patterns (older
+/// dev-sidecar versions wrote roughly 19 KiB), so this field gets a larger
+/// bound while the private ownership record stays bounded.
+const WINDOWS_PROXY_OVERRIDE_MAX_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SystemProxyOwnership {
@@ -74,15 +80,30 @@ impl SystemProxyOwnership {
     }
 }
 
-fn validate_original(original: &OriginalSystemProxy) -> Result<()> {
-    for value in [&original.proxy_server, &original.proxy_override]
-        .into_iter()
-        .flatten()
-    {
-        if value.len() > 8192 || value.chars().any(|character| character.is_control()) {
-            bail!("系统代理原配置快照中的字符串无效");
+fn validate_windows_snapshot_strings(
+    proxy_server: Option<&str>,
+    proxy_override: Option<&str>,
+    message: &str,
+) -> Result<()> {
+    for (value, max_bytes) in [
+        (proxy_server, WINDOWS_PROXY_SERVER_MAX_BYTES),
+        (proxy_override, WINDOWS_PROXY_OVERRIDE_MAX_BYTES),
+    ] {
+        if let Some(value) = value
+            && (value.len() > max_bytes || value.chars().any(|character| character.is_control()))
+        {
+            bail!("{message}");
         }
     }
+    Ok(())
+}
+
+fn validate_original(original: &OriginalSystemProxy) -> Result<()> {
+    validate_windows_snapshot_strings(
+        original.proxy_server.as_deref(),
+        original.proxy_override.as_deref(),
+        "系统代理原配置快照中的字符串无效",
+    )?;
     if let Some(gnome) = &original.gnome {
         if !matches!(gnome.mode.as_str(), "none" | "manual" | "auto") {
             bail!("系统代理原配置快照中的 GNOME 模式无效");
@@ -117,14 +138,11 @@ fn validate_original(original: &OriginalSystemProxy) -> Result<()> {
 fn validate_observed(observed: &ObservedSystemProxy) -> Result<()> {
     match observed {
         ObservedSystemProxy::Windows(windows) => {
-            for value in [&windows.proxy_server, &windows.proxy_override]
-                .into_iter()
-                .flatten()
-            {
-                if value.len() > 8192 || value.chars().any(|character| character.is_control()) {
-                    bail!("系统代理应用后观察快照中的字符串无效");
-                }
-            }
+            validate_windows_snapshot_strings(
+                windows.proxy_server.as_deref(),
+                windows.proxy_override.as_deref(),
+                "系统代理应用后观察快照中的字符串无效",
+            )?;
         }
         ObservedSystemProxy::Gnome(gnome) => {
             validate_original(&OriginalSystemProxy {
@@ -1016,11 +1034,82 @@ mod tests {
             ..Default::default()
         };
         assert!(SystemProxyOwnership::with_original("127.0.0.1:31181", Some(invalid)).is_err());
-        let oversized = OriginalSystemProxy {
+        let invalid_override = OriginalSystemProxy {
+            proxy_override: Some("bad\nvalue".into()),
+            ..Default::default()
+        };
+        assert!(
+            SystemProxyOwnership::with_original("127.0.0.1:31181", Some(invalid_override)).is_err()
+        );
+        let oversized_server = OriginalSystemProxy {
+            proxy_server: Some("a".repeat(WINDOWS_PROXY_SERVER_MAX_BYTES + 1)),
+            ..Default::default()
+        };
+        assert!(
+            SystemProxyOwnership::with_original("127.0.0.1:31181", Some(oversized_server)).is_err()
+        );
+        let oversized_override = OriginalSystemProxy {
+            proxy_override: Some("a".repeat(WINDOWS_PROXY_OVERRIDE_MAX_BYTES + 1)),
+            ..Default::default()
+        };
+        assert!(
+            SystemProxyOwnership::with_original("127.0.0.1:31181", Some(oversized_override))
+                .is_err()
+        );
+        let large_override = OriginalSystemProxy {
             proxy_override: Some("a".repeat(8193)),
             ..Default::default()
         };
-        assert!(SystemProxyOwnership::with_original("127.0.0.1:31181", Some(oversized)).is_err());
+        assert!(
+            SystemProxyOwnership::with_original("127.0.0.1:31181", Some(large_override)).is_ok()
+        );
+    }
+
+    #[test]
+    fn legacy_dev_sidecar_sized_proxy_override_snapshot_round_trips() {
+        let home = temp_home();
+        // 1385 entries joined with ';' mirrors the ~19 KiB override left by
+        // older dev-sidecar versions (above the previous 8 KiB bound).
+        let legacy_override = ["*.example.com"; 1385].join(";");
+        assert!(legacy_override.len() > WINDOWS_PROXY_SERVER_MAX_BYTES);
+        let original = OriginalSystemProxy {
+            proxy_enable: Some(0),
+            proxy_server: Some("127.0.0.1:31181".into()),
+            proxy_override: Some(legacy_override),
+            ..Default::default()
+        };
+        let applied = expected_applied_observation("127.0.0.1:31181", &[], Some(&original))
+            .unwrap()
+            .unwrap();
+        enable_with_applied_backend(
+            &home,
+            "127.0.0.1:31181",
+            &[],
+            Some(original.clone()),
+            Some(applied),
+            |_, _| Ok(()),
+            |_| Ok(()),
+            || panic!("status must not run on successful enable"),
+        )
+        .unwrap();
+        let record = load_ownership(&home).unwrap().unwrap();
+        assert_eq!(record.original.as_ref(), Some(&original));
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn applied_windows_override_accepts_the_largest_configured_bypass_list() {
+        let bypass: Vec<String> = (0..128).map(|_| "a".repeat(1024)).collect();
+        let original = OriginalSystemProxy::default();
+        let applied = expected_applied_observation("127.0.0.1:31181", &bypass, Some(&original))
+            .unwrap()
+            .unwrap();
+        let ObservedSystemProxy::Windows(windows) = &applied else {
+            panic!("expected Windows applied snapshot");
+        };
+        assert!(windows.proxy_override.as_deref().unwrap().len() > WINDOWS_PROXY_SERVER_MAX_BYTES);
+        SystemProxyOwnership::with_observation("127.0.0.1:31181", Some(original), Some(applied))
+            .unwrap();
     }
 
     #[test]
@@ -1229,10 +1318,32 @@ mod tests {
         assert!(
             SystemProxyOwnership::with_observation("127.0.0.1:31181", None, Some(invalid)).is_err()
         );
-        let oversized = windows_observed(Some(1), "127.0.0.1:31181", Some(&"a".repeat(8193)));
+        let oversized_server = windows_observed(
+            Some(1),
+            &"a".repeat(WINDOWS_PROXY_SERVER_MAX_BYTES + 1),
+            None,
+        );
         assert!(
-            SystemProxyOwnership::with_observation("127.0.0.1:31181", None, Some(oversized))
+            SystemProxyOwnership::with_observation("127.0.0.1:31181", None, Some(oversized_server))
                 .is_err()
+        );
+        let oversized_override = windows_observed(
+            Some(1),
+            "127.0.0.1:31181",
+            Some(&"a".repeat(WINDOWS_PROXY_OVERRIDE_MAX_BYTES + 1)),
+        );
+        assert!(
+            SystemProxyOwnership::with_observation(
+                "127.0.0.1:31181",
+                None,
+                Some(oversized_override)
+            )
+            .is_err()
+        );
+        let large_override = windows_observed(Some(1), "127.0.0.1:31181", Some(&"a".repeat(8193)));
+        assert!(
+            SystemProxyOwnership::with_observation("127.0.0.1:31181", None, Some(large_override))
+                .is_ok()
         );
     }
 

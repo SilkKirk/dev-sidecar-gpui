@@ -40,10 +40,10 @@
 | HTTPS MITM | ✅ 已实现（按需） | 与上游默认“广泛拦截”不同 |
 | HTTP/HTTPS 单端口代理 | ✅ 已实现 | 默认 `127.0.0.1:31181` |
 | 规则热更新 | ✅ 已实现 | 切换开关时原子替换规则表 |
-| 流量统计 / 最近请求 / JSONL 日志 | ✅ 已实现；可靠性待补 | 查询串与请求头不落盘；写失败静默、无轮转等限制见新方案 W08 |
+| 流量统计 / 最近请求 / JSONL 日志 | ✅ 已实现；可靠性待补 | 查询串与请求头不落盘；默认 16 MiB/保留 4 份轮转、私有权限、跨进程 OS 文件锁与写失败健康告警（W08）已实现；真实磁盘满/只读挂载/ACL 拒绝与多进程长跑仍待实机验证 |
 | 原生桌面 UI | ✅ 已实现 | 八个页面；无 Vue/WebView |
 | 只读当前生效概览 | ✅ 已实现（只读，未实机验证） | 关于页展示配置来源（现有文件/首次生成/失败回退默认）、已保存与运行中实际监听、当前内存行为配置、规则启用数、工具链 Applied/Modified/Invalid 计数、系统代理能力/读取状态/归属标记及未验证边界；不编辑 JSON5、不写配置。首批 `ds-gpui` 纯逻辑测试覆盖来源与监听/健康摘要，不测渲染细节 |
-| Windows 当前用户系统代理 | ✅ 已实现（老版本可恢复性仍有边界） | 启动自动/手动设置，停止/退出恢复；原值快照/恢复仅 fake 与静态核对，真实注册表重启仍待用户实机；状态读取/解析失败已改为可观察错误，不再伪装未开启，完整事务见新方案 W04 |
+| Windows 当前用户系统代理 | ✅ 已实现（老版本可恢复性仍有边界） | 启动自动/手动设置，停止/退出恢复；原值快照/恢复仅 fake 与静态核对，真实注册表重启仍待用户实机；状态读取/解析失败已改为可观察错误，不再伪装未开启，完整事务见新方案 W04；Windows 快照按字段限长（`ProxyServer` 8 KiB、`ProxyOverride` 原值与 `applied` 256 KiB），`system_proxy.bypass` 在配置加载/保存时即按共享规则校验 |
 | Git / npm / pip / Yarn Classic / Yarn Berry 本地代理配置 | ✅ 已实现（工具链迁移增量） | 显式应用、状态检查与快照恢复；代理动作只写用户级代理键，不关闭 TLS 校验、不写环境变量（包源有独立显式预设，Yarn 不生成片段）；Yarn Classic 支持 `~/.yarnrc` 的 `proxy`/`https-proxy`/`registry`，Yarn Berry 支持用户主目录 `~/.yarnrc.yml` 顶层 `httpProxy`/`httpsProxy`/`npmRegistryServer`（不改项目级 rc，可能被更近层配置覆盖），两者复用快照与脱敏展示；Git 可按 `toolchain.git_no_proxy` 写入精确主机/单标签 `*` 的 URL 级空代理覆盖并随快照清理旧覆盖；应用私有快照用原子私有写入，Windows ACL 已实现但真实工具配置/崩溃恢复仍见新方案 W10 |
 | npm / pip / Yarn HTTPS 包源预设切换 | ✅ 已实现（工具链迁移增量） | npm 官方/npmmirror/腾讯云/华为云（registry）、pip 官方/清华/阿里云/腾讯云/华为云（[global] index-url）；Yarn Classic 复用 npm 预设写 `registry`，Yarn Berry 写顶层 `npmRegistryServer`；预设表由 core `package_source_presets` 统一提供并测试校验；显式按钮、HTTPS-only、与代理共用原文快照；仅管理 `registry`/`[global] index-url`，不清理其他范围或 extra 源；代理停止/退出只清除代理，显式包源持久保留至手动整体恢复；开发工具卡片只读脱敏展示当前文件实际源（区别于已应用快照） |
 | DoH 解析、候选 IP 延迟测速、GitHub 分层诊断 | ✅ 已实现（只读诊断） | 固定 `github.com:443`，手动触发；系统 DNS + DoH A 记录（AliDNS / DNSPod / 360 地区优先，Google / Cloudflare 国际回退）+ 最多 4 个候选 TCP 延迟 + TLS + HTTP；结果仅存内存 |
@@ -59,7 +59,7 @@
 | 开机自启 | ✅ 已实现（Windows 用户级，未实机验证） | 只管理 HKCU Run 的 `DevSidecarGPUI` 显式开关；非 Windows、托盘与登录后自动启代理未实现 |
 | 托盘、自动更新、安装包签名 | ❌ 未迁移 | 当前产物为单个未签名 `.exe`；Windows 用户级开机自启见上一行 |
 | HTTP/2、HTTP/3 | ❌ 未实现（RFC 4.5 预研完成，暂缓实现） | CONNECT 不透明 TCP 隧道可承载客户端到目标的 h2（不解析）；h3 为 QUIC/UDP，不能由当前 TCP CONNECT 承载。MITM 内层只解析 HTTP/1.1；未引入 h2/hyper/quinn，未广告 ALPN h2/h3。详见 `docs/RFC-4.5-HTTP2-HTTP3.md` |
-| WebSocket 升级穿透（HTTP/1.1 Upgrade） | ✅ 已实现；可选空闲超时 | 仅标准无请求体 `GET` + `Connection: Upgrade` + 唯一 `Upgrade: websocket`；上游受控升级头，`101` 后双向原始字节，非 101 按普通响应；`server.websocket_idle_timeout_secs` 默认 0，开启仅按双向原始字节活动计时，不解析帧、不设总寿命上限 |
+| WebSocket 升级穿透（HTTP/1.1 Upgrade） | ✅ 已实现；可选空闲超时 | 仅标准无请求体 `GET` + `Connection: Upgrade` + 唯一 `Upgrade: websocket`；上游受控升级头，`101` 后双向原始字节，非 101 按普通响应；`server.websocket_idle_timeout_secs` 默认 0，开启仅按双向原始字节活动计时；可选 `server.tunnel_total_timeout_secs`（默认 0 关闭）为确认的 WebSocket `101` 与不透明 CONNECT 提供建立后一次性总寿命；不解析帧、不做消息大小/速率限制，未新增握手审计元数据 |
 | 分块请求体（`Transfer-Encoding: chunked`） | ✅ 已实现（有界缓冲） | 支持分块扩展与 trailers；解码后的正文受 `max_request_body_bytes` 限制，向上游改发准确 `Content-Length`；其他传输编码与 TE+CL 冲突明确拒绝 |
 | `rewrite_host` 请求/响应头编辑 | ✅ 已实现（静态键值） | `request_headers` / `response_headers` 可设置或删除头；拒绝 Host、Content-Length、Transfer-Encoding、Connection、Expect、Content-Encoding 等受保护头；响应正文仍流式转发 |
 | 本地动作静态响应头 | ✅ 已实现（静态键值） | `redirect`/`block`/`mock` 的 `headers` 可补充 CORS/Cache-Control/Retry-After 等；拒绝 Content-Type、帧/逐跳/编码/升级/WebSocket 握手头，Redirect 另禁 Location；Content-Length 始终由实际正文生成 |
