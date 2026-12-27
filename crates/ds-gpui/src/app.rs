@@ -4515,12 +4515,12 @@ impl DevSidecarApp {
                 ),
             };
         let busy = self.system_proxy_ui.is_action_running();
-+        let server_line = if busy {
-+            format!("{server_line}（系统代理操作正在后台执行，完成后会自动刷新状态）")
-+        } else {
-+            server_line
-+        };
-         let (ownership_label, ownership_fg, ownership_bg) = if owned {
+        let server_line = if busy {
+            format!("{server_line}（系统代理操作正在后台执行，完成后会自动刷新状态）")
+        } else {
+            server_line
+        };
+        let (ownership_label, ownership_fg, ownership_bg) = if owned {
             if self.system_status.is_err() {
                 ("归属记录待确认", WARN, WARN_SOFT)
             } else {
