@@ -36,7 +36,7 @@
 | GitHub Release / archive / raw 镜像重定向 | ✅ 已实现 | 使用可替换的 `ghfast.top` 前缀 |
 | Google Fonts / AJAX / reCAPTCHA 改写 | ✅ 已实现 | 三个独立的 `rewrite_host` 规则 |
 | 阻断 / Mock / 直连放行 | ✅ 已实现 | `block` / `mock` / `pass` |
-| 本地 CA 与叶证书 | ✅ 已实现 | 只对命中规则的主机签发 |
+| 本地 CA 与叶证书 | ✅ 已实现 | 只对命中规则的主机签发；GPUI 启动 CA 准备与“重新生成根证书”已后台化（单在途、过期结果丢弃），安装/移除流程中的 `ensure` 仍同步 |
 | HTTPS MITM | ✅ 已实现（按需） | 与上游默认“广泛拦截”不同 |
 | HTTP/HTTPS 单端口代理 | ✅ 已实现 | 默认 `127.0.0.1:31181` |
 | 规则热更新 | ✅ 已实现 | 切换开关时原子替换规则表 |
