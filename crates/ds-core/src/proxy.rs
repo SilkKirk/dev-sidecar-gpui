@@ -1077,22 +1077,22 @@ async fn open_upstream_connection_once(
         };
         let tls_stream =
             match timeout(budget.io_timeout(), connector.connect(server_name, tcp)).await {
-            Ok(Ok(tls)) => tls,
-            Ok(Err(error)) => {
-                return Err((
-                    format!("连接上游 TLS `{server_name_text}` 失败: {error}"),
-                    502,
-                    "Bad Gateway",
-                ));
-            }
-            Err(_) => {
-                return Err((
-                    format!("上游 TLS 握手超时: {server_name_text}"),
-                    504,
-                    "Gateway Timeout",
-                ));
-            }
-        };
+                Ok(Ok(tls)) => tls,
+                Ok(Err(error)) => {
+                    return Err((
+                        format!("连接上游 TLS `{server_name_text}` 失败: {error}"),
+                        502,
+                        "Bad Gateway",
+                    ));
+                }
+                Err(_) => {
+                    return Err((
+                        format!("上游 TLS 握手超时: {server_name_text}"),
+                        504,
+                        "Gateway Timeout",
+                    ));
+                }
+            };
         Ok(Box::new(tls_stream))
     } else {
         Ok(Box::new(tcp))
@@ -1137,7 +1137,8 @@ async fn send_upstream_request(
     first: &mut [u8],
 ) -> std::result::Result<usize, (String, u16, &'static str)> {
     if let Err(error) =
-        write_and_flush_with_timeout(upstream, outbound, budget.io_timeout(), "向上游发送请求").await
+        write_and_flush_with_timeout(upstream, outbound, budget.io_timeout(), "向上游发送请求")
+            .await
     {
         return Err((error, 502, "Bad Gateway"));
     }
@@ -1520,22 +1521,10 @@ where
             )
         })?;
         if size == 0 {
-            write_streaming_upstream_bytes(
-                upstream,
-                &line,
-                budget,
-                upstream_host,
-                upstream_port,
-            )
-            .await?;
-            write_streaming_upstream_bytes(
-                upstream,
-                b"\r\n",
-                budget,
-                upstream_host,
-                upstream_port,
-            )
-            .await?;
+            write_streaming_upstream_bytes(upstream, &line, budget, upstream_host, upstream_port)
+                .await?;
+            write_streaming_upstream_bytes(upstream, b"\r\n", budget, upstream_host, upstream_port)
+                .await?;
             let mut trailer_bytes = 0usize;
             loop {
                 let trailer = reader.read_line(MAX_CHUNK_LINE_BYTES, "trailer 行").await?;
@@ -1553,14 +1542,8 @@ where
             }
             // Trailer fields are intentionally not forwarded; terminate the
             // chunked body with an empty trailer section.
-            write_streaming_upstream_bytes(
-                upstream,
-                b"\r\n",
-                budget,
-                upstream_host,
-                upstream_port,
-            )
-            .await?;
+            write_streaming_upstream_bytes(upstream, b"\r\n", budget, upstream_host, upstream_port)
+                .await?;
             break;
         }
         if size > max_body.saturating_sub(decoded_total) {
@@ -1570,34 +1553,16 @@ where
                 "Bad Request",
             ));
         }
-        write_streaming_upstream_bytes(
-            upstream,
-            &line,
-            budget,
-            upstream_host,
-            upstream_port,
-        )
-        .await?;
-        write_streaming_upstream_bytes(
-            upstream,
-            b"\r\n",
-            budget,
-            upstream_host,
-            upstream_port,
-        )
-        .await?;
+        write_streaming_upstream_bytes(upstream, &line, budget, upstream_host, upstream_port)
+            .await?;
+        write_streaming_upstream_bytes(upstream, b"\r\n", budget, upstream_host, upstream_port)
+            .await?;
         reader
             .forward_data(upstream, size, upstream_host, upstream_port)
             .await?;
         reader.consume_data_crlf().await?;
-        write_streaming_upstream_bytes(
-            upstream,
-            b"\r\n",
-            budget,
-            upstream_host,
-            upstream_port,
-        )
-        .await?;
+        write_streaming_upstream_bytes(upstream, b"\r\n", budget, upstream_host, upstream_port)
+            .await?;
         decoded_total += size;
     }
     match timeout(budget.idle_timeout(), upstream.flush()).await {
@@ -2393,14 +2358,7 @@ where
                 .await
             }
             ForwardedResponseReuse::Chunked => {
-                write_chunked_response_body(
-                    stream,
-                    &mut upstream,
-                    &head,
-                    body_prefix,
-                    budget,
-                )
-                .await
+                write_chunked_response_body(stream, &mut upstream, &head, body_prefix, budget).await
             }
             ForwardedResponseReuse::CloseDelimited => write_reframed_chunked_response_body(
                 stream,
@@ -2679,7 +2637,8 @@ where
             }
         };
         if let Err(error) =
-            response_write_with_timeout(stream, &head, budget.io_timeout(), "向客户端写入响应头").await
+            response_write_with_timeout(stream, &head, budget.io_timeout(), "向客户端写入响应头")
+                .await
         {
             record_traffic(
                 &state.stats,
@@ -2696,9 +2655,13 @@ where
             );
             return Ok(());
         }
-        if let Err(error) =
-            response_write_with_timeout(stream, &body_prefix, budget.io_timeout(), "向客户端写入响应")
-                .await
+        if let Err(error) = response_write_with_timeout(
+            stream,
+            &body_prefix,
+            budget.io_timeout(),
+            "向客户端写入响应",
+        )
+        .await
         {
             record_traffic(
                 &state.stats,
@@ -3324,8 +3287,7 @@ where
                 written = written.saturating_add(5);
                 return Ok(written);
             }
-            Ok(read) => match write_reframed_chunk(client, &buffer[..read], budget).await
-            {
+            Ok(read) => match write_reframed_chunk(client, &buffer[..read], budget).await {
                 Ok(bytes) => written = written.saturating_add(bytes),
                 Err(_) if budget.is_exhausted() => return Err(total_timeout_error(written)),
                 Err(error) => return Err((written, error)),
@@ -3352,9 +3314,15 @@ where
         "向客户端写入分块响应体",
     )
     .await?;
-    response_write_with_timeout(client, data, budget.io_timeout(), "向客户端写入分块响应体").await?;
-    response_write_with_timeout(client, b"\r\n", budget.io_timeout(), "向客户端写入分块响应体")
+    response_write_with_timeout(client, data, budget.io_timeout(), "向客户端写入分块响应体")
         .await?;
+    response_write_with_timeout(
+        client,
+        b"\r\n",
+        budget.io_timeout(),
+        "向客户端写入分块响应体",
+    )
+    .await?;
     Ok(header.len() as u64 + data.len() as u64 + 2)
 }
 
