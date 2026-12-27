@@ -455,6 +455,48 @@ impl Drop for RunningProxy {
     }
 }
 
+/// Shared wall-clock budget for one forwarded HTTP exchange.
+///
+/// The deadline is anchored at the request's `started` instant and shared by
+/// request-body reads, upstream connect/TLS, request writes, response-head
+/// reads, response-body relays and the final flush/shutdown. Every I/O waits
+/// for at most `per_io` *and* the remaining budget, so later phases cannot
+/// restart the total wall-clock limit.
+#[derive(Clone, Copy)]
+struct TransferBudget {
+    deadline: Instant,
+    per_io: Duration,
+    total: Duration,
+}
+
+impl TransferBudget {
+    fn new(started: Instant, per_io: Duration, total: Duration) -> Self {
+        Self {
+            deadline: started + total,
+            per_io,
+            total,
+        }
+    }
+
+    /// Remaining wall-clock budget; zero once the deadline has passed.
+    fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    /// Timeout for one I/O step: the smaller of the per-I/O limit and the
+    /// remaining total budget.
+    fn io_timeout(&self) -> Duration {
+        self.per_io.min(self.remaining())
+    }
+
+    /// Timeout for a locally generated status/error response. These writes are
+    /// bounded by the per-I/O limit even after the forwarding budget is spent,
+    /// so the client still receives the mapped 400/502/503/504 status.
+    fn local_response_timeout(&self) -> Duration {
+        self.per_io
+    }
+}
+
 async fn handle_connection(mut stream: TcpStream, state: Arc<ProxyRuntime>) -> Result<()> {
     let started = Instant::now();
     let (head, rest) = timeout(
@@ -525,6 +567,11 @@ async fn handle_connect(
     // can carry query parameters and credentials that must stay out of JSONL.
     let (host, port) = split_host_port(&head.target, 443).context("无效的 CONNECT 目标")?;
     let host = normalize_host(&host);
+    let budget = TransferBudget::new(
+        started,
+        Duration::from_millis(state.options.timeout_ms),
+        Duration::from_millis(state.options.transfer_total_timeout_ms),
+    );
     if !state.request_rate.try_acquire(Instant::now()) {
         let message = format!(
             "请求速率超过上限（{} 次/秒），请稍后重试",
@@ -536,7 +583,7 @@ async fn handle_connect(
             "Too Many Requests",
             &text_headers(),
             message.as_bytes(),
-            Duration::from_millis(state.options.timeout_ms),
+            budget.local_response_timeout(),
         )
         .await;
         record_traffic(
@@ -572,7 +619,7 @@ async fn handle_connect(
                     "Bad Gateway",
                     &text_headers(),
                     message.as_bytes(),
-                    Duration::from_millis(state.options.timeout_ms),
+                    budget.local_response_timeout(),
                 )
                 .await;
                 record_traffic(
@@ -591,7 +638,7 @@ async fn handle_connect(
                 return Ok(());
             }
         };
-        let handshake_timeout = Duration::from_millis(state.options.timeout_ms);
+        let handshake_timeout = budget.io_timeout();
         write_and_flush_with_timeout(
             &mut client,
             b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: dev-sidecar-gpui\r\n\r\n",
@@ -603,9 +650,9 @@ async fn handle_connect(
         .context("无法回复 CONNECT 200")?;
 
         let acceptor = TlsAcceptor::from(server_config);
-        let mut tls = match acceptor.accept(client).await {
-            Ok(tls) => tls,
-            Err(error) => {
+        let mut tls = match timeout(budget.io_timeout(), acceptor.accept(client)).await {
+            Ok(Ok(tls)) => tls,
+            Ok(Err(error)) => {
                 let message = format!("客户端 TLS 握手失败: {error}");
                 record_traffic(
                     &state.stats,
@@ -622,11 +669,33 @@ async fn handle_connect(
                 );
                 return Ok(());
             }
+            Err(_) => {
+                let message = "客户端 TLS 握手超时".to_string();
+                record_traffic(
+                    &state.stats,
+                    "CONNECT",
+                    &host,
+                    "/",
+                    "TLS 握手超时",
+                    Outcome::Failed,
+                    None,
+                    None,
+                    started,
+                    0,
+                    Some(message),
+                );
+                return Ok(());
+            }
         };
 
-        let (inner_head, rest) = match read_head(&mut tls, state.options.max_header_bytes).await {
-            Ok(value) => value,
-            Err(error) => {
+        let (inner_head, rest) = match timeout(
+            budget.io_timeout(),
+            read_head(&mut tls, state.options.max_header_bytes),
+        )
+        .await
+        {
+            Ok(Ok(value)) => value,
+            Ok(Err(error)) => {
                 record_traffic(
                     &state.stats,
                     "CONNECT",
@@ -639,6 +708,22 @@ async fn handle_connect(
                     Instant::now(),
                     0,
                     Some(format!("{error:#}")),
+                );
+                return Ok(());
+            }
+            Err(_) => {
+                record_traffic(
+                    &state.stats,
+                    "CONNECT",
+                    &host,
+                    "/",
+                    "TLS 解密请求超时",
+                    Outcome::Failed,
+                    None,
+                    None,
+                    Instant::now(),
+                    0,
+                    Some("等待解密请求头超时".to_string()),
                 );
                 return Ok(());
             }
@@ -664,14 +749,13 @@ async fn handle_connect(
             "目标 {host}:{port} 的并发连接数已达上限（{}），请稍后重试",
             state.options.max_concurrent_per_target
         );
-        let timeout_duration = Duration::from_millis(state.options.timeout_ms);
         let _ = write_simple_response_with_timeout(
             &mut client,
             503,
             "Service Unavailable",
             &text_headers(),
             message.as_bytes(),
-            timeout_duration,
+            budget.local_response_timeout(),
         )
         .await;
         record_traffic(
@@ -689,8 +773,8 @@ async fn handle_connect(
         );
         return Ok(());
     };
-    let timeout_duration = Duration::from_millis(state.options.timeout_ms);
-    let mut upstream = match connect_tcp_with_route(&state, &host, port, timeout_duration).await {
+    let mut upstream = match connect_tcp_with_route(&state, &host, port, budget.io_timeout()).await
+    {
         Ok(stream) => stream,
         Err((message, status, reason)) => {
             let _ = write_simple_response_with_timeout(
@@ -699,7 +783,7 @@ async fn handle_connect(
                 reason,
                 &text_headers(),
                 message.as_bytes(),
-                timeout_duration,
+                budget.local_response_timeout(),
             )
             .await;
             record_traffic(
@@ -726,7 +810,7 @@ async fn handle_connect(
     write_and_flush_with_timeout(
         &mut client,
         b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: dev-sidecar-gpui\r\n\r\n",
-        timeout_duration,
+        budget.io_timeout(),
         "回复客户端 CONNECT 200",
     )
     .await
@@ -901,19 +985,19 @@ struct UpstreamConnectSpec<'a> {
     port: u16,
     sni: Option<&'a str>,
     insecure: bool,
-    timeout: Duration,
     route_target: Option<&'a str>,
 }
 
 async fn open_upstream_connection(
     state: &ProxyRuntime,
     spec: &UpstreamConnectSpec<'_>,
+    budget: TransferBudget,
 ) -> std::result::Result<Box<dyn IoStream>, (String, u16, &'static str)> {
     with_route_fallback(
         &state.dns_router,
         spec.route_target.unwrap_or(""),
-        |ip| async move { open_upstream_connection_once(state, spec, Some(ip)).await },
-        || async move { open_upstream_connection_once(state, spec, None).await },
+        |ip| async move { open_upstream_connection_once(state, spec, Some(ip), budget).await },
+        || async move { open_upstream_connection_once(state, spec, None, budget).await },
     )
     .await
 }
@@ -922,6 +1006,7 @@ async fn open_upstream_connection_once(
     state: &ProxyRuntime,
     spec: &UpstreamConnectSpec<'_>,
     route_ip: Option<IpAddr>,
+    budget: TransferBudget,
 ) -> std::result::Result<Box<dyn IoStream>, (String, u16, &'static str)> {
     let UpstreamConnectSpec {
         scheme,
@@ -929,7 +1014,6 @@ async fn open_upstream_connection_once(
         port: upstream_port,
         sni: upstream_sni,
         insecure: insecure_upstream,
-        timeout: timeout_duration,
         route_target: _,
     } = *spec;
     let connect = async {
@@ -938,7 +1022,7 @@ async fn open_upstream_connection_once(
             None => TcpStream::connect((upstream_host, upstream_port)).await,
         }
     };
-    let tcp = match timeout(timeout_duration, connect).await {
+    let tcp = match timeout(budget.io_timeout(), connect).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(error)) => {
             let via = route_ip
@@ -978,8 +1062,8 @@ async fn open_upstream_connection_once(
                 ));
             }
         };
-        let tls_stream = match timeout(timeout_duration, connector.connect(server_name, tcp)).await
-        {
+        let tls_stream =
+            match timeout(budget.io_timeout(), connector.connect(server_name, tcp)).await {
             Ok(Ok(tls)) => tls,
             Ok(Err(error)) => {
                 return Err((
@@ -1034,13 +1118,13 @@ async fn send_upstream_request(
     upstream: &mut Box<dyn IoStream>,
     outbound: &[u8],
     pending_upgrade_bytes: &[u8],
-    timeout_duration: Duration,
+    budget: TransferBudget,
     upstream_host: &str,
     upstream_port: u16,
     first: &mut [u8],
 ) -> std::result::Result<usize, (String, u16, &'static str)> {
     if let Err(error) =
-        write_and_flush_with_timeout(upstream, outbound, timeout_duration, "向上游发送请求").await
+        write_and_flush_with_timeout(upstream, outbound, budget.io_timeout(), "向上游发送请求").await
     {
         return Err((error, 502, "Bad Gateway"));
     }
@@ -1048,14 +1132,14 @@ async fn send_upstream_request(
         && let Err(error) = write_and_flush_with_timeout(
             upstream,
             pending_upgrade_bytes,
-            timeout_duration,
+            budget.io_timeout(),
             "发送 WebSocket 升级初始数据",
         )
         .await
     {
         return Err((error, 502, "Bad Gateway"));
     }
-    match timeout(timeout_duration, upstream.read(first)).await {
+    match timeout(budget.io_timeout(), upstream.read(first)).await {
         Ok(Ok(0)) => Err(("上游返回了空响应".to_string(), 502, "Bad Gateway")),
         Ok(Ok(read)) => Ok(read),
         Ok(Err(error)) => Err((format!("读取上游响应失败: {error}"), 502, "Bad Gateway")),
@@ -1072,8 +1156,9 @@ async fn send_upstream_request(
 /// The outbound head already carries the original Content-Length (after
 /// protected headers were stripped/rebuilt), and exactly that many bytes are
 /// relayed in bounded chunks. The entire body is never buffered; each client
-/// read and upstream write is bounded by `timeout_duration`. Streaming
-/// requests never use the upstream pool or automatic retry.
+/// read and upstream write uses `budget.io_timeout()` (the per-I/O limit capped
+/// by the remaining shared total budget). Streaming requests never use the
+/// upstream pool or automatic retry.
 #[allow(clippy::too_many_arguments)]
 async fn send_streaming_upstream_request<S>(
     upstream: &mut Box<dyn IoStream>,
@@ -1081,7 +1166,7 @@ async fn send_streaming_upstream_request<S>(
     client: &mut S,
     initial_body: &[u8],
     body_length: usize,
-    timeout_duration: Duration,
+    budget: TransferBudget,
     upstream_host: &str,
     upstream_port: u16,
     first: &mut [u8],
@@ -1089,7 +1174,7 @@ async fn send_streaming_upstream_request<S>(
 where
     S: AsyncRead + Unpin,
 {
-    match timeout(timeout_duration, upstream.write_all(outbound_head)).await {
+    match timeout(budget.io_timeout(), upstream.write_all(outbound_head)).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
             return Err((format!("向上游发送请求失败: {error}"), 502, "Bad Gateway"));
@@ -1102,7 +1187,7 @@ where
             ));
         }
     }
-    match timeout(timeout_duration, upstream.flush()).await {
+    match timeout(budget.io_timeout(), upstream.flush()).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
             return Err((format!("刷新上游连接失败: {error}"), 502, "Bad Gateway"));
@@ -1120,7 +1205,7 @@ where
     let initial_take = initial_body.len().min(remaining);
     if initial_take > 0 {
         match timeout(
-            timeout_duration,
+            budget.io_timeout(),
             upstream.write_all(&initial_body[..initial_take]),
         )
         .await
@@ -1141,7 +1226,8 @@ where
     let mut buffer = [0u8; 16 * 1024];
     while remaining > 0 {
         let want = remaining.min(buffer.len());
-        let read = match timeout(timeout_duration, client.read(&mut buffer[..want])).await {
+        let io_timeout = budget.io_timeout();
+        let read = match timeout(io_timeout, client.read(&mut buffer[..want])).await {
             Ok(Ok(0)) => return Err(("请求体提前结束".to_string(), 400, "Bad Request")),
             Ok(Ok(read)) => read,
             Ok(Err(error)) => {
@@ -1149,16 +1235,13 @@ where
             }
             Err(_) => {
                 return Err((
-                    format!(
-                        "等待客户端请求体超时（{} ms）",
-                        timeout_duration.as_millis()
-                    ),
+                    format!("等待客户端请求体超时（{} ms）", io_timeout.as_millis()),
                     400,
                     "Bad Request",
                 ));
             }
         };
-        match timeout(timeout_duration, upstream.write_all(&buffer[..read])).await {
+        match timeout(budget.io_timeout(), upstream.write_all(&buffer[..read])).await {
             Ok(Ok(())) => remaining -= read,
             Ok(Err(error)) => {
                 return Err((format!("向上游发送请求体失败: {error}"), 502, "Bad Gateway"));
@@ -1172,7 +1255,7 @@ where
             }
         }
     }
-    match timeout(timeout_duration, upstream.flush()).await {
+    match timeout(budget.io_timeout(), upstream.flush()).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
             return Err((format!("刷新上游请求体失败: {error}"), 502, "Bad Gateway"));
@@ -1185,7 +1268,7 @@ where
             ));
         }
     }
-    match timeout(timeout_duration, upstream.read(first)).await {
+    match timeout(budget.io_timeout(), upstream.read(first)).await {
         Ok(Ok(0)) => Err(("上游返回了空响应".to_string(), 502, "Bad Gateway")),
         Ok(Ok(read)) => Ok(read),
         Ok(Err(error)) => Err((format!("读取上游响应失败: {error}"), 502, "Bad Gateway")),
@@ -1200,14 +1283,14 @@ where
 async fn write_streaming_upstream_bytes(
     upstream: &mut Box<dyn IoStream>,
     bytes: &[u8],
-    timeout_duration: Duration,
+    budget: TransferBudget,
     upstream_host: &str,
     upstream_port: u16,
 ) -> std::result::Result<(), (String, u16, &'static str)> {
     if bytes.is_empty() {
         return Ok(());
     }
-    match timeout(timeout_duration, upstream.write_all(bytes)).await {
+    match timeout(budget.io_timeout(), upstream.write_all(bytes)).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err((format!("向上游发送请求体失败: {error}"), 502, "Bad Gateway")),
         Err(_) => Err((
@@ -1226,7 +1309,7 @@ struct ClientChunkedUploadReader<'a, S> {
     client: &'a mut S,
     buffer: Vec<u8>,
     position: usize,
-    timeout_duration: Duration,
+    budget: TransferBudget,
 }
 
 impl<'a, S> ClientChunkedUploadReader<'a, S>
@@ -1236,13 +1319,13 @@ where
     fn new(
         client: &'a mut S,
         initial: &[u8],
-        timeout_duration: Duration,
+        budget: TransferBudget,
     ) -> ClientChunkedUploadReader<'a, S> {
         ClientChunkedUploadReader {
             client,
             buffer: initial.to_vec(),
             position: 0,
-            timeout_duration,
+            budget,
         }
     }
 
@@ -1252,7 +1335,8 @@ where
             self.position = 0;
         }
         let mut chunk = [0u8; 16 * 1024];
-        match timeout(self.timeout_duration, self.client.read(&mut chunk)).await {
+        let io_timeout = self.budget.io_timeout();
+        match timeout(io_timeout, self.client.read(&mut chunk)).await {
             Ok(Ok(0)) => Ok(false),
             Ok(Ok(read)) => {
                 self.buffer.extend_from_slice(&chunk[..read]);
@@ -1260,10 +1344,7 @@ where
             }
             Ok(Err(error)) => Err((format!("读取客户端请求体失败: {error}"), 400, "Bad Request")),
             Err(_) => Err((
-                format!(
-                    "等待客户端请求体超时（{} ms）",
-                    self.timeout_duration.as_millis()
-                ),
+                format!("等待客户端请求体超时（{} ms）", io_timeout.as_millis()),
                 400,
                 "Bad Request",
             )),
@@ -1324,7 +1405,7 @@ where
             write_streaming_upstream_bytes(
                 upstream,
                 &self.buffer[self.position..self.position + take],
-                self.timeout_duration,
+                self.budget,
                 upstream_host,
                 upstream_port,
             )
@@ -1372,7 +1453,7 @@ async fn send_chunked_streaming_upstream_request<S>(
     client: &mut S,
     initial_body: &[u8],
     max_body: usize,
-    timeout_duration: Duration,
+    budget: TransferBudget,
     upstream_host: &str,
     upstream_port: u16,
     first: &mut [u8],
@@ -1380,7 +1461,7 @@ async fn send_chunked_streaming_upstream_request<S>(
 where
     S: AsyncRead + Unpin,
 {
-    match timeout(timeout_duration, upstream.write_all(outbound_head)).await {
+    match timeout(budget.io_timeout(), upstream.write_all(outbound_head)).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
             return Err((format!("向上游发送请求失败: {error}"), 502, "Bad Gateway"));
@@ -1393,7 +1474,7 @@ where
             ));
         }
     }
-    match timeout(timeout_duration, upstream.flush()).await {
+    match timeout(budget.io_timeout(), upstream.flush()).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
             return Err((format!("刷新上游连接失败: {error}"), 502, "Bad Gateway"));
@@ -1407,7 +1488,7 @@ where
         }
     }
 
-    let mut reader = ClientChunkedUploadReader::new(client, initial_body, timeout_duration);
+    let mut reader = ClientChunkedUploadReader::new(client, initial_body, budget);
     let mut decoded_total = 0usize;
     loop {
         let line = reader.read_line(MAX_CHUNK_LINE_BYTES, "分块长度行").await?;
@@ -1429,7 +1510,7 @@ where
             write_streaming_upstream_bytes(
                 upstream,
                 &line,
-                timeout_duration,
+                budget,
                 upstream_host,
                 upstream_port,
             )
@@ -1437,7 +1518,7 @@ where
             write_streaming_upstream_bytes(
                 upstream,
                 b"\r\n",
-                timeout_duration,
+                budget,
                 upstream_host,
                 upstream_port,
             )
@@ -1462,7 +1543,7 @@ where
             write_streaming_upstream_bytes(
                 upstream,
                 b"\r\n",
-                timeout_duration,
+                budget,
                 upstream_host,
                 upstream_port,
             )
@@ -1479,7 +1560,7 @@ where
         write_streaming_upstream_bytes(
             upstream,
             &line,
-            timeout_duration,
+            budget,
             upstream_host,
             upstream_port,
         )
@@ -1487,7 +1568,7 @@ where
         write_streaming_upstream_bytes(
             upstream,
             b"\r\n",
-            timeout_duration,
+            budget,
             upstream_host,
             upstream_port,
         )
@@ -1499,14 +1580,14 @@ where
         write_streaming_upstream_bytes(
             upstream,
             b"\r\n",
-            timeout_duration,
+            budget,
             upstream_host,
             upstream_port,
         )
         .await?;
         decoded_total += size;
     }
-    match timeout(timeout_duration, upstream.flush()).await {
+    match timeout(budget.io_timeout(), upstream.flush()).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
             return Err((format!("刷新上游请求体失败: {error}"), 502, "Bad Gateway"));
@@ -1519,7 +1600,7 @@ where
             ));
         }
     }
-    match timeout(timeout_duration, upstream.read(first)).await {
+    match timeout(budget.io_timeout(), upstream.read(first)).await {
         Ok(Ok(0)) => Err(("上游返回了空响应".to_string(), 502, "Bad Gateway")),
         Ok(Ok(read)) => Ok(read),
         Ok(Err(error)) => Err((format!("读取上游响应失败: {error}"), 502, "Bad Gateway")),
@@ -1547,6 +1628,11 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let method = head.method.clone();
+    let budget = TransferBudget::new(
+        started,
+        Duration::from_millis(state.options.timeout_ms),
+        Duration::from_millis(state.options.transfer_total_timeout_ms),
+    );
     let allow_local_keep_alive = local_keep_alive_allowed(head, rest.len());
     let target = match parse_request_target(head, scheme, fallback_host, fallback_port) {
         Ok(target) => target,
@@ -1558,7 +1644,7 @@ where
                 "Bad Request",
                 &text_headers(),
                 message.as_bytes(),
-                Duration::from_millis(state.options.timeout_ms),
+                budget.local_response_timeout(),
             )
             .await;
             record_traffic(
@@ -1596,7 +1682,7 @@ where
             "Too Many Requests",
             &text_headers(),
             message.as_bytes(),
-            Duration::from_millis(state.options.timeout_ms),
+            budget.local_response_timeout(),
         )
         .await;
         record_traffic(
@@ -1653,7 +1739,7 @@ where
                     &response_headers,
                     body.as_bytes(),
                     allow_local_keep_alive,
-                    Duration::from_millis(state.options.timeout_ms),
+                    budget.local_response_timeout(),
                 )
                 .await
                 .is_ok();
@@ -1694,7 +1780,7 @@ where
                     &response_headers,
                     body.as_bytes(),
                     allow_local_keep_alive,
-                    Duration::from_millis(state.options.timeout_ms),
+                    budget.local_response_timeout(),
                 )
                 .await
                 .is_ok();
@@ -1733,7 +1819,7 @@ where
                     &response_headers,
                     body.as_bytes(),
                     allow_local_keep_alive,
-                    Duration::from_millis(state.options.timeout_ms),
+                    budget.local_response_timeout(),
                 )
                 .await
                 .is_ok();
@@ -1803,7 +1889,7 @@ where
             "Service Unavailable",
             &text_headers(),
             message.as_bytes(),
-            Duration::from_millis(state.options.timeout_ms),
+            budget.local_response_timeout(),
         )
         .await;
         record_traffic(
@@ -1844,7 +1930,7 @@ where
                     "Service Unavailable",
                     &text_headers(),
                     message.as_bytes(),
-                    Duration::from_millis(state.options.timeout_ms),
+                    budget.local_response_timeout(),
                 )
                 .await;
                 record_traffic(
@@ -1881,7 +1967,7 @@ where
                         "Service Unavailable",
                         &text_headers(),
                         message.as_bytes(),
-                        Duration::from_millis(state.options.timeout_ms),
+                        budget.local_response_timeout(),
                     )
                     .await;
                     record_traffic(
@@ -1914,8 +2000,8 @@ where
         )
     } else if let Some(kind) = streaming_plan {
         if request_expects_continue(head) {
-            let timeout_duration = Duration::from_millis(state.options.timeout_ms);
-            let sent = match timeout(timeout_duration, async {
+            let io_timeout = budget.io_timeout();
+            let sent = match timeout(io_timeout, async {
                 stream
                     .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
                     .await
@@ -1927,7 +2013,7 @@ where
                 Ok(result) => result,
                 Err(_) => Err(anyhow::anyhow!(
                     "向客户端发送 100 Continue 超时（{} ms 内未完成）",
-                    timeout_duration.as_millis()
+                    io_timeout.as_millis()
                 )),
             };
             if let Err(error) = sent {
@@ -1938,7 +2024,7 @@ where
                     "Bad Request",
                     &text_headers(),
                     message.as_bytes(),
-                    Duration::from_millis(state.options.timeout_ms),
+                    budget.local_response_timeout(),
                 )
                 .await;
                 record_traffic(
@@ -1966,7 +2052,7 @@ where
             Vec::new(),
         )
     } else {
-        let body_timeout = Duration::from_millis(state.options.timeout_ms);
+        let body_timeout = budget.io_timeout();
         let body_result = read_buffered_body_with_deadline(
             stream,
             head,
@@ -1984,7 +2070,7 @@ where
                     "Bad Request",
                     &text_headers(),
                     message.as_bytes(),
-                    Duration::from_millis(state.options.timeout_ms),
+                    budget.local_response_timeout(),
                 )
                 .await;
                 record_traffic(
@@ -2006,8 +2092,6 @@ where
         (body, Vec::new())
     };
 
-    let timeout_duration = Duration::from_millis(state.options.timeout_ms);
-    let total_timeout = Duration::from_millis(state.options.transfer_total_timeout_ms);
     // DNS routing applies only to an unmodified original whitelist target.
     // A rewrite to another host/port/SNI is an explicit different upstream and
     // must never inherit the original target's selected IP. Routed targets do
@@ -2090,9 +2174,9 @@ where
                     port: upstream_port,
                     sni: upstream_sni.as_deref(),
                     insecure: insecure_upstream,
-                    timeout: timeout_duration,
                     route_target: route_target.as_deref(),
                 },
+                budget,
             )
             .await
             {
@@ -2124,15 +2208,15 @@ where
                         stream,
                         initial_body,
                         body_length,
-                        timeout_duration,
+                        budget,
                         &upstream_host,
                         upstream_port,
                         &mut first,
                     );
-                    match timeout(total_timeout, future).await {
+                    match timeout(budget.remaining(), future).await {
                         Ok(result) => result,
                         Err(_) => Err((
-                            format!("流式上传超过总时限（{} ms）", total_timeout.as_millis()),
+                            format!("流式上传超过总时限（{} ms）", budget.total.as_millis()),
                             504,
                             "Gateway Timeout",
                         )),
@@ -2145,15 +2229,15 @@ where
                         stream,
                         initial_body,
                         state.options.max_request_body_bytes,
-                        timeout_duration,
+                        budget,
                         &upstream_host,
                         upstream_port,
                         &mut first,
                     );
-                    match timeout(total_timeout, future).await {
+                    match timeout(budget.remaining(), future).await {
                         Ok(result) => result,
                         Err(_) => Err((
-                            format!("流式上传超过总时限（{} ms）", total_timeout.as_millis()),
+                            format!("流式上传超过总时限（{} ms）", budget.total.as_millis()),
                             504,
                             "Gateway Timeout",
                         )),
@@ -2165,7 +2249,7 @@ where
                 &mut candidate,
                 &outbound,
                 &pending_upgrade_bytes,
-                timeout_duration,
+                budget,
                 &upstream_host,
                 upstream_port,
                 &mut first,
@@ -2214,7 +2298,7 @@ where
             &mut upstream,
             &first[..first_len],
             state.options.max_header_bytes,
-            timeout_duration,
+            budget,
         )
         .await
         {
@@ -2291,8 +2375,7 @@ where
                     &head,
                     body_prefix,
                     body_len,
-                    timeout_duration,
-                    total_timeout,
+                    budget,
                 )
                 .await
             }
@@ -2302,8 +2385,7 @@ where
                     &mut upstream,
                     &head,
                     body_prefix,
-                    timeout_duration,
-                    total_timeout,
+                    budget,
                 )
                 .await
             }
@@ -2312,15 +2394,14 @@ where
                 &mut upstream,
                 &head,
                 body_prefix,
-                timeout_duration,
-                total_timeout,
+                budget,
             )
             .await
             .map(|written| (written, false)),
         };
         match relay {
             Ok((written_bytes, upstream_clean)) => {
-                let _ = timeout(timeout_duration.min(total_timeout), stream.flush()).await;
+                let _ = timeout(budget.io_timeout(), stream.flush()).await;
                 if upstream_clean
                     && upstream_pool_request_eligible
                     && response_allows_upstream_keep_alive(raw_head)
@@ -2405,8 +2486,7 @@ where
                     &client_head,
                     body_prefix,
                     body_len,
-                    timeout_duration,
-                    total_timeout,
+                    budget,
                 )
                 .await
             }
@@ -2416,8 +2496,7 @@ where
                     &mut upstream,
                     &client_head,
                     body_prefix,
-                    timeout_duration,
-                    total_timeout,
+                    budget,
                 )
                 .await
             }
@@ -2426,7 +2505,7 @@ where
                 match response_write_with_timeout(
                     stream,
                     &client_head,
-                    timeout_duration,
+                    budget.io_timeout(),
                     "向客户端写入响应头",
                 )
                 .await
@@ -2438,8 +2517,8 @@ where
         };
         match relay {
             Ok((written_bytes, upstream_clean)) => {
-                let _ = timeout(timeout_duration.min(total_timeout), stream.flush()).await;
-                let _ = timeout(timeout_duration.min(total_timeout), stream.shutdown()).await;
+                let _ = timeout(budget.io_timeout(), stream.flush()).await;
+                let _ = timeout(budget.io_timeout(), stream.shutdown()).await;
                 if upstream_clean && response_allows_upstream_keep_alive(raw_head) {
                     state
                         .upstream_pool
@@ -2461,8 +2540,8 @@ where
                 return Ok(());
             }
             Err((written, message)) => {
-                let _ = timeout(timeout_duration.min(total_timeout), stream.flush()).await;
-                let _ = timeout(timeout_duration.min(total_timeout), stream.shutdown()).await;
+                let _ = timeout(budget.io_timeout(), stream.flush()).await;
+                let _ = timeout(budget.io_timeout(), stream.shutdown()).await;
                 record_traffic(
                     &state.stats,
                     &method,
@@ -2485,7 +2564,7 @@ where
         if let Err(error) = response_write_with_timeout(
             stream,
             response_prefix,
-            timeout_duration,
+            budget.io_timeout(),
             "向客户端写入响应",
         )
         .await
@@ -2512,8 +2591,7 @@ where
             upstream_status,
             websocket_upgrade,
             already_written,
-            timeout_duration,
-            total_timeout,
+            budget,
             state.options.websocket_idle_timeout_secs,
             state.options.tunnel_total_timeout_secs,
         )
@@ -2538,7 +2616,7 @@ where
             }
         }
     } else {
-        let header_timeout = timeout_duration.min(total_timeout);
+        let header_timeout = budget.io_timeout();
         let (head, body_prefix) = match timeout(
             header_timeout,
             read_rewritten_response_head(
@@ -2588,7 +2666,7 @@ where
             }
         };
         if let Err(error) =
-            response_write_with_timeout(stream, &head, timeout_duration, "向客户端写入响应头").await
+            response_write_with_timeout(stream, &head, budget.io_timeout(), "向客户端写入响应头").await
         {
             record_traffic(
                 &state.stats,
@@ -2606,7 +2684,7 @@ where
             return Ok(());
         }
         if let Err(error) =
-            response_write_with_timeout(stream, &body_prefix, timeout_duration, "向客户端写入响应")
+            response_write_with_timeout(stream, &body_prefix, budget.io_timeout(), "向客户端写入响应")
                 .await
         {
             record_traffic(
@@ -2631,8 +2709,7 @@ where
             upstream_status,
             websocket_upgrade,
             already_written,
-            timeout_duration,
-            total_timeout,
+            budget,
             state.options.websocket_idle_timeout_secs,
             state.options.tunnel_total_timeout_secs,
         )
@@ -2657,8 +2734,8 @@ where
             }
         }
     };
-    let _ = timeout(timeout_duration.min(total_timeout), stream.flush()).await;
-    let _ = timeout(timeout_duration.min(total_timeout), stream.shutdown()).await;
+    let _ = timeout(budget.io_timeout(), stream.flush()).await;
+    let _ = timeout(budget.io_timeout(), stream.shutdown()).await;
     record_traffic(
         &state.stats,
         &method,
@@ -2977,17 +3054,15 @@ async fn write_chunked_response_body<C, U>(
     upstream: &mut U,
     head: &[u8],
     body_prefix: &[u8],
-    timeout_duration: Duration,
-    total_timeout: Duration,
+    budget: TransferBudget,
 ) -> std::result::Result<(u64, bool), (u64, String)>
 where
     C: AsyncWrite + Unpin,
     U: AsyncRead + Unpin,
 {
     let mut written = 0u64;
-    let deadline = Instant::now() + total_timeout;
     if let Err(error) =
-        response_write_with_timeout(client, head, timeout_duration, "向客户端写入响应头").await
+        response_write_with_timeout(client, head, budget.io_timeout(), "向客户端写入响应头").await
     {
         return Err((written, error));
     }
@@ -2998,12 +3073,12 @@ where
     let mut trailer_bytes = 0usize;
     let mut pending = body_prefix.to_vec();
     loop {
-        if Instant::now() >= deadline {
+        if Instant::now() >= budget.deadline {
             return Err((
                 written,
                 format!(
                     "上游 chunked 响应体传输超过总时限（{} ms）",
-                    total_timeout.as_millis()
+                    budget.total.as_millis()
                 ),
             ));
         }
@@ -3129,7 +3204,7 @@ where
             if let Err(error) = response_write_with_timeout(
                 client,
                 &pending[..consumed],
-                timeout_duration,
+                budget.io_timeout(),
                 "向客户端写入 chunked 响应体",
             )
             .await
@@ -3146,7 +3221,7 @@ where
         let read = match response_read_with_timeout(
             upstream,
             &mut chunk,
-            timeout_duration,
+            budget.io_timeout(),
             "读取上游 chunked 响应体",
         )
         .await
@@ -3166,52 +3241,50 @@ async fn write_reframed_chunked_response_body<C, U>(
     upstream: &mut U,
     head: &[u8],
     body_prefix: &[u8],
-    timeout_duration: Duration,
-    total_timeout: Duration,
+    budget: TransferBudget,
 ) -> std::result::Result<u64, (u64, String)>
 where
     C: AsyncWrite + Unpin,
     U: AsyncRead + Unpin,
 {
     let mut written = 0u64;
-    let deadline = Instant::now() + total_timeout;
-    if Instant::now() >= deadline {
+    if Instant::now() >= budget.deadline {
         return Err((
             written,
             format!(
                 "无长度响应体传输超过总时限（{} ms）",
-                total_timeout.as_millis()
+                budget.total.as_millis()
             ),
         ));
     }
     if let Err(error) =
-        response_write_with_timeout(client, head, timeout_duration, "向客户端写入响应头").await
+        response_write_with_timeout(client, head, budget.io_timeout(), "向客户端写入响应头").await
     {
         return Err((written, error));
     }
     written = written.saturating_add(head.len() as u64);
 
     if !body_prefix.is_empty() {
-        match write_reframed_chunk(client, body_prefix, timeout_duration).await {
+        match write_reframed_chunk(client, body_prefix, budget).await {
             Ok(bytes) => written = written.saturating_add(bytes),
             Err(error) => return Err((written, error)),
         }
     }
     let mut buffer = [0u8; 16 * 1024];
     loop {
-        if Instant::now() >= deadline {
+        if Instant::now() >= budget.deadline {
             return Err((
                 written,
                 format!(
                     "无长度响应体传输超过总时限（{} ms）",
-                    total_timeout.as_millis()
+                    budget.total.as_millis()
                 ),
             ));
         }
         match response_read_with_timeout(
             upstream,
             &mut buffer,
-            timeout_duration,
+            budget.io_timeout(),
             "读取上游无长度响应体",
         )
         .await
@@ -3220,7 +3293,7 @@ where
                 if let Err(error) = response_write_with_timeout(
                     client,
                     b"0\r\n\r\n",
-                    timeout_duration,
+                    budget.io_timeout(),
                     "向客户端写入 chunked 终止块",
                 )
                 .await
@@ -3230,7 +3303,7 @@ where
                 written = written.saturating_add(5);
                 return Ok(written);
             }
-            Ok(read) => match write_reframed_chunk(client, &buffer[..read], timeout_duration).await
+            Ok(read) => match write_reframed_chunk(client, &buffer[..read], budget).await
             {
                 Ok(bytes) => written = written.saturating_add(bytes),
                 Err(error) => return Err((written, error)),
@@ -3243,7 +3316,7 @@ where
 async fn write_reframed_chunk<C>(
     client: &mut C,
     data: &[u8],
-    timeout_duration: Duration,
+    budget: TransferBudget,
 ) -> std::result::Result<u64, String>
 where
     C: AsyncWrite + Unpin,
@@ -3252,12 +3325,12 @@ where
     response_write_with_timeout(
         client,
         header.as_bytes(),
-        timeout_duration,
+        budget.io_timeout(),
         "向客户端写入分块响应体",
     )
     .await?;
-    response_write_with_timeout(client, data, timeout_duration, "向客户端写入分块响应体").await?;
-    response_write_with_timeout(client, b"\r\n", timeout_duration, "向客户端写入分块响应体")
+    response_write_with_timeout(client, data, budget.io_timeout(), "向客户端写入分块响应体").await?;
+    response_write_with_timeout(client, b"\r\n", budget.io_timeout(), "向客户端写入分块响应体")
         .await?;
     Ok(header.len() as u64 + data.len() as u64 + 2)
 }
@@ -3268,17 +3341,15 @@ async fn write_fixed_response_body<S>(
     head: &[u8],
     body_prefix: &[u8],
     body_len: u64,
-    timeout_duration: Duration,
-    total_timeout: Duration,
+    budget: TransferBudget,
 ) -> std::result::Result<(u64, bool), (u64, String)>
 where
     S: AsyncWrite + Unpin,
 {
     let mut written = 0u64;
-    let deadline = Instant::now() + total_timeout;
     let mut clean = (body_prefix.len() as u64) <= body_len;
     if let Err(error) =
-        response_write_with_timeout(stream, head, timeout_duration, "向客户端写入响应头").await
+        response_write_with_timeout(stream, head, budget.io_timeout(), "向客户端写入响应头").await
     {
         return Err((written, error));
     }
@@ -3289,7 +3360,7 @@ where
         if let Err(error) = response_write_with_timeout(
             stream,
             &body_prefix[..prefix_take],
-            timeout_duration,
+            budget.io_timeout(),
             "向客户端写入响应体",
         )
         .await
@@ -3301,19 +3372,19 @@ where
     let mut remaining = body_len - prefix_take as u64;
     let mut buffer = [0u8; 16 * 1024];
     while remaining > 0 {
-        if Instant::now() >= deadline {
+        if Instant::now() >= budget.deadline {
             return Err((
                 written,
                 format!(
                     "定长响应体传输超过总时限（{} ms）",
-                    total_timeout.as_millis()
+                    budget.total.as_millis()
                 ),
             ));
         }
         let read = match response_read_with_timeout(
             upstream,
             &mut buffer,
-            timeout_duration,
+            budget.io_timeout(),
             "读取上游定长响应体",
         )
         .await
@@ -3334,7 +3405,7 @@ where
         if let Err(error) = response_write_with_timeout(
             stream,
             &buffer[..take],
-            timeout_duration,
+            budget.io_timeout(),
             "向客户端写入响应体",
         )
         .await
@@ -3490,25 +3561,23 @@ where
 async fn copy_response_body_with_timeout<U, W>(
     upstream: &mut U,
     client: &mut W,
-    timeout_duration: Duration,
-    total_timeout: Duration,
+    budget: TransferBudget,
 ) -> std::result::Result<u64, String>
 where
     U: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     let mut copied = 0u64;
-    let deadline = Instant::now() + total_timeout;
     let mut buffer = [0u8; 16 * 1024];
     loop {
-        if Instant::now() >= deadline {
+        if Instant::now() >= budget.deadline {
             return Err(format!(
                 "响应体传输超过总时限（{} ms）",
-                total_timeout.as_millis()
+                budget.total.as_millis()
             ));
         }
         let read =
-            response_read_with_timeout(upstream, &mut buffer, timeout_duration, "读取上游响应体")
+            response_read_with_timeout(upstream, &mut buffer, budget.io_timeout(), "读取上游响应体")
                 .await?;
         if read == 0 {
             return Ok(copied);
@@ -3516,7 +3585,7 @@ where
         response_write_with_timeout(
             client,
             &buffer[..read],
-            timeout_duration,
+            budget.io_timeout(),
             "向客户端写入响应体",
         )
         .await?;
@@ -3531,8 +3600,7 @@ async fn relay_response_or_upgrade<S>(
     upstream_status: Option<u16>,
     websocket_upgrade: bool,
     already_written: u64,
-    response_timeout: Duration,
-    total_timeout: Duration,
+    budget: TransferBudget,
     websocket_idle_timeout_secs: u64,
     tunnel_total_timeout_secs: u64,
 ) -> std::result::Result<u64, String>
@@ -3566,9 +3634,7 @@ where
             Err(message) => Err(message),
         }
     } else {
-        match copy_response_body_with_timeout(upstream, stream, response_timeout, total_timeout)
-            .await
-        {
+        match copy_response_body_with_timeout(upstream, stream, budget).await {
             Ok(copied) => Ok(already_written.saturating_add(copied)),
             Err(error) => Err(format!("转发响应体时中断: {error}")),
         }
@@ -3592,13 +3658,18 @@ async fn upstream_failure<S>(
 where
     S: AsyncWrite + Unpin,
 {
+    let budget = TransferBudget::new(
+        started,
+        Duration::from_millis(state.options.timeout_ms),
+        Duration::from_millis(state.options.transfer_total_timeout_ms),
+    );
     let _ = write_simple_response_with_timeout(
         stream,
         status,
         reason,
         &text_headers(),
         message.as_bytes(),
-        Duration::from_millis(state.options.timeout_ms),
+        budget.local_response_timeout(),
     )
     .await;
     record_traffic(
@@ -3833,19 +3904,21 @@ fn find_header_edit<'a>(
 ///
 /// Only the head is bounded by `max_header_bytes`; bytes already read after
 /// the terminating empty line are returned as the body prefix and consumed by
-/// the existing streaming relays. Every read is bounded by `read_timeout`.
+/// the existing streaming relays. The whole head collection shares the
+/// request's remaining total budget, capped by the per-I/O timeout.
 /// Oversize, early EOF, read errors and malformed heads fail before any bytes
 /// are written to the client, so the caller can return 502/Failed and close.
 async fn read_complete_response_head<U>(
     upstream: &mut U,
     prefix: &[u8],
     max_header_bytes: usize,
-    read_timeout: Duration,
+    budget: TransferBudget,
 ) -> std::result::Result<Vec<u8>, (String, u16, &'static str)>
 where
     U: AsyncRead + Unpin,
 {
     let mut buffer = prefix.to_vec();
+    let read_timeout = budget.io_timeout();
     let deadline = Instant::now() + read_timeout;
     loop {
         if let Some(end) = header_end(&buffer) {
@@ -4682,6 +4755,10 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("ds-core-proxy-{}-{nonce}", std::process::id()))
+    }
+
+    fn test_budget(per_io: Duration, total: Duration) -> TransferBudget {
+        TransferBudget::new(Instant::now(), per_io, total)
     }
 
     fn free_port() -> u16 {
@@ -6448,7 +6525,7 @@ mod tests {
                         &mut reader,
                         &prefix,
                         head_end,
-                        timeout_duration,
+                        test_budget(timeout_duration, Duration::from_secs(60)),
                     )
                     .await
                     .unwrap();
@@ -6473,7 +6550,7 @@ mod tests {
                 &mut reader,
                 b"HTTP/1.1 200 OK\r\n",
                 16,
-                timeout_duration,
+                test_budget(timeout_duration, Duration::from_secs(60)),
             )
             .await
             .unwrap_err();
@@ -6483,10 +6560,14 @@ mod tests {
             let (mut writer, mut reader) = tokio::io::duplex(64);
             writer.write_all(b"/1.1 200 OK\r\nX: abc").await.unwrap();
             writer.flush().await.unwrap();
-            let (error, status, _) =
-                read_complete_response_head(&mut reader, b"HTTP", 16, timeout_duration)
-                    .await
-                    .unwrap_err();
+            let (error, status, _) = read_complete_response_head(
+                &mut reader,
+                b"HTTP",
+                16,
+                test_budget(timeout_duration, Duration::from_secs(60)),
+            )
+            .await
+            .unwrap_err();
             assert!(error.contains("超过上限"), "{error}");
             assert_eq!(status, 502);
 
@@ -6496,7 +6577,7 @@ mod tests {
                 &mut reader,
                 b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n",
                 1024,
-                timeout_duration,
+                test_budget(timeout_duration, Duration::from_secs(60)),
             )
             .await
             .unwrap_err();
@@ -6506,10 +6587,14 @@ mod tests {
             let (mut writer, mut reader) = tokio::io::duplex(64);
             writer.write_all(b"NOT-HTTP\r\n\r\n").await.unwrap();
             drop(writer);
-            let (error, status, _) =
-                read_complete_response_head(&mut reader, b"NOT-", 1024, timeout_duration)
-                    .await
-                    .unwrap_err();
+            let (error, status, _) = read_complete_response_head(
+                &mut reader,
+                b"NOT-",
+                1024,
+                test_budget(timeout_duration, Duration::from_secs(60)),
+            )
+            .await
+            .unwrap_err();
             assert!(error.contains("解析上游响应头失败"), "{error}");
             assert_eq!(status, 502);
 
@@ -6518,7 +6603,7 @@ mod tests {
                 &mut reader,
                 b"HTTP/1.1 200 OK\r\n",
                 1024,
-                Duration::from_millis(40),
+                test_budget(Duration::from_millis(40), Duration::from_secs(60)),
             )
             .await
             .unwrap_err();
@@ -7082,8 +7167,7 @@ mod tests {
                     &mut upstream_reader,
                     head,
                     b"",
-                    Duration::from_secs(2),
-                    Duration::from_secs(60),
+                    test_budget(Duration::from_secs(2), Duration::from_secs(60)),
                 )
                 .await
                 .unwrap();
@@ -7114,8 +7198,7 @@ mod tests {
                 &mut upstream_reader,
                 head,
                 wire,
-                Duration::from_secs(2),
-                Duration::from_secs(60),
+                test_budget(Duration::from_secs(2), Duration::from_secs(60)),
             )
             .await
             .unwrap();
@@ -7170,8 +7253,7 @@ mod tests {
                     &mut upstream_reader,
                     head,
                     b"",
-                    Duration::from_secs(2),
-                    Duration::from_secs(60),
+                    test_budget(Duration::from_secs(2), Duration::from_secs(60)),
                 )
                 .await
                 .unwrap_err();
@@ -7376,8 +7458,7 @@ mod tests {
                         &mut upstream_reader,
                         head,
                         b"",
-                        Duration::from_secs(2),
-                        Duration::from_secs(60),
+                        test_budget(Duration::from_secs(2), Duration::from_secs(60)),
                     )
                     .await
                     .unwrap();
@@ -7436,8 +7517,7 @@ mod tests {
                 &mut upstream,
                 head,
                 b"",
-                Duration::from_secs(2),
-                Duration::from_secs(60),
+                test_budget(Duration::from_secs(2), Duration::from_secs(60)),
             )
             .await
             .unwrap_err();
@@ -7460,8 +7540,7 @@ mod tests {
                 &mut upstream_reader,
                 head,
                 b"",
-                Duration::from_secs(2),
-                Duration::from_secs(60),
+                test_budget(Duration::from_secs(2), Duration::from_secs(60)),
             )
             .await
             .unwrap_err();
@@ -8946,6 +9025,180 @@ mod tests {
     }
 
     #[test]
+    fn transfer_budget_uses_the_smaller_of_per_io_and_remaining_total() {
+        let started = Instant::now();
+        let per_io_smaller =
+            TransferBudget::new(started, Duration::from_millis(50), Duration::from_secs(60));
+        assert_eq!(per_io_smaller.io_timeout(), Duration::from_millis(50));
+        let total_smaller =
+            TransferBudget::new(started, Duration::from_secs(50), Duration::from_millis(200));
+        assert!(total_smaller.io_timeout() <= Duration::from_millis(200));
+        assert!(total_smaller.io_timeout() < Duration::from_secs(50));
+        let exhausted = TransferBudget::new(started, Duration::from_secs(50), Duration::ZERO);
+        assert_eq!(exhausted.remaining(), Duration::ZERO);
+        assert_eq!(exhausted.io_timeout(), Duration::ZERO);
+        assert_eq!(exhausted.local_response_timeout(), Duration::from_secs(50));
+    }
+
+    #[test]
+    fn shared_budget_deadline_bounds_later_header_and_body_phases() {
+        body_test_runtime().block_on(async {
+            let budget = TransferBudget::new(
+                Instant::now(),
+                Duration::from_secs(5),
+                Duration::from_millis(200),
+            );
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let (_writer, mut reader) = tokio::io::duplex(8);
+            let started = Instant::now();
+            let (error, status, _) =
+                read_complete_response_head(&mut reader, b"HTTP/1.1 200 OK\r\n", 1024, budget)
+                    .await
+                    .unwrap_err();
+            assert!(error.contains("等待上游响应头超时"), "{error}");
+            assert_eq!(status, 504);
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "remaining total budget must cut the 5 s per-I/O timeout: {:?}",
+                started.elapsed()
+            );
+
+            let budget = TransferBudget::new(
+                Instant::now(),
+                Duration::from_secs(5),
+                Duration::from_millis(200),
+            );
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let (_writer, mut reader) = tokio::io::duplex(8);
+            let (mut client_writer, _client_reader) = tokio::io::duplex(1024);
+            let started = Instant::now();
+            let error = copy_response_body_with_timeout(&mut reader, &mut client_writer, budget)
+                .await
+                .unwrap_err();
+            assert!(error.contains("读取上游响应体超时"), "{error}");
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "remaining total budget must cut the 5 s per-I/O timeout: {:?}",
+                started.elapsed()
+            );
+        });
+    }
+
+    #[test]
+    fn buffered_body_read_uses_the_shared_total_budget() {
+        let mut config = test_config(vec![rule(
+            "slow-body-budget",
+            "origin.test",
+            ".*",
+            Action::RewriteHost {
+                host: "127.0.0.1".into(),
+                port: Some(free_port()),
+                sni: None,
+                insecure: false,
+                request_headers: BTreeMap::new(),
+                response_headers: BTreeMap::new(),
+            },
+        )]);
+        config.server.default_timeout_ms = 5000;
+        config.server.transfer_total_timeout_ms = 250;
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        let mut client = std::net::TcpStream::connect(proxy.local_addr()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        client
+            .write_all(
+                b"POST http://origin.test/upload HTTP/1.1\r\nHost: origin.test\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhe",
+            )
+            .unwrap();
+        client.flush().unwrap();
+        let started = Instant::now();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        let elapsed = started.elapsed();
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "buffered body read must use the 250 ms total budget, not the 5 s per-I/O timeout: {elapsed:?}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.failed, 1);
+        proxy.stop();
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn upstream_response_head_wait_uses_the_shared_total_budget() {
+        let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_thread = thread::spawn(move || {
+            let (mut socket, _) = origin.accept().unwrap();
+            let mut buffer = [0u8; 1024];
+            let _ = socket.read(&mut buffer);
+            thread::sleep(Duration::from_millis(1000));
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            let _ = socket.flush();
+        });
+        let mut config = test_config(vec![rule(
+            "slow-head-budget",
+            "origin.test",
+            ".*",
+            Action::RewriteHost {
+                host: "127.0.0.1".into(),
+                port: Some(origin_port),
+                sni: None,
+                insecure: false,
+                request_headers: BTreeMap::new(),
+                response_headers: BTreeMap::new(),
+            },
+        )]);
+        config.server.default_timeout_ms = 5000;
+        config.server.transfer_total_timeout_ms = 300;
+        let home = temp_home();
+        let stats = Arc::new(Stats::new(None));
+        let proxy = RunningProxy::start(&config, &home, stats.clone()).unwrap();
+        let mut client = std::net::TcpStream::connect(proxy.local_addr()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        client
+            .write_all(
+                b"GET http://origin.test/slow HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        client.flush().unwrap();
+        let started = Instant::now();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        let elapsed = started.elapsed();
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.starts_with("HTTP/1.1 504"), "{response}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "response-head wait must use the 300 ms total budget, not the 5 s per-I/O timeout: {elapsed:?}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.snapshot().total < 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.failed, 1);
+        origin_thread.join().unwrap();
+        proxy.stop();
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
     fn chunked_request_body_streams_frames_before_client_finishes_and_drops_trailers() {
         let origin = StdTcpListener::bind("127.0.0.1:0").unwrap();
         let origin_port = origin.local_addr().unwrap().port();
@@ -9385,8 +9638,7 @@ mod tests {
                 &mut upstream_reader,
                 head,
                 b"",
-                Duration::from_millis(200),
-                Duration::from_secs(60),
+                test_budget(Duration::from_millis(200), Duration::from_secs(60)),
             )
             .await
             .unwrap_err();
@@ -9400,8 +9652,7 @@ mod tests {
             let error = copy_response_body_with_timeout(
                 &mut upstream_reader,
                 &mut client_writer,
-                Duration::from_millis(200),
-                Duration::from_secs(60),
+                test_budget(Duration::from_millis(200), Duration::from_secs(60)),
             )
             .await
             .unwrap_err();
@@ -9426,8 +9677,7 @@ mod tests {
             let error = copy_response_body_with_timeout(
                 &mut drip_reader,
                 &mut drip_client,
-                Duration::from_millis(200),
-                Duration::from_millis(120),
+                test_budget(Duration::from_millis(200), Duration::from_millis(120)),
             )
             .await
             .unwrap_err();
