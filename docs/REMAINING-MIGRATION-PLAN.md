@@ -16,6 +16,8 @@
 
 > **W04/FUP-11 快照上限与 bypass 配置校验（2026-12-27）**：PR #104（run `52067546875` Windows `ds-core` 316 / `ds-gpui` 6、Ubuntu portable core 318 passed）将 Windows `ProxyOverride` 快照上限按字段放宽到 256 KiB（`ProxyServer` 仍 8 KiB），接受旧版 dev-sidecar 约 19 KiB 绕过列表与最大合法配置（128 × 1024 字节），并让 `Config::validate` 在加载/保存时调用共享 `validate_bypass`（超过 128 项、单项超过 1024 字节或含控制字符即拒绝）；持久补偿/逐项回滚、UI 异步取消与统一剩余总预算仍待后续。
 
+> **W07 统一剩余总预算（2026-12-27）**：PR #105（run `52072795399` Windows `ds-core` 320 / `ds-gpui` 6、Ubuntu portable core 322 passed）引入 `TransferBudget`（`started + transfer_total_timeout_ms` 截止、`min(default_timeout_ms, 剩余)`），覆盖请求体读取、上游连接/TLS、上游请求写/flush、响应头读取/聚合、响应头/正文写回、流式中继与收尾 flush/shutdown、CONNECT 200 写回/TLS 接受/解密首头读取；本地状态/错误响应仍以 `default_timeout_ms` 为整次上限；流式上传整体由剩余预算包裹映射 504，内部单次空闲读仍为 400；隧道建立后的中继不变。真实公网/TLS MITM 长连接与 GUI 仍待实机验证。
+
 ## 1. 结论与执行顺序
 
 1. **项目不是“主要功能还没写”。** `v0.7.1` 已累积发布 `v0.7.0` 之后合并的可靠性修复：系统代理归属与 Windows/GNOME 原值恢复、状态读取失败可见与未知值失败关闭、证书安装核验和 Windows 当前用户 Root 移除、配置备份/规则包应用、连接与请求速率上限、流式传输总时限、日志轮转与健康告警、跨进程日志文件锁、工具链跨进程锁/私有快照/崩溃事务等。不能重新计作待迁移，也不能直接拿旧版 `v0.7.0` 的二进制验证这些修复；仍应按本文保留可选隧道期限默认关闭与真实长连接待实机验证、统一剩余总预算、macOS 逐服务原值恢复的实机验证、CA 真实断电/系统 store 原子性边界与真实实机项等边界。
