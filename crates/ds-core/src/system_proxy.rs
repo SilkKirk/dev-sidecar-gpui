@@ -13,8 +13,8 @@ mod ownership;
 mod portable;
 
 pub use ownership::{
-    SystemProxyOwnership, clear_ownership, disable_owned, enable_owned, load_ownership,
-    ownership_path, recoverable_ownership,
+    SystemProxyOwnership, clear_compensation, clear_ownership, compensation_path, disable_owned,
+    enable_owned, load_ownership, ownership_path, recover_compensation, recoverable_ownership,
 };
 
 #[derive(Debug, Clone, Default)]
