@@ -1292,9 +1292,7 @@ impl DevSidecarApp {
 
     fn spawn_system_proxy_disable(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.system_proxy_ui.try_start_action() else {
-            self.notice = Some(Notice::info(
-                "系统代理操作仍在进行中，请等待其完成后再试",
-            ));
+            self.notice = Some(Notice::info("系统代理操作仍在进行中，请等待其完成后再试"));
             cx.notify();
             return;
         };
