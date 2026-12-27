@@ -146,6 +146,89 @@ enum CertRemovalOutcome {
 }
 type CertRemovalSlot = Arc<Mutex<Option<Result<CertRemovalOutcome, String>>>>;
 
+/// Outcome of a background system-proxy action. Each completion carries the
+/// operation id that started it so a stale result can be discarded.
+#[derive(Debug, Clone)]
+enum SystemProxyActionOutcome {
+    Enable {
+        address: String,
+        launched_by_start: bool,
+        result: std::result::Result<(), String>,
+        ownership_present: bool,
+    },
+    Disable {
+        result: std::result::Result<(), String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum SystemProxyCompletion {
+    Action {
+        id: u64,
+        outcome: SystemProxyActionOutcome,
+    },
+    Status {
+        seq: u64,
+        result: std::result::Result<system_proxy::SystemProxyStatus, String>,
+    },
+}
+
+/// Queue of completed background system-proxy work polled by the UI tick.
+type SystemProxySlot = Arc<Mutex<Vec<SystemProxyCompletion>>>;
+
+/// Pure bookkeeping for background system-proxy operations: at most one
+/// enable/disable action runs at a time, and only the result of the most
+/// recently issued status refresh may be applied.
+#[derive(Debug, Default)]
+struct SystemProxyUi {
+    next_action_id: u64,
+    active_action: Option<u64>,
+    latest_status_seq: u64,
+}
+
+impl SystemProxyUi {
+    fn is_action_running(&self) -> bool {
+        self.active_action.is_some()
+    }
+
+    fn try_start_action(&mut self) -> Option<u64> {
+        if self.active_action.is_some() {
+            return None;
+        }
+        self.next_action_id = self.next_action_id.wrapping_add(1);
+        self.active_action = Some(self.next_action_id);
+        Some(self.next_action_id)
+    }
+
+    fn abort_action(&mut self, id: u64) {
+        if self.active_action == Some(id) {
+            self.active_action = None;
+        }
+    }
+
+    /// Returns `true` only for the currently active action; results for an
+    /// unknown or already-finished id are stale and must be ignored.
+    fn finish_action(&mut self, id: u64) -> bool {
+        if self.active_action == Some(id) {
+            self.active_action = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn issue_status_request(&mut self) -> u64 {
+        self.latest_status_seq = self.latest_status_seq.saturating_add(1);
+        self.latest_status_seq
+    }
+
+    /// Only the newest status refresh is accepted; older in-flight reads that
+    /// finish later are stale.
+    fn accept_status(&self, seq: u64) -> bool {
+        seq != 0 && seq == self.latest_status_seq
+    }
+}
+
 impl Notice {
     fn ok(text: impl Into<String>) -> Self {
         Self {
@@ -190,6 +273,8 @@ pub struct DevSidecarApp {
     ca_error: Option<String>,
     system_status: std::result::Result<system_proxy::SystemProxyStatus, String>,
     system_proxy_owned: Arc<AtomicBool>,
+    system_proxy_slot: SystemProxySlot,
+    system_proxy_ui: SystemProxyUi,
     toolchain: ToolchainManager,
     toolchain_statuses: Vec<ToolchainStatus>,
     diagnostics_slot: Arc<Mutex<Option<DiagnosticReport>>>,
@@ -344,6 +429,7 @@ impl DevSidecarApp {
         let dns_probe_slot: DnsProbeSlot = Arc::new(Mutex::new(None));
         let cert_install_slot: CertInstallSlot = Arc::new(Mutex::new(None));
         let cert_removal_slot: CertRemovalSlot = Arc::new(Mutex::new(None));
+        let system_proxy_slot: SystemProxySlot = Arc::new(Mutex::new(Vec::new()));
         let dns_router = Arc::new(DnsRouter::new());
         dns_router.configure(&config.dns_routing);
 
@@ -352,6 +438,7 @@ impl DevSidecarApp {
         let dns_probe_for_tick = dns_probe_slot.clone();
         let cert_install_for_tick = cert_install_slot.clone();
         let cert_removal_for_tick = cert_removal_slot.clone();
+        let system_proxy_for_tick = system_proxy_slot.clone();
         let dns_router_for_tick = dns_router.clone();
         cx.spawn(async move |this, cx| {
             loop {
@@ -376,6 +463,11 @@ impl DevSidecarApp {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .take();
                 let fallback_events = dns_router_for_tick.drain_fallback_events();
+                let finished_system_proxy = system_proxy_for_tick
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .drain(..)
+                    .collect::<Vec<_>>();
                 if this
                     .update(cx, |this, cx| {
                         this.snapshot = snapshot;
@@ -464,6 +556,9 @@ impl DevSidecarApp {
                                 last.target, last.ip, last.reason
                             )));
                         }
+                        for completion in finished_system_proxy {
+                            this.handle_system_proxy_completion(completion);
+                        }
                         cx.notify();
                     })
                     .is_err()
@@ -488,6 +583,8 @@ impl DevSidecarApp {
             ca_error,
             system_status,
             system_proxy_owned,
+            system_proxy_slot,
+            system_proxy_ui: SystemProxyUi::default(),
             toolchain,
             toolchain_statuses,
             diagnostics_slot,
@@ -656,29 +753,9 @@ impl DevSidecarApp {
                 self.running = Some(proxy);
                 self.notice = Some(Notice::ok(format!("代理已启动，监听 {addr}")));
                 if self.config.system_proxy.auto_enable {
-                    let client_addr = self.config.server.client_address();
-                    match system_proxy::enable_owned(
-                        &self.home,
-                        &client_addr,
-                        &self.config.system_proxy.bypass,
-                    ) {
-                        Ok(()) => {
-                            self.system_proxy_owned.store(true, Ordering::SeqCst);
-                            self.notice = Some(Notice::ok(format!(
-                                "代理已启动，并将当前用户系统代理设为 {client_addr}"
-                            )));
-                        }
-                        Err(error) => {
-                            if !matches!(system_proxy::load_ownership(&self.home), Ok(None)) {
-                                self.system_proxy_owned.store(true, Ordering::SeqCst);
-                            }
-                            self.notice = Some(Notice::error(format!(
-                                "代理已启动，但设置系统代理失败：{error:#}"
-                            )));
-                        }
-                    }
+                    self.spawn_system_proxy_enable(cx, true);
                 }
-                self.system_status = system_proxy::status().map_err(|error| format!("{error:#}"));
+                self.request_system_status_refresh();
                 self.snapshot = self.stats.snapshot();
             }
             Err(error) => {
@@ -694,7 +771,7 @@ impl DevSidecarApp {
             proxy.stop();
         }
         let outcome = self.restore_owned_state();
-        self.system_status = system_proxy::status().map_err(|error| format!("{error:#}"));
+        self.request_system_status_refresh();
         self.snapshot = self.stats.snapshot();
         match outcome {
             RecoveryOutcome::NothingToRestore | RecoveryOutcome::Restored => {
@@ -1153,35 +1230,177 @@ impl DevSidecarApp {
             cx.notify();
             return;
         }
-        let address = self.config.server.client_address();
-        match system_proxy::enable_owned(&self.home, &address, &self.config.system_proxy.bypass) {
-            Ok(()) => {
-                self.system_proxy_owned.store(true, Ordering::SeqCst);
-                self.notice = Some(Notice::ok(format!("系统代理已设为 {address}")));
-            }
-            Err(error) => {
-                if !matches!(system_proxy::load_ownership(&self.home), Ok(None)) {
-                    self.system_proxy_owned.store(true, Ordering::SeqCst);
-                }
-                self.notice = Some(Notice::error(format!("设置系统代理失败：{error:#}")));
-            }
-        }
-        self.system_status = system_proxy::status().map_err(|error| format!("{error:#}"));
-        cx.notify();
+        self.spawn_system_proxy_enable(cx, false);
     }
 
     fn disable_system_proxy(&mut self, cx: &mut Context<Self>) {
-        match system_proxy::disable_owned(&self.home) {
-            Ok(()) => {
-                self.system_proxy_owned.store(false, Ordering::SeqCst);
-                self.notice = Some(Notice::ok("已关闭当前用户的系统代理"));
+        self.spawn_system_proxy_disable(cx);
+    }
+
+    /// Run `system_proxy::enable_owned` on a worker thread so Unix system
+    /// commands never block the GPUI main thread. At most one action may be in
+    /// flight; its result is applied by the UI tick through `system_proxy_slot`.
+    fn spawn_system_proxy_enable(&mut self, cx: &mut Context<Self>, launched_by_start: bool) {
+        let Some(id) = self.system_proxy_ui.try_start_action() else {
+            self.notice = Some(Notice::info(if launched_by_start {
+                "代理已启动；系统代理操作仍在进行中，请稍候查看结果"
+            } else {
+                "系统代理操作仍在进行中，请等待其完成后再试"
+            }));
+            cx.notify();
+            return;
+        };
+        let address = self.config.server.client_address();
+        let bypass = self.config.system_proxy.bypass.clone();
+        let home = self.home.clone();
+        let slot = self.system_proxy_slot.clone();
+        let spawned = std::thread::Builder::new()
+            .name("ds-system-proxy".to_string())
+            .spawn(move || {
+                let result = system_proxy::enable_owned(&home, &address, &bypass)
+                    .map_err(|error| format!("{error:#}"));
+                let ownership_present = !matches!(system_proxy::load_ownership(&home), Ok(None));
+                let mut queue = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                queue.push(SystemProxyCompletion::Action {
+                    id,
+                    outcome: SystemProxyActionOutcome::Enable {
+                        address,
+                        launched_by_start,
+                        result,
+                        ownership_present,
+                    },
+                });
+            });
+        match spawned {
+            Ok(_) => {
+                self.notice = Some(Notice::info(if launched_by_start {
+                    "代理已启动，正在后台设置当前用户系统代理…"
+                } else {
+                    "正在后台设置系统代理…"
+                }));
+                self.request_system_status_refresh();
             }
             Err(error) => {
-                self.notice = Some(Notice::error(format!("恢复系统代理失败：{error:#}")));
+                self.system_proxy_ui.abort_action(id);
+                self.notice = Some(Notice::error(format!(
+                    "无法启动系统代理后台任务：{error}。系统代理未确认修改"
+                )));
             }
         }
-        self.system_status = system_proxy::status().map_err(|error| format!("{error:#}"));
         cx.notify();
+    }
+
+    fn spawn_system_proxy_disable(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.system_proxy_ui.try_start_action() else {
+            self.notice = Some(Notice::info(
+                "系统代理操作仍在进行中，请等待其完成后再试",
+            ));
+            cx.notify();
+            return;
+        };
+        let home = self.home.clone();
+        let slot = self.system_proxy_slot.clone();
+        let spawned = std::thread::Builder::new()
+            .name("ds-system-proxy".to_string())
+            .spawn(move || {
+                let result =
+                    system_proxy::disable_owned(&home).map_err(|error| format!("{error:#}"));
+                let mut queue = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                queue.push(SystemProxyCompletion::Action {
+                    id,
+                    outcome: SystemProxyActionOutcome::Disable { result },
+                });
+            });
+        match spawned {
+            Ok(_) => {
+                self.notice = Some(Notice::info("正在后台恢复系统代理直连…"));
+                self.request_system_status_refresh();
+            }
+            Err(error) => {
+                self.system_proxy_ui.abort_action(id);
+                self.notice = Some(Notice::error(format!(
+                    "无法启动系统代理后台任务：{error}。系统代理未确认修改"
+                )));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Read the current system-proxy state on a worker thread. Only the most
+    /// recent request id is applied, so an older read finishing late cannot
+    /// overwrite a newer status.
+    fn request_system_status_refresh(&mut self) {
+        let seq = self.system_proxy_ui.issue_status_request();
+        let slot = self.system_proxy_slot.clone();
+        let spawned = std::thread::Builder::new()
+            .name("ds-system-proxy-status".to_string())
+            .spawn(move || {
+                let result = system_proxy::status().map_err(|error| format!("{error:#}"));
+                let mut queue = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                queue.push(SystemProxyCompletion::Status { seq, result });
+            });
+        if let Err(error) = spawned {
+            self.system_status = Err(format!("无法启动系统代理状态读取线程：{error}"));
+        }
+    }
+
+    fn handle_system_proxy_completion(&mut self, completion: SystemProxyCompletion) {
+        match completion {
+            SystemProxyCompletion::Status { seq, result } => {
+                if self.system_proxy_ui.accept_status(seq) {
+                    self.system_status = result;
+                }
+            }
+            SystemProxyCompletion::Action { id, outcome } => {
+                if !self.system_proxy_ui.finish_action(id) {
+                    // Stale result for an operation that is no longer active.
+                    return;
+                }
+                match outcome {
+                    SystemProxyActionOutcome::Enable {
+                        address,
+                        launched_by_start,
+                        result,
+                        ownership_present,
+                    } => {
+                        match result {
+                            Ok(()) => {
+                                self.system_proxy_owned.store(true, Ordering::SeqCst);
+                                self.notice = Some(Notice::ok(if launched_by_start {
+                                    format!("代理已启动，并将当前用户系统代理设为 {address}")
+                                } else {
+                                    format!("系统代理已设为 {address}")
+                                }));
+                            }
+                            Err(error) => {
+                                if ownership_present {
+                                    self.system_proxy_owned.store(true, Ordering::SeqCst);
+                                }
+                                self.notice = Some(Notice::error(if launched_by_start {
+                                    format!("代理已启动，但设置系统代理失败：{error}")
+                                } else {
+                                    format!("设置系统代理失败：{error}")
+                                }));
+                            }
+                        }
+                        self.request_system_status_refresh();
+                    }
+                    SystemProxyActionOutcome::Disable { result } => {
+                        match result {
+                            Ok(()) => {
+                                self.system_proxy_owned.store(false, Ordering::SeqCst);
+                                self.notice = Some(Notice::ok("已关闭当前用户的系统代理"));
+                            }
+                            Err(error) => {
+                                self.notice =
+                                    Some(Notice::error(format!("恢复系统代理失败：{error}")));
+                            }
+                        }
+                        self.request_system_status_refresh();
+                    }
+                }
+            }
+        }
     }
 
     fn toggle_rule(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -4295,7 +4514,13 @@ impl DevSidecarApp {
                     backend_help.to_string(),
                 ),
             };
-        let (ownership_label, ownership_fg, ownership_bg) = if owned {
+        let busy = self.system_proxy_ui.is_action_running();
++        let server_line = if busy {
++            format!("{server_line}（系统代理操作正在后台执行，完成后会自动刷新状态）")
++        } else {
++            server_line
++        };
+         let (ownership_label, ownership_fg, ownership_bg) = if owned {
             if self.system_status.is_err() {
                 ("归属记录待确认", WARN, WARN_SOFT)
             } else {
@@ -6673,5 +6898,54 @@ mod tests {
                 invalid: 0,
             }
         );
+    }
+
+    #[test]
+    fn system_proxy_ui_allows_one_active_action_and_discards_stale_results() {
+        let mut ui = SystemProxyUi::default();
+        assert!(!ui.is_action_running());
+        let first = ui.try_start_action().unwrap();
+        assert!(ui.is_action_running());
+        assert_eq!(
+            ui.try_start_action(),
+            None,
+            "a second click while running must not start another action"
+        );
+        assert!(
+            !ui.finish_action(first + 1),
+            "a result for an unknown id must be discarded"
+        );
+        assert!(
+            ui.is_action_running(),
+            "a stale result must not clear the active action"
+        );
+        assert!(ui.finish_action(first));
+        assert!(!ui.is_action_running());
+
+        let second = ui.try_start_action().unwrap();
+        assert!(second > first);
+        ui.abort_action(first);
+        assert!(
+            ui.is_action_running(),
+            "aborting an old id must not clear a newer action"
+        );
+        ui.abort_action(second);
+        assert!(!ui.is_action_running());
+    }
+
+    #[test]
+    fn system_proxy_ui_accepts_only_the_latest_status_refresh() {
+        let mut ui = SystemProxyUi::default();
+        assert!(!ui.accept_status(0));
+        let first = ui.issue_status_request();
+        assert!(ui.accept_status(first));
+        let second = ui.issue_status_request();
+        assert!(ui.accept_status(second));
+        assert!(
+            !ui.accept_status(first),
+            "an older status read finishing late is stale"
+        );
+        assert!(!ui.accept_status(second + 1));
+        assert!(ui.accept_status(second));
     }
 }
