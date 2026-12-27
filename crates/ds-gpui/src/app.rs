@@ -667,9 +667,7 @@ impl DevSidecarApp {
     /// At most one restore may be in flight; the UI tick applies its report.
     fn start_restore(&mut self, trigger: RestoreTrigger, cx: &mut Context<Self>) {
         if self.restore_in_progress.is_some() {
-            self.notice = Some(Notice::info(
-                "正在恢复系统代理/工具链配置，请稍候查看结果",
-            ));
+            self.notice = Some(Notice::info("正在恢复系统代理/工具链配置，请稍候查看结果"));
             cx.notify();
             return;
         }
@@ -740,7 +738,8 @@ impl DevSidecarApp {
             cx.notify();
             return;
         }
-        let decision = restore_completion(trigger, &report.outcome, self.guard_context, exit_requested);
+        let decision =
+            restore_completion(trigger, &report.outcome, self.guard_context, exit_requested);
         match decision {
             RestoreCompletion::Idle => {
                 self.exit_guard = ExitGuardState::Idle;
@@ -1331,9 +1330,7 @@ impl DevSidecarApp {
 
     fn enable_system_proxy(&mut self, cx: &mut Context<Self>) {
         if self.restore_in_progress.is_some() {
-            self.notice = Some(Notice::info(
-                "正在恢复系统代理/工具链配置，请稍候再操作",
-            ));
+            self.notice = Some(Notice::info("正在恢复系统代理/工具链配置，请稍候再操作"));
             cx.notify();
             return;
         }
@@ -1347,9 +1344,7 @@ impl DevSidecarApp {
 
     fn disable_system_proxy(&mut self, cx: &mut Context<Self>) {
         if self.restore_in_progress.is_some() {
-            self.notice = Some(Notice::info(
-                "正在恢复系统代理/工具链配置，请稍候再操作",
-            ));
+            self.notice = Some(Notice::info("正在恢复系统代理/工具链配置，请稍候再操作"));
             cx.notify();
             return;
         }
@@ -7237,7 +7232,11 @@ mod tests {
 
     #[test]
     fn toolchain_owns_proxy_counts_applied_modified_and_invalid_snapshots() {
-        fn status(tool: Tool, state: ToolchainState, applied_proxy: Option<String>) -> ToolchainStatus {
+        fn status(
+            tool: Tool,
+            state: ToolchainState,
+            applied_proxy: Option<String>,
+        ) -> ToolchainStatus {
             ToolchainStatus {
                 tool,
                 config_path: PathBuf::from("test-config"),
