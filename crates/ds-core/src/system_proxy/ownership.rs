@@ -89,10 +89,10 @@ fn validate_windows_snapshot_strings(
         (proxy_server, WINDOWS_PROXY_SERVER_MAX_BYTES),
         (proxy_override, WINDOWS_PROXY_OVERRIDE_MAX_BYTES),
     ] {
-        if let Some(value) = value {
-            if value.len() > max_bytes || value.chars().any(|character| character.is_control()) {
-                bail!("{message}");
-            }
+        if let Some(value) = value
+            && (value.len() > max_bytes || value.chars().any(|character| character.is_control()))
+        {
+            bail!("{message}");
         }
     }
     Ok(())
