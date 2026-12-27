@@ -270,9 +270,7 @@ fn load_compensation(home: &Path) -> Result<Option<SystemProxyCompensation>> {
     validate_original(&record.original)?;
     validate_observed(&record.applied)?;
     let original_observation = original_observation(&record.original);
-    if std::mem::discriminant(&original_observation)
-        != std::mem::discriminant(&record.applied)
-    {
+    if std::mem::discriminant(&original_observation) != std::mem::discriminant(&record.applied) {
         bail!("系统代理补偿记录的原配置与应用后快照平台不一致");
     }
     if record.reason.is_empty()
@@ -1813,9 +1811,10 @@ mod tests {
             proxy_override: Some("localhost".into()),
             ..Default::default()
         };
-        let applied = expected_applied_observation(endpoint, &["localhost".into()], Some(&original))
-            .unwrap()
-            .unwrap();
+        let applied =
+            expected_applied_observation(endpoint, &["localhost".into()], Some(&original))
+                .unwrap()
+                .unwrap();
         save_compensation(
             &home,
             &SystemProxyCompensation {
@@ -1844,7 +1843,10 @@ mod tests {
         );
         assert!(error.contains("外部修改"), "{error}");
         assert!(error.contains("windows.proxy_server"), "{error}");
-        assert!(!called.get(), "external field changes must not be overwritten");
+        assert!(
+            !called.get(),
+            "external field changes must not be overwritten"
+        );
         let kept = load_compensation(&home).unwrap().unwrap();
         assert_eq!(kept.original, original);
         assert_eq!(kept.applied, applied);
@@ -1862,9 +1864,10 @@ mod tests {
             proxy_override: Some("localhost".into()),
             ..Default::default()
         };
-        let applied = expected_applied_observation(endpoint, &["localhost".into()], Some(&original))
-            .unwrap()
-            .unwrap();
+        let applied =
+            expected_applied_observation(endpoint, &["localhost".into()], Some(&original))
+                .unwrap()
+                .unwrap();
         save_record(
             &home,
             &SystemProxyOwnership::with_observation(
@@ -1902,7 +1905,10 @@ mod tests {
             || Ok(enabled_status_with(original_observation.clone())),
         );
         assert!(recovered.unwrap());
-        assert!(!called.get(), "already-restored fields need no restore call");
+        assert!(
+            !called.get(),
+            "already-restored fields need no restore call"
+        );
         assert!(load_compensation(&home).unwrap().is_none());
         assert!(load_ownership(&home).unwrap().is_none());
         let _ = fs::remove_dir_all(home);
@@ -1932,12 +1938,14 @@ mod tests {
         )
         .unwrap();
         assert!(load_compensation(&home).is_err());
-        assert!(recover_compensation_with(
-            &home,
-            |_| Ok(()),
-            || Ok(enabled_status_with(applied.clone()))
-        )
-        .is_err());
+        assert!(
+            recover_compensation_with(
+                &home,
+                |_| Ok(()),
+                || Ok(enabled_status_with(applied.clone()))
+            )
+            .is_err()
+        );
         assert!(compensation_path(&home).exists());
 
         save_compensation(
