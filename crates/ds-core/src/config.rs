@@ -143,6 +143,8 @@ impl Config {
         }
         crate::toolchain::normalize_git_no_proxy(&self.toolchain.git_no_proxy)
             .context("toolchain.git_no_proxy 配置校验失败")?;
+        crate::system_proxy::validate_bypass(&self.system_proxy.bypass)
+            .context("system_proxy.bypass 配置校验失败")?;
 
         let mut ids = std::collections::HashSet::new();
         for rule in &self.rules {
@@ -997,5 +999,62 @@ mod tests {
             ..Config::default()
         };
         assert!(too_many.validate().is_err());
+    }
+
+    #[test]
+    fn system_proxy_bypass_is_validated_with_the_shared_bounds() {
+        let default = Config::default();
+        default.validate().unwrap();
+        assert_eq!(default.system_proxy.bypass.len(), 6);
+        let legacy =
+            parse_config_text(r#"{"version":1,"server":{"port":31201},"rules":[]}"#).unwrap();
+        assert_eq!(legacy.system_proxy.bypass, default.system_proxy.bypass);
+
+        let too_many = Config {
+            system_proxy: SystemProxyConfig {
+                bypass: vec!["localhost".to_string(); 129],
+                ..SystemProxyConfig::default()
+            },
+            ..Config::default()
+        };
+        assert!(too_many.validate().is_err());
+
+        let too_long = Config {
+            system_proxy: SystemProxyConfig {
+                bypass: vec!["a".repeat(1025)],
+                ..SystemProxyConfig::default()
+            },
+            ..Config::default()
+        };
+        assert!(too_long.validate().is_err());
+
+        let control = Config {
+            system_proxy: SystemProxyConfig {
+                bypass: vec!["bad\nvalue".into()],
+                ..SystemProxyConfig::default()
+            },
+            ..Config::default()
+        };
+        assert!(control.validate().is_err());
+
+        // The largest list the configuration allows (128 items of 1024 bytes)
+        // must validate so the Windows `applied` snapshot stays writable.
+        let at_limit = Config {
+            system_proxy: SystemProxyConfig {
+                bypass: vec!["a".repeat(1024); 128],
+                ..SystemProxyConfig::default()
+            },
+            ..Config::default()
+        };
+        at_limit.validate().unwrap();
+
+        let normalized = Config {
+            system_proxy: SystemProxyConfig {
+                bypass: vec![" localhost ".into(), "".into(), "*.local".into()],
+                ..SystemProxyConfig::default()
+            },
+            ..Config::default()
+        };
+        normalized.validate().unwrap();
     }
 }
