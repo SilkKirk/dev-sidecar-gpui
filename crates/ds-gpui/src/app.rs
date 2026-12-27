@@ -173,6 +173,58 @@ enum CertRemovalOutcome {
 }
 type CertRemovalSlot = Arc<Mutex<Option<Result<CertRemovalOutcome, String>>>>;
 
+/// Outcome of background CA material work polled by the UI tick.
+#[derive(Debug, Clone)]
+enum CaCompletion {
+    Startup {
+        result: Result<String, String>,
+    },
+    Reset {
+        id: u64,
+        result: Result<String, String>,
+    },
+}
+
+type CaSlot = Arc<Mutex<Vec<CaCompletion>>>;
+
+/// Pure bookkeeping for background CA regeneration: at most one action may be
+/// in flight, and results for unknown or finished ids are stale.
+#[derive(Debug, Default)]
+struct CaResetUi {
+    next_action_id: u64,
+    active_action: Option<u64>,
+}
+
+impl CaResetUi {
+    fn is_action_running(&self) -> bool {
+        self.active_action.is_some()
+    }
+
+    fn try_start_action(&mut self) -> Option<u64> {
+        if self.active_action.is_some() {
+            return None;
+        }
+        self.next_action_id = self.next_action_id.wrapping_add(1);
+        self.active_action = Some(self.next_action_id);
+        Some(self.next_action_id)
+    }
+
+    fn abort_action(&mut self, id: u64) {
+        if self.active_action == Some(id) {
+            self.active_action = None;
+        }
+    }
+
+    fn finish_action(&mut self, id: u64) -> bool {
+        if self.active_action == Some(id) {
+            self.active_action = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Outcome of a background system-proxy action. Each completion carries the
 /// operation id that started it so a stale result can be discarded.
 #[derive(Debug, Clone)]
@@ -377,6 +429,9 @@ pub struct DevSidecarApp {
     notice: Option<Notice>,
     ca_fingerprint: Option<String>,
     ca_error: Option<String>,
+    ca_slot: CaSlot,
+    ca_loading: bool,
+    ca_reset_ui: CaResetUi,
     system_status: std::result::Result<system_proxy::SystemProxyStatus, String>,
     system_proxy_owned: Arc<AtomicBool>,
     system_proxy_slot: SystemProxySlot,
@@ -462,9 +517,29 @@ impl DevSidecarApp {
             config.logs,
         ));
         let snapshot = stats.snapshot();
-        let (ca_fingerprint, ca_error) = match CertificateAuthority::ensure(&home) {
-            Ok(ca) => (Some(ca.fingerprint()), None),
-            Err(error) => (None, Some(format!("{error:#}"))),
+        // CA material preparation (intent recovery, lock wait, read or
+        // generation and private writes) runs on a worker thread so window
+        // creation does not wait for disk/crypto work.
+        let ca_slot: CaSlot = Arc::new(Mutex::new(Vec::new()));
+        let (ca_fingerprint, ca_error, ca_loading) = {
+            let slot = ca_slot.clone();
+            let ca_home = home.clone();
+            let spawned = std::thread::Builder::new()
+                .name("ds-ca-init".to_string())
+                .spawn(move || {
+                    let result = CertificateAuthority::ensure(&ca_home)
+                        .map(|ca| ca.fingerprint())
+                        .map_err(|error| format!("{error:#}"));
+                    let mut queue = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    queue.push(CaCompletion::Startup { result });
+                });
+            match spawned {
+                Ok(_) => (None, None, true),
+                Err(_) => match CertificateAuthority::ensure(&home) {
+                    Ok(ca) => (Some(ca.fingerprint()), None, false),
+                    Err(error) => (None, Some(format!("{error:#}")), false),
+                },
+            }
         };
         // Startup reconciliation (compensation recovery, status read and
         // legacy-ownership detection) runs on a worker thread so Unix system
@@ -532,6 +607,7 @@ impl DevSidecarApp {
         let dns_probe_for_tick = dns_probe_slot.clone();
         let cert_install_for_tick = cert_install_slot.clone();
         let cert_removal_for_tick = cert_removal_slot.clone();
+        let ca_for_tick = ca_slot.clone();
         let system_proxy_for_tick = system_proxy_slot.clone();
         let restore_for_tick = restore_slot.clone();
         let toolchain_for_tick = toolchain_slot.clone();
@@ -558,6 +634,11 @@ impl DevSidecarApp {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .take();
+                let finished_ca = ca_for_tick
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .drain(..)
+                    .collect::<Vec<_>>();
                 let fallback_events = dns_router_for_tick.drain_fallback_events();
                 let finished_system_proxy = system_proxy_for_tick
                     .lock()
@@ -670,6 +751,9 @@ impl DevSidecarApp {
                         for completion in finished_toolchain {
                             this.handle_toolchain_completion(completion);
                         }
+                        for completion in finished_ca {
+                            this.handle_ca_completion(completion);
+                        }
                         cx.notify();
                     })
                     .is_err()
@@ -692,6 +776,9 @@ impl DevSidecarApp {
             notice,
             ca_fingerprint,
             ca_error,
+            ca_slot,
+            ca_loading,
+            ca_reset_ui: CaResetUi::default(),
             system_status,
             system_proxy_owned,
             system_proxy_slot,
@@ -2674,29 +2761,84 @@ impl DevSidecarApp {
             cx.notify();
             return;
         }
-        match CertificateAuthority::reset(&self.home) {
-            Ok(ca) => {
-                self.ca_fingerprint = Some(ca.fingerprint());
-                self.ca_error = None;
-                self.notice = Some(Notice::warning(
-                    "已生成新的本地根证书。旧根证书仍可能被系统信任：请先在系统证书管理器中移除旧的 DevSidecar Rust Local Root CA，再安装并信任新证书。",
-                ));
+        if self.ca_loading {
+            self.notice = Some(Notice::info("正在后台准备根证书，请稍候再重新生成"));
+            cx.notify();
+            return;
+        }
+        let Some(id) = self.ca_reset_ui.try_start_action() else {
+            self.notice = Some(Notice::info("根证书正在后台重新生成，请等待完成后再试"));
+            cx.notify();
+            return;
+        };
+        let home = self.home.clone();
+        let slot = self.ca_slot.clone();
+        let spawned = std::thread::Builder::new()
+            .name("ds-ca-reset".to_string())
+            .spawn(move || {
+                let result = CertificateAuthority::reset(&home)
+                    .map(|ca| ca.fingerprint())
+                    .map_err(|error| format!("{error:#}"));
+                let mut queue = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                queue.push(CaCompletion::Reset { id, result });
+            });
+        match spawned {
+            Ok(_) => {
+                self.notice = Some(Notice::info("正在后台重新生成根证书…"));
             }
             Err(error) => {
-                self.ca_error = Some(format!("{error:#}"));
-                self.notice = Some(Notice::error(format!("重新生成根证书失败：{error:#}")));
+                self.ca_reset_ui.abort_action(id);
+                self.notice = Some(Notice::error(format!("无法启动根证书后台任务：{error}")));
             }
         }
         cx.notify();
+    }
+
+    fn handle_ca_completion(&mut self, completion: CaCompletion) {
+        match completion {
+            CaCompletion::Startup { result } => {
+                self.ca_loading = false;
+                match result {
+                    Ok(fingerprint) => {
+                        self.ca_fingerprint = Some(fingerprint);
+                        self.ca_error = None;
+                    }
+                    Err(error) => {
+                        self.ca_fingerprint = None;
+                        self.ca_error = Some(error);
+                    }
+                }
+            }
+            CaCompletion::Reset { id, result } => {
+                if !self.ca_reset_ui.finish_action(id) {
+                    return;
+                }
+                match result {
+                    Ok(fingerprint) => {
+                        self.ca_fingerprint = Some(fingerprint);
+                        self.ca_error = None;
+                        self.notice = Some(Notice::warning(
+                            "已生成新的本地根证书。旧根证书仍可能被系统信任：请先在系统证书管理器中移除旧的 DevSidecar Rust Local Root CA，再安装并信任新证书。",
+                        ));
+                    }
+                    Err(error) => {
+                        self.ca_error = Some(error.clone());
+                        self.notice = Some(Notice::error(format!("重新生成根证书失败：{error}")));
+                    }
+                }
+            }
+        }
     }
 
     fn install_ca(&mut self, cx: &mut Context<Self>) {
         if self.cert_install_running
             || self.cert_removal_running
             || self.pending_cert_removal.is_some()
+            || self.ca_loading
+            || self.ca_reset_ui.is_action_running()
         {
             self.notice = Some(Notice::info(
-                "已有证书安装或移除流程未结束（含待确认移除）；请先完成或取消该操作",
+                "已有证书准备、安装、移除或重新生成流程未结束（含待确认移除）；请先完成或取消该操作",
             ));
             cx.notify();
             return;
@@ -2755,9 +2897,11 @@ impl DevSidecarApp {
         if self.cert_install_running
             || self.cert_removal_running
             || self.pending_cert_removal.is_some()
+            || self.ca_loading
+            || self.ca_reset_ui.is_action_running()
         {
             self.notice = Some(Notice::info(
-                "已有证书安装或移除流程未结束（含待确认移除）；请先完成或取消该操作",
+                "已有证书准备、安装、移除或重新生成流程未结束（含待确认移除）；请先完成或取消该操作",
             ));
             cx.notify();
             return;
@@ -2827,9 +2971,13 @@ impl DevSidecarApp {
     }
 
     fn confirm_remove_ca(&mut self, cx: &mut Context<Self>) {
-        if self.cert_install_running || self.cert_removal_running {
+        if self.cert_install_running
+            || self.cert_removal_running
+            || self.ca_loading
+            || self.ca_reset_ui.is_action_running()
+        {
             self.notice = Some(Notice::info(
-                "已有证书安装或移除流程正在运行，请等待完成后再确认。",
+                "已有证书准备、安装、移除或重新生成流程正在运行，请等待完成后再确认。",
             ));
             cx.notify();
             return;
@@ -4623,17 +4771,23 @@ impl DevSidecarApp {
                                     .child("本地根证书"),
                             )
                             .child(pill(
-                                if self.ca_fingerprint.is_some() {
+                                if self.ca_loading {
+                                    "准备中"
+                                } else if self.ca_fingerprint.is_some() {
                                     "已生成"
                                 } else {
                                     "不可用"
                                 },
-                                if self.ca_fingerprint.is_some() {
+                                if self.ca_loading {
+                                    MUTED
+                                } else if self.ca_fingerprint.is_some() {
                                     ACCENT
                                 } else {
                                     DANGER
                                 },
-                                if self.ca_fingerprint.is_some() {
+                                if self.ca_loading {
+                                    PANEL_ALT
+                                } else if self.ca_fingerprint.is_some() {
                                     ACCENT_SOFT
                                 } else {
                                     DANGER_SOFT
@@ -4659,11 +4813,13 @@ impl DevSidecarApp {
                             .text_color(rgb(TEXT_SOFT))
                             .overflow_hidden()
                             .text_ellipsis()
-                            .child(
+                            .child(if self.ca_loading {
+                                "正在后台准备根证书…".to_string()
+                            } else {
                                 self.ca_fingerprint
                                     .clone()
-                                    .unwrap_or_else(|| "生成失败，请查看下方错误".to_string()),
-                            ),
+                                    .unwrap_or_else(|| "生成失败，请查看下方错误".to_string())
+                            }),
                     )
                     .child(code_chip(format!("cert  {}", cert_path.display())))
                     .child(code_chip(format!("key   {}", key_path.display()))),
@@ -4753,6 +4909,21 @@ impl DevSidecarApp {
                     .text_xs()
                     .text_color(rgb(MUTED))
                     .child("正在后台只读检查当前用户 Root 存储列表或等待 certutil 移除结果；尚未确认时会先显示待确认提示。"),
+            );
+        }
+        if self.ca_loading {
+            status_card = status_card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("正在后台准备根证书材料（恢复未完成提交、读取或生成并校验）；完成后显示指纹，期间不执行安装、移除或重新生成。"),
+            );
+        } else if self.ca_reset_ui.is_action_running() {
+            status_card = status_card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("正在后台重新生成根证书并更新指纹；完成后会提示移除系统信任中的旧根。"),
             );
         }
         if let Some(error) = &self.ca_error {
@@ -7708,6 +7879,39 @@ mod tests {
             ui.try_start_action(),
             None,
             "a second toolchain action while one is running must be refused"
+        );
+        assert!(
+            !ui.finish_action(first + 1),
+            "a result for an unknown id must be discarded"
+        );
+        assert!(
+            ui.is_action_running(),
+            "a stale result must not clear the active action"
+        );
+        assert!(ui.finish_action(first));
+        assert!(!ui.is_action_running());
+
+        let second = ui.try_start_action().unwrap();
+        assert!(second > first);
+        ui.abort_action(first);
+        assert!(
+            ui.is_action_running(),
+            "aborting an old id must not clear a newer action"
+        );
+        ui.abort_action(second);
+        assert!(!ui.is_action_running());
+    }
+
+    #[test]
+    fn ca_reset_ui_allows_one_active_action_and_discards_stale_results() {
+        let mut ui = CaResetUi::default();
+        assert!(!ui.is_action_running());
+        let first = ui.try_start_action().unwrap();
+        assert!(ui.is_action_running());
+        assert_eq!(
+            ui.try_start_action(),
+            None,
+            "a second CA reset while one is running must be refused"
         );
         assert!(
             !ui.finish_action(first + 1),
