@@ -495,6 +495,19 @@ impl TransferBudget {
     fn local_response_timeout(&self) -> Duration {
         self.per_io
     }
+
+    /// Per-I/O idle limit without subtracting the shared budget. Streaming
+    /// uploads are wrapped by the remaining budget as a whole, so expiry there
+    /// still maps to the 504 total-timeout result instead of a 400 client read
+    /// timeout.
+    fn idle_timeout(&self) -> Duration {
+        self.per_io
+    }
+
+    /// Whether the shared deadline has passed.
+    fn is_exhausted(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
 }
 
 async fn handle_connection(mut stream: TcpStream, state: Arc<ProxyRuntime>) -> Result<()> {
@@ -1174,7 +1187,7 @@ async fn send_streaming_upstream_request<S>(
 where
     S: AsyncRead + Unpin,
 {
-    match timeout(budget.io_timeout(), upstream.write_all(outbound_head)).await {
+    match timeout(budget.idle_timeout(), upstream.write_all(outbound_head)).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
             return Err((format!("向上游发送请求失败: {error}"), 502, "Bad Gateway"));
@@ -1187,7 +1200,7 @@ where
             ));
         }
     }
-    match timeout(budget.io_timeout(), upstream.flush()).await {
+    match timeout(budget.idle_timeout(), upstream.flush()).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
             return Err((format!("刷新上游连接失败: {error}"), 502, "Bad Gateway"));
@@ -1205,7 +1218,7 @@ where
     let initial_take = initial_body.len().min(remaining);
     if initial_take > 0 {
         match timeout(
-            budget.io_timeout(),
+            budget.idle_timeout(),
             upstream.write_all(&initial_body[..initial_take]),
         )
         .await
@@ -1226,7 +1239,7 @@ where
     let mut buffer = [0u8; 16 * 1024];
     while remaining > 0 {
         let want = remaining.min(buffer.len());
-        let io_timeout = budget.io_timeout();
+        let io_timeout = budget.idle_timeout();
         let read = match timeout(io_timeout, client.read(&mut buffer[..want])).await {
             Ok(Ok(0)) => return Err(("请求体提前结束".to_string(), 400, "Bad Request")),
             Ok(Ok(read)) => read,
@@ -1241,7 +1254,7 @@ where
                 ));
             }
         };
-        match timeout(budget.io_timeout(), upstream.write_all(&buffer[..read])).await {
+        match timeout(budget.idle_timeout(), upstream.write_all(&buffer[..read])).await {
             Ok(Ok(())) => remaining -= read,
             Ok(Err(error)) => {
                 return Err((format!("向上游发送请求体失败: {error}"), 502, "Bad Gateway"));
@@ -1255,7 +1268,7 @@ where
             }
         }
     }
-    match timeout(budget.io_timeout(), upstream.flush()).await {
+    match timeout(budget.idle_timeout(), upstream.flush()).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
             return Err((format!("刷新上游请求体失败: {error}"), 502, "Bad Gateway"));
@@ -1268,7 +1281,7 @@ where
             ));
         }
     }
-    match timeout(budget.io_timeout(), upstream.read(first)).await {
+    match timeout(budget.idle_timeout(), upstream.read(first)).await {
         Ok(Ok(0)) => Err(("上游返回了空响应".to_string(), 502, "Bad Gateway")),
         Ok(Ok(read)) => Ok(read),
         Ok(Err(error)) => Err((format!("读取上游响应失败: {error}"), 502, "Bad Gateway")),
@@ -1290,7 +1303,7 @@ async fn write_streaming_upstream_bytes(
     if bytes.is_empty() {
         return Ok(());
     }
-    match timeout(budget.io_timeout(), upstream.write_all(bytes)).await {
+    match timeout(budget.idle_timeout(), upstream.write_all(bytes)).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err((format!("向上游发送请求体失败: {error}"), 502, "Bad Gateway")),
         Err(_) => Err((
@@ -1335,7 +1348,7 @@ where
             self.position = 0;
         }
         let mut chunk = [0u8; 16 * 1024];
-        let io_timeout = self.budget.io_timeout();
+        let io_timeout = self.budget.idle_timeout();
         match timeout(io_timeout, self.client.read(&mut chunk)).await {
             Ok(Ok(0)) => Ok(false),
             Ok(Ok(read)) => {
@@ -1461,7 +1474,7 @@ async fn send_chunked_streaming_upstream_request<S>(
 where
     S: AsyncRead + Unpin,
 {
-    match timeout(budget.io_timeout(), upstream.write_all(outbound_head)).await {
+    match timeout(budget.idle_timeout(), upstream.write_all(outbound_head)).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
             return Err((format!("向上游发送请求失败: {error}"), 502, "Bad Gateway"));
@@ -1474,7 +1487,7 @@ where
             ));
         }
     }
-    match timeout(budget.io_timeout(), upstream.flush()).await {
+    match timeout(budget.idle_timeout(), upstream.flush()).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
             return Err((format!("刷新上游连接失败: {error}"), 502, "Bad Gateway"));
@@ -1587,7 +1600,7 @@ where
         .await?;
         decoded_total += size;
     }
-    match timeout(budget.io_timeout(), upstream.flush()).await {
+    match timeout(budget.idle_timeout(), upstream.flush()).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
             return Err((format!("刷新上游请求体失败: {error}"), 502, "Bad Gateway"));
@@ -1600,7 +1613,7 @@ where
             ));
         }
     }
-    match timeout(budget.io_timeout(), upstream.read(first)).await {
+    match timeout(budget.idle_timeout(), upstream.read(first)).await {
         Ok(Ok(0)) => Err(("上游返回了空响应".to_string(), 502, "Bad Gateway")),
         Ok(Ok(read)) => Ok(read),
         Ok(Err(error)) => Err((format!("读取上游响应失败: {error}"), 502, "Bad Gateway")),
@@ -3061,6 +3074,15 @@ where
     U: AsyncRead + Unpin,
 {
     let mut written = 0u64;
+    let total_timeout_error = |written: u64| {
+        (
+            written,
+            format!(
+                "上游 chunked 响应体传输超过总时限（{} ms）",
+                budget.total.as_millis()
+            ),
+        )
+    };
     if let Err(error) =
         response_write_with_timeout(client, head, budget.io_timeout(), "向客户端写入响应头").await
     {
@@ -3073,14 +3095,8 @@ where
     let mut trailer_bytes = 0usize;
     let mut pending = body_prefix.to_vec();
     loop {
-        if Instant::now() >= budget.deadline {
-            return Err((
-                written,
-                format!(
-                    "上游 chunked 响应体传输超过总时限（{} ms）",
-                    budget.total.as_millis()
-                ),
-            ));
+        if budget.is_exhausted() {
+            return Err(total_timeout_error(written));
         }
         let mut consumed = 0usize;
         let mut finished = false;
@@ -3209,6 +3225,9 @@ where
             )
             .await
             {
+                if budget.is_exhausted() {
+                    return Err(total_timeout_error(written));
+                }
                 return Err((written, error));
             }
             written = written.saturating_add(consumed as u64);
@@ -3230,6 +3249,7 @@ where
                 return Err((written, "上游 chunked 响应体在结束块前关闭".to_string()));
             }
             Ok(read) => read,
+            Err(_) if budget.is_exhausted() => return Err(total_timeout_error(written)),
             Err(error) => return Err((written, error)),
         };
         pending.extend_from_slice(&chunk[..read]);
@@ -3248,14 +3268,17 @@ where
     U: AsyncRead + Unpin,
 {
     let mut written = 0u64;
-    if Instant::now() >= budget.deadline {
-        return Err((
+    let total_timeout_error = |written: u64| {
+        (
             written,
             format!(
                 "无长度响应体传输超过总时限（{} ms）",
                 budget.total.as_millis()
             ),
-        ));
+        )
+    };
+    if budget.is_exhausted() {
+        return Err(total_timeout_error(written));
     }
     if let Err(error) =
         response_write_with_timeout(client, head, budget.io_timeout(), "向客户端写入响应头").await
@@ -3267,19 +3290,14 @@ where
     if !body_prefix.is_empty() {
         match write_reframed_chunk(client, body_prefix, budget).await {
             Ok(bytes) => written = written.saturating_add(bytes),
+            Err(_) if budget.is_exhausted() => return Err(total_timeout_error(written)),
             Err(error) => return Err((written, error)),
         }
     }
     let mut buffer = [0u8; 16 * 1024];
     loop {
-        if Instant::now() >= budget.deadline {
-            return Err((
-                written,
-                format!(
-                    "无长度响应体传输超过总时限（{} ms）",
-                    budget.total.as_millis()
-                ),
-            ));
+        if budget.is_exhausted() {
+            return Err(total_timeout_error(written));
         }
         match response_read_with_timeout(
             upstream,
@@ -3298,6 +3316,9 @@ where
                 )
                 .await
                 {
+                    if budget.is_exhausted() {
+                        return Err(total_timeout_error(written));
+                    }
                     return Err((written, error));
                 }
                 written = written.saturating_add(5);
@@ -3306,8 +3327,10 @@ where
             Ok(read) => match write_reframed_chunk(client, &buffer[..read], budget).await
             {
                 Ok(bytes) => written = written.saturating_add(bytes),
+                Err(_) if budget.is_exhausted() => return Err(total_timeout_error(written)),
                 Err(error) => return Err((written, error)),
             },
+            Err(_) if budget.is_exhausted() => return Err(total_timeout_error(written)),
             Err(error) => return Err((written, error)),
         }
     }
@@ -3348,6 +3371,15 @@ where
 {
     let mut written = 0u64;
     let mut clean = (body_prefix.len() as u64) <= body_len;
+    let total_timeout_error = |written: u64| {
+        (
+            written,
+            format!(
+                "定长响应体传输超过总时限（{} ms）",
+                budget.total.as_millis()
+            ),
+        )
+    };
     if let Err(error) =
         response_write_with_timeout(stream, head, budget.io_timeout(), "向客户端写入响应头").await
     {
@@ -3365,6 +3397,9 @@ where
         )
         .await
         {
+            if budget.is_exhausted() {
+                return Err(total_timeout_error(written));
+            }
             return Err((written, error));
         }
         written = written.saturating_add(prefix_take as u64);
@@ -3372,14 +3407,8 @@ where
     let mut remaining = body_len - prefix_take as u64;
     let mut buffer = [0u8; 16 * 1024];
     while remaining > 0 {
-        if Instant::now() >= budget.deadline {
-            return Err((
-                written,
-                format!(
-                    "定长响应体传输超过总时限（{} ms）",
-                    budget.total.as_millis()
-                ),
-            ));
+        if budget.is_exhausted() {
+            return Err(total_timeout_error(written));
         }
         let read = match response_read_with_timeout(
             upstream,
@@ -3396,6 +3425,7 @@ where
                 ));
             }
             Ok(read) => read,
+            Err(_) if budget.is_exhausted() => return Err(total_timeout_error(written)),
             Err(error) => return Err((written, error)),
         };
         let take = usize::try_from((read as u64).min(remaining)).unwrap_or(read);
@@ -3410,6 +3440,9 @@ where
         )
         .await
         {
+            if budget.is_exhausted() {
+                return Err(total_timeout_error(written));
+            }
             return Err((written, error));
         }
         written = written.saturating_add(take as u64);
@@ -3569,26 +3602,39 @@ where
 {
     let mut copied = 0u64;
     let mut buffer = [0u8; 16 * 1024];
+    let total_timeout_error = || format!("响应体传输超过总时限（{} ms）", budget.total.as_millis());
     loop {
-        if Instant::now() >= budget.deadline {
-            return Err(format!(
-                "响应体传输超过总时限（{} ms）",
-                budget.total.as_millis()
-            ));
+        if budget.is_exhausted() {
+            return Err(total_timeout_error());
         }
-        let read =
-            response_read_with_timeout(upstream, &mut buffer, budget.io_timeout(), "读取上游响应体")
-                .await?;
+        let read = match response_read_with_timeout(
+            upstream,
+            &mut buffer,
+            budget.io_timeout(),
+            "读取上游响应体",
+        )
+        .await
+        {
+            Ok(read) => read,
+            Err(_) if budget.is_exhausted() => return Err(total_timeout_error()),
+            Err(error) => return Err(error),
+        };
         if read == 0 {
             return Ok(copied);
         }
-        response_write_with_timeout(
+        if let Err(error) = response_write_with_timeout(
             client,
             &buffer[..read],
             budget.io_timeout(),
             "向客户端写入响应体",
         )
-        .await?;
+        .await
+        {
+            if budget.is_exhausted() {
+                return Err(total_timeout_error());
+            }
+            return Err(error);
+        }
         copied = copied.saturating_add(read as u64);
     }
 }
