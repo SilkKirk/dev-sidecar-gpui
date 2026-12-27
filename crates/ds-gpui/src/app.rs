@@ -418,8 +418,7 @@ impl DevSidecarApp {
                 // Fallback so compensation recovery and ownership detection
                 // still run when the worker thread cannot be started.
                 let report = perform_system_proxy_startup(&home);
-                let (owned, updated_notice) =
-                    system_proxy_startup_result(&report, notice.take());
+                let (owned, updated_notice) = system_proxy_startup_result(&report, notice.take());
                 if owned {
                     system_proxy_owned.store(true, Ordering::SeqCst);
                 }
@@ -851,9 +850,7 @@ impl DevSidecarApp {
 
     fn start_proxy(&mut self, cx: &mut Context<Self>) {
         if self.system_proxy_loading {
-            self.notice = Some(Notice::info(
-                "正在后台读取系统代理状态，请稍候再启动代理",
-            ));
+            self.notice = Some(Notice::info("正在后台读取系统代理状态，请稍候再启动代理"));
             cx.notify();
             return;
         }
@@ -892,9 +889,7 @@ impl DevSidecarApp {
 
     fn stop_proxy(&mut self, cx: &mut Context<Self>) {
         if self.system_proxy_loading {
-            self.notice = Some(Notice::info(
-                "正在后台读取系统代理状态，请稍候再停止代理",
-            ));
+            self.notice = Some(Notice::info("正在后台读取系统代理状态，请稍候再停止代理"));
             cx.notify();
             return;
         }
@@ -4658,7 +4653,8 @@ impl DevSidecarApp {
         } else {
             "当前平台暂不支持自动设置系统代理，请手动将 HTTP 与 HTTPS 代理指向本应用地址。"
         };
-        let (status_label, status_fg, status_bg, server_line, help_line) = if self.system_proxy_loading
+        let (status_label, status_fg, status_bg, server_line, help_line) = if self
+            .system_proxy_loading
         {
             (
                 "读取中",
