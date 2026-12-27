@@ -44,6 +44,33 @@ enum GuardContext {
     Exit,
 }
 
+/// Which user action asked for a background restore of owned proxy state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestoreTrigger {
+    Stop,
+    Exit,
+    Retry,
+}
+
+/// What the UI should do after a background restore finishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestoreCompletion {
+    Idle,
+    Quit,
+    Block(GuardContext),
+}
+
+/// Result of restoring owned system-proxy/toolchain state on a worker thread.
+#[derive(Debug)]
+struct RestoreReport {
+    outcome: RecoveryOutcome,
+    toolchain_statuses: Vec<ToolchainStatus>,
+    /// `false` only when the owned system proxy was successfully restored.
+    system_proxy_owned: bool,
+}
+
+type RestoreSlot = Arc<Mutex<Option<(RestoreTrigger, RestoreReport)>>>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConfigOrigin {
     ExistingFile,
@@ -310,6 +337,12 @@ pub struct DevSidecarApp {
     /// close until the user explicitly retries, cancels or force-quits.
     exit_guard: ExitGuardState,
     guard_context: GuardContext,
+    restore_slot: RestoreSlot,
+    restore_in_progress: Option<RestoreTrigger>,
+    /// A window close was requested while a background restore was running.
+    exit_requested: bool,
+    /// The user cancelled a blocked exit while its retry was still running.
+    restore_cancelled: bool,
 }
 
 impl DevSidecarApp {
@@ -430,6 +463,7 @@ impl DevSidecarApp {
         let cert_install_slot: CertInstallSlot = Arc::new(Mutex::new(None));
         let cert_removal_slot: CertRemovalSlot = Arc::new(Mutex::new(None));
         let system_proxy_slot: SystemProxySlot = Arc::new(Mutex::new(Vec::new()));
+        let restore_slot: RestoreSlot = Arc::new(Mutex::new(None));
         let dns_router = Arc::new(DnsRouter::new());
         dns_router.configure(&config.dns_routing);
 
@@ -439,6 +473,7 @@ impl DevSidecarApp {
         let cert_install_for_tick = cert_install_slot.clone();
         let cert_removal_for_tick = cert_removal_slot.clone();
         let system_proxy_for_tick = system_proxy_slot.clone();
+        let restore_for_tick = restore_slot.clone();
         let dns_router_for_tick = dns_router.clone();
         cx.spawn(async move |this, cx| {
             loop {
@@ -468,6 +503,10 @@ impl DevSidecarApp {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .drain(..)
                     .collect::<Vec<_>>();
+                let finished_restore = restore_for_tick
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
                 if this
                     .update(cx, |this, cx| {
                         this.snapshot = snapshot;
@@ -559,6 +598,9 @@ impl DevSidecarApp {
                         for completion in finished_system_proxy {
                             this.handle_system_proxy_completion(completion);
                         }
+                        if let Some((trigger, report)) = finished_restore {
+                            this.handle_restore_completion(trigger, report, cx);
+                        }
                         cx.notify();
                     })
                     .is_err()
@@ -613,50 +655,126 @@ impl DevSidecarApp {
             pending_repair: None,
             exit_guard: ExitGuardState::Idle,
             guard_context: GuardContext::Stop,
+            restore_slot,
+            restore_in_progress: None,
+            exit_requested: false,
+            restore_cancelled: false,
         }
     }
 
-    /// Attempt to restore all owned system-proxy/toolchain state through the
-    /// same recovery state machine used by tests. Every owned resource must
-    /// report an explicit result; an unreadable toolchain snapshot is treated
-    /// as requiring recovery rather than as "nothing to restore".
-    fn restore_owned_state(&mut self) -> RecoveryOutcome {
+    /// Run owned-state restoration (toolchain proxy keys and the system proxy)
+    /// on a worker thread so stop/exit/retry never block the GPUI main thread.
+    /// At most one restore may be in flight; the UI tick applies its report.
+    fn start_restore(&mut self, trigger: RestoreTrigger, cx: &mut Context<Self>) {
+        if self.restore_in_progress.is_some() {
+            self.notice = Some(Notice::info("正在恢复系统代理/工具链配置，请稍候查看结果"));
+            cx.notify();
+            return;
+        }
         let system_owned = self.system_proxy_owned.load(Ordering::SeqCst);
-        let toolchain_owned =
-            self.toolchain
-                .inspect_all()
-                .iter()
-                .any(|status| match &status.state {
-                    ToolchainState::Applied | ToolchainState::Modified => {
-                        status.applied_proxy.is_some()
+        let home = self.home.clone();
+        let slot = self.restore_slot.clone();
+        let spawned = std::thread::Builder::new()
+            .name("ds-restore-owned".to_string())
+            .spawn(move || {
+                let report = perform_restore(&home, system_owned);
+                let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                *guard = Some((trigger, report));
+            });
+        match spawned {
+            Ok(_) => {
+                self.restore_in_progress = Some(trigger);
+                self.notice = Some(Notice::info(match trigger {
+                    RestoreTrigger::Stop => "代理正在停止，正在后台恢复系统代理/工具链配置…",
+                    RestoreTrigger::Exit => "正在后台恢复系统代理/工具链配置，完成后将退出…",
+                    RestoreTrigger::Retry => "正在后台重试恢复系统代理/工具链配置…",
+                }));
+            }
+            Err(error) => {
+                let reason = format!("无法启动恢复后台任务：{error}");
+                if trigger == RestoreTrigger::Stop {
+                    self.guard_context = GuardContext::Stop;
+                    self.exit_guard = block_after_failure(vec![reason.clone()]);
+                    self.notice = Some(Notice::error(blocked_message(&[reason])));
+                } else {
+                    if trigger == RestoreTrigger::Exit {
+                        self.guard_context = GuardContext::Exit;
                     }
-                    ToolchainState::Invalid(_) => true,
-                    ToolchainState::NotApplied => false,
-                });
-        let mut owned = Vec::new();
-        let mut results = Vec::new();
-        if toolchain_owned {
-            owned.push(OwnedResource::ToolchainProxy);
-            let (_, tool_errors) = self.clear_applied_toolchain_proxies();
-            let result = if tool_errors.is_empty() {
-                Ok(())
-            } else {
-                Err(tool_errors.join("；"))
-            };
-            results.push((OwnedResource::ToolchainProxy, result));
-        }
-        if system_owned {
-            owned.push(OwnedResource::SystemProxy);
-            let result = match system_proxy::disable_owned(&self.home) {
-                Ok(()) => {
-                    self.system_proxy_owned.store(false, Ordering::SeqCst);
-                    Ok(())
+                    let attempts = match &self.exit_guard {
+                        ExitGuardState::Blocked { attempts, .. } => *attempts,
+                        _ => 0,
+                    };
+                    self.exit_guard = ExitGuardState::Blocked {
+                        reasons: vec![reason.clone()],
+                        attempts,
+                    };
+                    self.notice = Some(Notice::error(blocked_message(&[reason])));
                 }
-                Err(error) => Err(format!("恢复系统代理失败：{error:#}")),
-            };
-            results.push((OwnedResource::SystemProxy, result));
+            }
         }
-        evaluate_recovery(&owned, &results)
+        cx.notify();
+    }
+
+    fn handle_restore_completion(
+        &mut self,
+        trigger: RestoreTrigger,
+        report: RestoreReport,
+        cx: &mut Context<Self>,
+    ) {
+        self.restore_in_progress = None;
+        let exit_requested = self.exit_requested;
+        self.exit_requested = false;
+        let cancelled = self.restore_cancelled;
+        self.restore_cancelled = false;
+        self.toolchain_statuses = report.toolchain_statuses;
+        self.system_proxy_owned
+            .store(report.system_proxy_owned, Ordering::SeqCst);
+        self.request_system_status_refresh();
+        if cancelled {
+            self.exit_guard = ExitGuardState::Idle;
+            self.notice = Some(Notice::info(
+                "已取消退出；后台恢复操作已完成，请到系统与设置 / 开发工具页确认当前状态",
+            ));
+            cx.notify();
+            return;
+        }
+        let decision =
+            restore_completion(trigger, &report.outcome, self.guard_context, exit_requested);
+        match decision {
+            RestoreCompletion::Idle => {
+                self.exit_guard = ExitGuardState::Idle;
+                self.notice = Some(Notice::ok(match trigger {
+                    RestoreTrigger::Stop => "代理已停止，相关系统代理/工具链配置已恢复",
+                    _ => "恢复成功，可安全退出",
+                }));
+            }
+            RestoreCompletion::Quit => {
+                self.exit_guard = ExitGuardState::Idle;
+                self.notice = Some(Notice::ok(match trigger {
+                    RestoreTrigger::Stop => "代理已停止，相关系统代理/工具链配置已恢复",
+                    _ => "恢复成功，可安全退出",
+                }));
+                cx.quit();
+                return;
+            }
+            RestoreCompletion::Block(context) => {
+                let reasons = match report.outcome {
+                    RecoveryOutcome::Failed(reasons) => reasons,
+                    _ => Vec::new(),
+                };
+                self.guard_context = context;
+                let attempts = match trigger {
+                    RestoreTrigger::Retry => match &self.exit_guard {
+                        ExitGuardState::Blocked { attempts, .. } => *attempts,
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                self.notice = Some(Notice::error(blocked_message(&reasons)));
+                self.exit_guard = ExitGuardState::Blocked { reasons, attempts };
+            }
+        }
+        cx.notify();
     }
 
     /// Whether an exit is currently blocked by an unresolved recovery failure.
@@ -664,59 +782,51 @@ impl DevSidecarApp {
         matches!(self.exit_guard, ExitGuardState::Blocked { .. })
     }
 
-    /// Begin a guarded exit: if owned state cannot be restored, block the exit
-    /// and show an actionable panel instead of exiting or faking success.
+    /// Begin a guarded exit. With no owned state the window may close right
+    /// away; otherwise restoration runs on a worker thread and the window is
+    /// kept open until it succeeds (then the app quits) or the blocking panel
+    /// is shown on failure. Returning `false` therefore never fakes success.
     pub(crate) fn begin_guarded_exit(&mut self, cx: &mut Context<Self>) -> bool {
-        let outcome = self.restore_owned_state();
-        match outcome {
-            RecoveryOutcome::NothingToRestore | RecoveryOutcome::Restored => {
-                self.exit_guard = ExitGuardState::Idle;
-                true
-            }
-            RecoveryOutcome::Failed(reasons) => {
-                self.guard_context = GuardContext::Exit;
-                self.exit_guard = block_after_failure(reasons);
-                self.notice = Some(Notice::error(blocked_message(match &self.exit_guard {
-                    ExitGuardState::Blocked { reasons, .. } => reasons,
-                    _ => &[],
-                })));
-                cx.notify();
-                false
-            }
+        if self.restore_in_progress.is_some() {
+            self.exit_requested = true;
+            self.guard_context = GuardContext::Exit;
+            cx.notify();
+            return false;
         }
+        let system_owned = self.system_proxy_owned.load(Ordering::SeqCst);
+        let toolchain_owned = toolchain_owns_proxy(&self.toolchain.inspect_all());
+        if !system_owned && !toolchain_owned {
+            self.exit_guard = ExitGuardState::Idle;
+            return true;
+        }
+        self.guard_context = GuardContext::Exit;
+        self.exit_requested = false;
+        self.start_restore(RestoreTrigger::Exit, cx);
+        false
     }
 
     fn handle_guard_decision(&mut self, decision: ExitDecision, cx: &mut Context<Self>) {
         let (next, should_exit) = apply_decision(&self.exit_guard, decision);
         match decision {
-            ExitDecision::Retry => match self.restore_owned_state() {
-                RecoveryOutcome::NothingToRestore | RecoveryOutcome::Restored => {
-                    self.exit_guard = ExitGuardState::Idle;
-                    self.notice = Some(Notice::ok("恢复成功，可安全退出"));
-                    cx.notify();
-                    if self.guard_context == GuardContext::Exit {
-                        cx.quit();
-                    }
-                    return;
-                }
-                RecoveryOutcome::Failed(reasons) => {
-                    let attempts = match &next {
-                        ExitGuardState::Blocked { attempts, .. } => *attempts,
-                        _ => 0,
-                    };
-                    self.exit_guard = ExitGuardState::Blocked {
-                        reasons: reasons.clone(),
-                        attempts,
-                    };
-                    self.notice = Some(Notice::error(blocked_message(&reasons)));
+            ExitDecision::Retry => {
+                if self.restore_in_progress.is_some() {
+                    self.notice = Some(Notice::info("恢复操作仍在进行中，请稍候查看结果"));
                     cx.notify();
                     return;
                 }
-            },
+                self.exit_guard = next;
+                self.start_restore(RestoreTrigger::Retry, cx);
+                return;
+            }
             ExitDecision::Cancel => {
+                if self.restore_in_progress.is_some() {
+                    self.restore_cancelled = true;
+                }
+                self.exit_requested = false;
                 self.notice = Some(Notice::ok("已取消退出，代理与配置保持不变"));
             }
             ExitDecision::ForceQuit => {
+                self.restore_cancelled = true;
                 self.notice = Some(Notice::error(
                     "已强制退出：本机代理/工具链配置可能未恢复，请按提示手工检查",
                 ));
@@ -739,6 +849,13 @@ impl DevSidecarApp {
     }
 
     fn start_proxy(&mut self, cx: &mut Context<Self>) {
+        if self.restore_in_progress.is_some() {
+            self.notice = Some(Notice::info(
+                "正在恢复系统代理/工具链配置，请稍候再启动代理",
+            ));
+            cx.notify();
+            return;
+        }
         if self.running.is_some() {
             return;
         }
@@ -770,24 +887,10 @@ impl DevSidecarApp {
         if let Some(proxy) = self.running.take() {
             proxy.stop();
         }
-        let outcome = self.restore_owned_state();
-        self.request_system_status_refresh();
         self.snapshot = self.stats.snapshot();
-        match outcome {
-            RecoveryOutcome::NothingToRestore | RecoveryOutcome::Restored => {
-                self.exit_guard = ExitGuardState::Idle;
-                self.notice = Some(Notice::ok("代理已停止，相关系统代理/工具链配置已恢复"));
-            }
-            RecoveryOutcome::Failed(reasons) => {
-                // Block further destructive actions until the user resolves the
-                // recovery failure; show an actionable message instead of faking
-                // success. The proxy is already stopped at this point.
-                self.guard_context = GuardContext::Stop;
-                self.exit_guard = block_after_failure(reasons.clone());
-                self.notice = Some(Notice::error(blocked_message(&reasons)));
-            }
-        }
-        cx.notify();
+        // Restore system-proxy/toolchain state on a worker thread; the UI tick
+        // applies the outcome (idle notice or blocking recovery panel).
+        self.start_restore(RestoreTrigger::Stop, cx);
     }
 
     fn refresh_toolchain_statuses(&mut self) {
@@ -795,6 +898,13 @@ impl DevSidecarApp {
     }
 
     fn apply_toolchain(&mut self, tool: Tool, cx: &mut Context<Self>) {
+        if self.restore_in_progress.is_some() {
+            self.notice = Some(Notice::info(
+                "正在恢复系统代理/工具链配置，请稍候再操作开发工具配置",
+            ));
+            cx.notify();
+            return;
+        }
         if self.running.is_none() {
             self.notice = Some(Notice::error(format!(
                 "请先启动本地代理，再应用{}代理配置",
@@ -839,6 +949,13 @@ impl DevSidecarApp {
         label: &'static str,
         cx: &mut Context<Self>,
     ) {
+        if self.restore_in_progress.is_some() {
+            self.notice = Some(Notice::info(
+                "正在恢复系统代理/工具链配置，请稍候再操作开发工具配置",
+            ));
+            cx.notify();
+            return;
+        }
         let result = self.toolchain.set_package_source(tool, source_url);
         self.refresh_toolchain_statuses();
         self.notice = Some(match result {
@@ -1003,6 +1120,13 @@ impl DevSidecarApp {
     }
 
     fn restore_toolchain(&mut self, tool: Tool, cx: &mut Context<Self>) {
+        if self.restore_in_progress.is_some() {
+            self.notice = Some(Notice::info(
+                "正在恢复系统代理/工具链配置，请稍候再操作开发工具配置",
+            ));
+            cx.notify();
+            return;
+        }
         let result = self.toolchain.restore(tool);
         self.refresh_toolchain_statuses();
         self.notice = Some(match result {
@@ -1018,29 +1142,9 @@ impl DevSidecarApp {
     /// Clear local proxy keys only while the file still matches what this app wrote.
     /// Explicitly applied npm/pip package sources persist until the user restores them.
     fn clear_applied_toolchain_proxies(&mut self) -> (usize, Vec<String>) {
-        let mut cleared = 0;
-        let mut errors = Vec::new();
-        for status in self.toolchain.inspect_all() {
-            let name = tool_display_name(status.tool);
-            match &status.state {
-                ToolchainState::Applied if status.applied_proxy.is_some() => {
-                    match self.toolchain.clear_proxy(status.tool) {
-                        Ok(true) => cleared += 1,
-                        Ok(false) => {}
-                        Err(error) => errors.push(format!("移除{name}本地代理配置失败：{error:#}")),
-                    }
-                }
-                ToolchainState::Modified if status.applied_proxy.is_some() => errors.push(format!(
-                    "{name} 配置在应用后已被修改，未能自动移除本地代理项，请到「开发工具」页检查"
-                )),
-                ToolchainState::Invalid(error) => {
-                    errors.push(format!("{name} 工具配置状态异常：{error}"));
-                }
-                _ => {}
-            }
-        }
+        let result = clear_applied_toolchain_proxies_with(&self.toolchain);
         self.refresh_toolchain_statuses();
-        (cleared, errors)
+        result
     }
 
     fn run_diagnostics(&mut self, cx: &mut Context<Self>) {
@@ -1225,6 +1329,11 @@ impl DevSidecarApp {
     }
 
     fn enable_system_proxy(&mut self, cx: &mut Context<Self>) {
+        if self.restore_in_progress.is_some() {
+            self.notice = Some(Notice::info("正在恢复系统代理/工具链配置，请稍候再操作"));
+            cx.notify();
+            return;
+        }
         if self.running.is_none() {
             self.notice = Some(Notice::error("请先启动本地代理，再设置系统代理"));
             cx.notify();
@@ -1234,6 +1343,11 @@ impl DevSidecarApp {
     }
 
     fn disable_system_proxy(&mut self, cx: &mut Context<Self>) {
+        if self.restore_in_progress.is_some() {
+            self.notice = Some(Notice::info("正在恢复系统代理/工具链配置，请稍候再操作"));
+            cx.notify();
+            return;
+        }
         self.spawn_system_proxy_disable(cx);
     }
 
@@ -6351,6 +6465,118 @@ impl Drop for DevSidecarApp {
     }
 }
 
+/// Whether any toolchain snapshot still requires proxy-key cleanup. Unreadable
+/// or invalid snapshots count as owned so they are never treated as absent.
+fn toolchain_owns_proxy(statuses: &[ToolchainStatus]) -> bool {
+    statuses.iter().any(|status| match &status.state {
+        ToolchainState::Applied | ToolchainState::Modified => status.applied_proxy.is_some(),
+        ToolchainState::Invalid(_) => true,
+        ToolchainState::NotApplied => false,
+    })
+}
+
+fn clear_applied_toolchain_proxies_with(toolchain: &ToolchainManager) -> (usize, Vec<String>) {
+    let mut cleared = 0;
+    let mut errors = Vec::new();
+    for status in toolchain.inspect_all() {
+        let name = tool_display_name(status.tool);
+        match &status.state {
+            ToolchainState::Applied if status.applied_proxy.is_some() => {
+                match toolchain.clear_proxy(status.tool) {
+                    Ok(true) => cleared += 1,
+                    Ok(false) => {}
+                    Err(error) => errors.push(format!("移除{name}本地代理配置失败：{error:#}")),
+                }
+            }
+            ToolchainState::Modified if status.applied_proxy.is_some() => errors.push(format!(
+                "{name} 配置在应用后已被修改，未能自动移除本地代理项，请到「开发工具」页检查"
+            )),
+            ToolchainState::Invalid(error) => {
+                errors.push(format!("{name} 工具配置状态异常：{error}"));
+            }
+            _ => {}
+        }
+    }
+    (cleared, errors)
+}
+
+/// Restore every owned resource through the pure recovery state machine.
+/// Runs on a worker thread; every owned resource must report an explicit
+/// result and an unreadable toolchain snapshot counts as owned.
+fn perform_restore(home: &Path, system_owned: bool) -> RestoreReport {
+    let toolchain = ToolchainManager::new(home.to_path_buf());
+    let statuses = toolchain.inspect_all();
+    let mut owned = Vec::new();
+    let mut results = Vec::new();
+    if toolchain_owns_proxy(&statuses) {
+        owned.push(OwnedResource::ToolchainProxy);
+        let (_, errors) = clear_applied_toolchain_proxies_with(&toolchain);
+        let result = if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("；"))
+        };
+        results.push((OwnedResource::ToolchainProxy, result));
+    }
+    let mut system_proxy_owned = system_owned;
+    if system_owned {
+        owned.push(OwnedResource::SystemProxy);
+        let result = match system_proxy::disable_owned(home) {
+            Ok(()) => {
+                system_proxy_owned = false;
+                Ok(())
+            }
+            Err(error) => Err(format!("恢复系统代理失败：{error:#}")),
+        };
+        results.push((OwnedResource::SystemProxy, result));
+    }
+    RestoreReport {
+        outcome: evaluate_recovery(&owned, &results),
+        toolchain_statuses: toolchain.inspect_all(),
+        system_proxy_owned,
+    }
+}
+
+/// Decide what the UI should do after a background restore completes.
+fn restore_completion(
+    trigger: RestoreTrigger,
+    outcome: &RecoveryOutcome,
+    guard_context: GuardContext,
+    exit_requested: bool,
+) -> RestoreCompletion {
+    let succeeded = matches!(
+        outcome,
+        RecoveryOutcome::NothingToRestore | RecoveryOutcome::Restored
+    );
+    if !succeeded {
+        if exit_requested {
+            return RestoreCompletion::Block(GuardContext::Exit);
+        }
+        return RestoreCompletion::Block(match trigger {
+            RestoreTrigger::Stop => GuardContext::Stop,
+            RestoreTrigger::Exit => GuardContext::Exit,
+            RestoreTrigger::Retry => guard_context,
+        });
+    }
+    match trigger {
+        RestoreTrigger::Stop => {
+            if exit_requested {
+                RestoreCompletion::Quit
+            } else {
+                RestoreCompletion::Idle
+            }
+        }
+        RestoreTrigger::Exit => RestoreCompletion::Quit,
+        RestoreTrigger::Retry => {
+            if guard_context == GuardContext::Exit || exit_requested {
+                RestoreCompletion::Quit
+            } else {
+                RestoreCompletion::Idle
+            }
+        }
+    }
+}
+
 fn config_origin_for(path_existed: bool, load_succeeded: bool) -> ConfigOrigin {
     if !load_succeeded {
         ConfigOrigin::FallbackDefault
@@ -6945,5 +7171,107 @@ mod tests {
         );
         assert!(!ui.accept_status(second + 1));
         assert!(ui.accept_status(second));
+    }
+
+    #[test]
+    fn restore_completion_decides_idle_quit_and_block_from_trigger_and_outcome() {
+        let ok = RecoveryOutcome::Restored;
+        let failed = RecoveryOutcome::Failed(vec!["SystemProxy: 恢复失败".into()]);
+
+        // Stop: succeeds to idle, unless a window close was requested while
+        // the background restore was still running.
+        assert_eq!(
+            restore_completion(RestoreTrigger::Stop, &ok, GuardContext::Stop, false),
+            RestoreCompletion::Idle
+        );
+        assert_eq!(
+            restore_completion(RestoreTrigger::Stop, &ok, GuardContext::Stop, true),
+            RestoreCompletion::Quit
+        );
+        // Exit: success quits; failure blocks under the exit context.
+        assert_eq!(
+            restore_completion(
+                RestoreTrigger::Exit,
+                &RecoveryOutcome::NothingToRestore,
+                GuardContext::Exit,
+                false
+            ),
+            RestoreCompletion::Quit
+        );
+        assert_eq!(
+            restore_completion(RestoreTrigger::Exit, &failed, GuardContext::Exit, false),
+            RestoreCompletion::Block(GuardContext::Exit)
+        );
+        // Retry: quits only for an exit context or a pending close request.
+        assert_eq!(
+            restore_completion(RestoreTrigger::Retry, &ok, GuardContext::Exit, false),
+            RestoreCompletion::Quit
+        );
+        assert_eq!(
+            restore_completion(RestoreTrigger::Retry, &ok, GuardContext::Stop, false),
+            RestoreCompletion::Idle
+        );
+        assert_eq!(
+            restore_completion(RestoreTrigger::Retry, &ok, GuardContext::Stop, true),
+            RestoreCompletion::Quit
+        );
+        assert_eq!(
+            restore_completion(RestoreTrigger::Retry, &failed, GuardContext::Stop, false),
+            RestoreCompletion::Block(GuardContext::Stop)
+        );
+        // A close requested during a stop restore that then fails blocks as exit.
+        assert_eq!(
+            restore_completion(RestoreTrigger::Stop, &failed, GuardContext::Stop, true),
+            RestoreCompletion::Block(GuardContext::Exit)
+        );
+        assert_eq!(
+            restore_completion(RestoreTrigger::Stop, &failed, GuardContext::Stop, false),
+            RestoreCompletion::Block(GuardContext::Stop)
+        );
+    }
+
+    #[test]
+    fn toolchain_owns_proxy_counts_applied_modified_and_invalid_snapshots() {
+        fn status(
+            tool: Tool,
+            state: ToolchainState,
+            applied_proxy: Option<String>,
+        ) -> ToolchainStatus {
+            ToolchainStatus {
+                tool,
+                config_path: PathBuf::from("test-config"),
+                state,
+                applied_proxy,
+                applied_source: None,
+                observed_source: None,
+                config_exists: false,
+            }
+        }
+        assert!(!toolchain_owns_proxy(&[]));
+        assert!(!toolchain_owns_proxy(&[status(
+            Tool::Npm,
+            ToolchainState::NotApplied,
+            None
+        )]));
+        assert!(!toolchain_owns_proxy(&[status(
+            Tool::Npm,
+            ToolchainState::Applied,
+            None
+        )]));
+        assert!(toolchain_owns_proxy(&[status(
+            Tool::Git,
+            ToolchainState::Applied,
+            Some("http://127.0.0.1:31181".into())
+        )]));
+        assert!(toolchain_owns_proxy(&[status(
+            Tool::Pip,
+            ToolchainState::Modified,
+            Some("http://127.0.0.1:31181".into())
+        )]));
+        assert!(toolchain_owns_proxy(&[status(
+            Tool::YarnClassic,
+            ToolchainState::Invalid("损坏".into()),
+            None
+        )]));
     }
 }
