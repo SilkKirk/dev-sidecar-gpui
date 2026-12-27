@@ -9,6 +9,7 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -24,6 +25,10 @@ const LEGACY_V2_OWNERSHIP_VERSION: u32 = 2;
 const LEGACY_OWNERSHIP_VERSION: u32 = 1;
 const OWNERSHIP_DIR: &str = "system_proxy";
 const OWNERSHIP_FILE: &str = "ownership.json";
+const COMPENSATION_VERSION: u32 = 1;
+const COMPENSATION_FILE: &str = "compensation.json";
+const COMPENSATION_REASON_MAX_BYTES: usize = 64;
+const COMPENSATION_FIELD_LABEL_MAX_BYTES: usize = 2048;
 /// Maximum byte length accepted for a snapshotted Windows `ProxyServer`.
 const WINDOWS_PROXY_SERVER_MAX_BYTES: usize = 8 * 1024;
 /// `ProxyOverride` in the wild can list thousands of bypass patterns (older
@@ -219,6 +224,272 @@ fn save_record(home: &Path, record: &SystemProxyOwnership) -> Result<()> {
     crate::state_file::write_private_atomic(&path, &bytes).context("无法提交系统代理归属记录")
 }
 
+/// Persistent progress for rolling a partially applied system-proxy change
+/// back to the original snapshot. It is written before a rollback is attempted
+/// and removed only after every managed field matches the original values.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SystemProxyCompensation {
+    pub version: u32,
+    pub endpoint: String,
+    pub original: OriginalSystemProxy,
+    pub applied: ObservedSystemProxy,
+    /// Managed field labels currently verified equal to the original snapshot.
+    #[serde(default)]
+    pub restored_fields: Vec<String>,
+    /// Stable category that started compensation (`enable_failed`).
+    pub reason: String,
+}
+
+pub fn compensation_path(home: &Path) -> PathBuf {
+    home.join(OWNERSHIP_DIR).join(COMPENSATION_FILE)
+}
+
+fn load_compensation(home: &Path) -> Result<Option<SystemProxyCompensation>> {
+    let path = compensation_path(home);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("无法读取系统代理补偿记录 {}", path.display()));
+        }
+    };
+    let record: SystemProxyCompensation = serde_json::from_str(&text)
+        .with_context(|| format!("系统代理补偿记录格式无效 {}", path.display()))?;
+    if record.version != COMPENSATION_VERSION {
+        bail!(
+            "系统代理补偿记录版本 {} 不受支持（当前支持 {}）",
+            record.version,
+            COMPENSATION_VERSION
+        );
+    }
+    if !valid_endpoint(&record.endpoint) {
+        bail!("系统代理补偿记录的目标地址无效");
+    }
+    validate_original(&record.original)?;
+    validate_observed(&record.applied)?;
+    let original_observation = original_observation(&record.original);
+    if std::mem::discriminant(&original_observation)
+        != std::mem::discriminant(&record.applied)
+    {
+        bail!("系统代理补偿记录的原配置与应用后快照平台不一致");
+    }
+    if record.reason.is_empty()
+        || record.reason.len() > COMPENSATION_REASON_MAX_BYTES
+        || record.reason.chars().any(char::is_control)
+    {
+        bail!("系统代理补偿记录的原因类别无效");
+    }
+    if record.restored_fields.len() > 128 {
+        bail!("系统代理补偿记录的进度字段过多");
+    }
+    for field in &record.restored_fields {
+        if field.is_empty()
+            || field.len() > COMPENSATION_FIELD_LABEL_MAX_BYTES
+            || field.chars().any(char::is_control)
+        {
+            bail!("系统代理补偿记录的进度字段无效");
+        }
+    }
+    Ok(Some(record))
+}
+
+fn save_compensation(home: &Path, record: &SystemProxyCompensation) -> Result<()> {
+    let path = compensation_path(home);
+    let bytes = serde_json::to_vec_pretty(record).context("无法序列化系统代理补偿记录")?;
+    crate::state_file::write_private_atomic(&path, &bytes).context("无法提交系统代理补偿记录")
+}
+
+pub fn clear_compensation(home: &Path) -> Result<()> {
+    let path = compensation_path(home);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            Err(error).with_context(|| format!("无法删除系统代理补偿记录 {}", path.display()))
+        }
+    }
+}
+
+/// Convert the persisted original snapshot into the same observation shape as
+/// `status().observed` so every managed field can be compared individually.
+fn original_observation(original: &OriginalSystemProxy) -> ObservedSystemProxy {
+    if let Some(gnome) = &original.gnome {
+        return ObservedSystemProxy::Gnome(gnome.clone());
+    }
+    if let Some(macos) = &original.macos {
+        return ObservedSystemProxy::Macos(macos.clone());
+    }
+    ObservedSystemProxy::Windows(WindowsObservedProxy {
+        proxy_enable: original.proxy_enable,
+        proxy_server: original.proxy_server.clone(),
+        proxy_override: original.proxy_override.clone(),
+    })
+}
+
+fn observed_fields(observed: &ObservedSystemProxy) -> BTreeMap<String, String> {
+    let mut fields = BTreeMap::new();
+    match observed {
+        ObservedSystemProxy::Windows(windows) => {
+            fields.insert(
+                "windows.proxy_enable".into(),
+                format!("{:?}", windows.proxy_enable),
+            );
+            fields.insert(
+                "windows.proxy_server".into(),
+                format!("{:?}", windows.proxy_server),
+            );
+            fields.insert(
+                "windows.proxy_override".into(),
+                format!("{:?}", windows.proxy_override),
+            );
+        }
+        ObservedSystemProxy::Gnome(gnome) => {
+            fields.insert("gnome.mode".into(), gnome.mode.clone());
+            fields.insert("gnome.http_host".into(), gnome.http_host.clone());
+            fields.insert("gnome.http_port".into(), gnome.http_port.to_string());
+            fields.insert("gnome.https_host".into(), gnome.https_host.clone());
+            fields.insert("gnome.https_port".into(), gnome.https_port.to_string());
+            fields.insert(
+                "gnome.ignore_hosts".into(),
+                format!("{:?}", gnome.ignore_hosts),
+            );
+        }
+        ObservedSystemProxy::Macos(macos) => {
+            for service in &macos.services {
+                let prefix = format!("macos.{}.", service.service);
+                fields.insert(format!("{prefix}web"), format!("{:?}", service.web));
+                fields.insert(format!("{prefix}secure"), format!("{:?}", service.secure));
+                fields.insert(
+                    format!("{prefix}bypass"),
+                    format!("{:?}", service.bypass_domains),
+                );
+            }
+        }
+    }
+    fields
+}
+
+struct CompensationProgress {
+    restored: Vec<String>,
+    pending: Vec<String>,
+    conflicts: Vec<String>,
+}
+
+fn compensation_progress(
+    observed: &ObservedSystemProxy,
+    original: &ObservedSystemProxy,
+    applied: &ObservedSystemProxy,
+) -> CompensationProgress {
+    let observed = observed_fields(observed);
+    let original = observed_fields(original);
+    let applied = observed_fields(applied);
+    let keys: BTreeSet<&String> = original.keys().chain(applied.keys()).collect();
+    let mut progress = CompensationProgress {
+        restored: Vec::new(),
+        pending: Vec::new(),
+        conflicts: Vec::new(),
+    };
+    for key in keys {
+        let current = observed.get(key);
+        if current == original.get(key) {
+            progress.restored.push(key.clone());
+        } else if current == applied.get(key) {
+            progress.pending.push(key.clone());
+        } else {
+            progress.conflicts.push(key.clone());
+        }
+    }
+    progress
+}
+
+/// Finish a persisted system-proxy rollback left by an earlier failure.
+///
+/// Returns `Ok(true)` when a pending compensation record was completed (and
+/// the ownership marker cleared), `Ok(false)` when no record existed. Fields
+/// changed externally are never overwritten: the record is kept and an error
+/// names the conflicting field labels. A restore that still leaves fields
+/// pending keeps the progress record so a later retry only has to finish the
+/// remaining fields.
+pub fn recover_compensation(home: &Path) -> Result<bool> {
+    recover_compensation_with(home, super::platform::restore_original, status)
+}
+
+fn recover_compensation_with(
+    home: &Path,
+    restore_fn: impl FnOnce(&OriginalSystemProxy) -> Result<()>,
+    status_fn: impl Fn() -> Result<SystemProxyStatus>,
+) -> Result<bool> {
+    let Some(mut record) = load_compensation(home)? else {
+        return Ok(false);
+    };
+    let original_observation = original_observation(&record.original);
+    let current =
+        status_fn().context("无法读取系统代理状态，未覆盖或恢复原配置；补偿记录已保留")?;
+    let Some(observed) = current.observed else {
+        bail!("无法读取系统代理的完整受管字段，未覆盖或恢复原配置；补偿记录已保留");
+    };
+    let progress = compensation_progress(&observed, &original_observation, &record.applied);
+    if !progress.conflicts.is_empty() {
+        record.restored_fields = progress.restored;
+        let _ = save_compensation(home, &record);
+        bail!(
+            "系统代理已被外部修改，未覆盖；补偿记录已保留，冲突字段：{}",
+            progress.conflicts.join("、")
+        );
+    }
+    if progress.pending.is_empty() {
+        clear_compensation(home).context("系统代理原配置已确认，但清理补偿记录失败")?;
+        clear_ownership(home).context("系统代理原配置已确认，但清理归属记录失败")?;
+        return Ok(true);
+    }
+    let restore_result = restore_fn(&record.original);
+    let after = match status_fn() {
+        Ok(after) => after,
+        Err(status_error) => {
+            return match restore_result {
+                Ok(()) => Err(status_error).context("恢复后无法读取系统代理状态；补偿记录已保留"),
+                Err(error) => Err(error).context(format!(
+                    "恢复系统代理原配置失败，且恢复后无法读取系统代理状态；补偿记录已保留：{status_error:#}"
+                )),
+            };
+        }
+    };
+    let Some(after_observed) = after.observed else {
+        return match restore_result {
+            Ok(()) => bail!("恢复后无法读取系统代理的完整受管字段；补偿记录已保留"),
+            Err(error) => Err(error)
+                .context("恢复系统代理原配置失败，且恢复后无法读取完整受管字段；补偿记录已保留"),
+        };
+    };
+    let progress = compensation_progress(&after_observed, &original_observation, &record.applied);
+    record.restored_fields = progress.restored;
+    if !progress.conflicts.is_empty() {
+        save_compensation(home, &record).context("无法保存系统代理补偿进度")?;
+        bail!(
+            "恢复后系统代理字段被外部修改，已保留补偿记录，冲突字段：{}",
+            progress.conflicts.join("、")
+        );
+    }
+    if progress.pending.is_empty() {
+        clear_compensation(home).context("系统代理已恢复，但清理补偿记录失败")?;
+        clear_ownership(home).context("系统代理已恢复，但清理归属记录失败")?;
+        return Ok(true);
+    }
+    save_compensation(home, &record).context("无法保存系统代理补偿进度")?;
+    match restore_result {
+        Ok(()) => bail!(
+            "系统代理恢复仍不完整，已保留补偿记录，待恢复字段：{}",
+            progress.pending.join("、")
+        ),
+        Err(error) => Err(error).context(format!(
+            "恢复系统代理原配置失败；已保留补偿记录，待恢复字段：{}",
+            progress.pending.join("、")
+        )),
+    }
+}
+
 /// Whether the live system state is still the exact value this application
 /// wrote. A marker pointing elsewhere is not proof of ownership and must not
 /// cause automatic disabling of a user's later proxy change.
@@ -257,6 +528,7 @@ fn recoverable_ownership_with(
 /// marker is removed only when the live state no longer matches our endpoint;
 /// a partially written exact endpoint stays recoverable.
 pub fn enable_owned(home: &Path, address: &str, bypass: &[String]) -> Result<()> {
+    recover_compensation(home).context("处理未完成的系统代理补偿记录失败，未修改系统代理")?;
     let existing = load_ownership(home).context("无法读取已有系统代理归属记录")?;
     let current = status().context("无法读取当前系统代理状态，未修改系统代理")?;
     let original = original_for_enable(existing, &current, || {
@@ -356,7 +628,7 @@ fn enable_with_backend(
     address: &str,
     bypass: &[String],
     enable_fn: impl FnOnce(&str, &[String]) -> Result<()>,
-    status_fn: impl FnOnce() -> Result<SystemProxyStatus>,
+    status_fn: impl Fn() -> Result<SystemProxyStatus>,
 ) -> Result<()> {
     enable_with_snapshot_backend(
         home,
@@ -377,7 +649,7 @@ fn enable_with_snapshot_backend(
     original: Option<OriginalSystemProxy>,
     enable_fn: impl FnOnce(&str, &[String]) -> Result<()>,
     restore_fn: impl FnOnce(&OriginalSystemProxy) -> Result<()>,
-    status_fn: impl FnOnce() -> Result<SystemProxyStatus>,
+    status_fn: impl Fn() -> Result<SystemProxyStatus>,
 ) -> Result<()> {
     enable_with_applied_backend(
         home, address, bypass, original, None, enable_fn, restore_fn, status_fn,
@@ -393,7 +665,7 @@ fn enable_with_applied_backend(
     applied: Option<ObservedSystemProxy>,
     enable_fn: impl FnOnce(&str, &[String]) -> Result<()>,
     restore_fn: impl FnOnce(&OriginalSystemProxy) -> Result<()>,
-    status_fn: impl FnOnce() -> Result<SystemProxyStatus>,
+    status_fn: impl Fn() -> Result<SystemProxyStatus>,
 ) -> Result<()> {
     let record = SystemProxyOwnership::with_observation(address, original, applied)?;
     save_record(home, &record).context("无法写入系统代理归属记录，未修改系统代理")?;
@@ -401,13 +673,15 @@ fn enable_with_applied_backend(
         Ok(()) => Ok(()),
         Err(error) => {
             if let Some(original) = &record.original {
-                return match restore_fn(original) {
+                return match compensate_after_enable_failure(
+                    home, &record, original, restore_fn, status_fn,
+                ) {
                     Ok(()) => {
                         let _ = clear_ownership(home);
                         Err(error).context("设置系统代理失败；已恢复原配置")
                     }
-                    Err(restore_error) => Err(error).context(format!(
-                        "设置系统代理失败，且恢复原配置失败：{restore_error:#}"
+                    Err(compensation_error) => Err(error).context(format!(
+                        "设置系统代理失败，且恢复原配置未完成：{compensation_error:#}"
                     )),
                 };
             }
@@ -427,9 +701,45 @@ fn enable_with_applied_backend(
     }
 }
 
+/// Roll back a failed enable. Records with an `applied` observation get a
+/// persistent compensation journal so a partial rollback can be retried field
+/// by field (and after a crash) without overwriting external changes.
+fn compensate_after_enable_failure(
+    home: &Path,
+    record: &SystemProxyOwnership,
+    original: &OriginalSystemProxy,
+    restore_fn: impl FnOnce(&OriginalSystemProxy) -> Result<()>,
+    status_fn: impl Fn() -> Result<SystemProxyStatus>,
+) -> Result<()> {
+    let Some(applied) = &record.applied else {
+        // Legacy records have no applied observation to compare fields against.
+        return restore_fn(original);
+    };
+    let compensation = SystemProxyCompensation {
+        version: COMPENSATION_VERSION,
+        endpoint: record.endpoint.clone(),
+        original: original.clone(),
+        applied: applied.clone(),
+        restored_fields: Vec::new(),
+        reason: "enable_failed".into(),
+    };
+    match save_compensation(home, &compensation) {
+        Ok(()) => recover_compensation_with(home, restore_fn, status_fn).map(|_| ()),
+        Err(save_error) => {
+            restore_fn(original).with_context(|| {
+                format!("无法写入系统代理补偿记录（{save_error:#}），且恢复原配置失败")
+            })?;
+            Ok(())
+        }
+    }
+}
+
 /// Disable the proxy and only then remove the marker. A failed disable keeps
 /// the marker so startup/retry can still find the leftover setting.
 pub fn disable_owned(home: &Path) -> Result<()> {
+    if recover_compensation(home).context("处理未完成的系统代理补偿记录失败")? {
+        return Ok(());
+    }
     disable_with_backend(home, disable, super::platform::restore_original, status)
 }
 
@@ -1425,5 +1735,279 @@ mod tests {
         assert_eq!(restored.borrow().as_ref(), Some(&original));
         assert_eq!(load_ownership(&home).unwrap(), None);
         let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn enable_failure_persists_compensation_progress_until_fields_are_restored() {
+        let home = temp_home();
+        let endpoint = "127.0.0.1:31181";
+        let original = OriginalSystemProxy {
+            proxy_enable: Some(0),
+            proxy_server: None,
+            proxy_override: Some("localhost".into()),
+            ..Default::default()
+        };
+        let bypass = vec!["localhost".to_string(), "*.local".to_string()];
+        let applied = expected_applied_observation(endpoint, &bypass, Some(&original))
+            .unwrap()
+            .unwrap();
+        let live = RefCell::new(applied.clone());
+        let first = enable_with_applied_backend(
+            &home,
+            endpoint,
+            &bypass,
+            Some(original.clone()),
+            Some(applied.clone()),
+            |_, _| bail!("registry write failed after enable"),
+            |_| {
+                // Only the first managed field is rolled back before the
+                // simulated restore failure.
+                let ObservedSystemProxy::Windows(current) = live.borrow().clone() else {
+                    panic!("expected Windows observation");
+                };
+                live.replace(ObservedSystemProxy::Windows(WindowsObservedProxy {
+                    proxy_enable: original.proxy_enable,
+                    ..current
+                }));
+                Ok(())
+            },
+            || Ok(enabled_status_with(live.borrow().clone())),
+        );
+        let error = format!("{:#}", first.unwrap_err());
+        assert!(error.contains("恢复原配置未完成"), "{error}");
+        assert!(error.contains("windows.proxy_override"), "{error}");
+        assert!(error.contains("windows.proxy_server"), "{error}");
+        let compensation = load_compensation(&home).unwrap().unwrap();
+        assert_eq!(compensation.version, COMPENSATION_VERSION);
+        assert_eq!(compensation.reason, "enable_failed");
+        assert_eq!(compensation.original, original);
+        assert_eq!(compensation.applied, applied);
+        assert_eq!(compensation.restored_fields, vec!["windows.proxy_enable"]);
+        assert!(load_ownership(&home).unwrap().is_some());
+
+        let second = recover_compensation_with(
+            &home,
+            |_| {
+                live.replace(ObservedSystemProxy::Windows(WindowsObservedProxy {
+                    proxy_enable: original.proxy_enable,
+                    proxy_server: original.proxy_server.clone(),
+                    proxy_override: original.proxy_override.clone(),
+                }));
+                Ok(())
+            },
+            || Ok(enabled_status_with(live.borrow().clone())),
+        );
+        assert!(second.unwrap());
+        assert!(load_compensation(&home).unwrap().is_none());
+        assert!(load_ownership(&home).unwrap().is_none());
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn pending_compensation_refuses_external_changes_and_keeps_evidence() {
+        let home = temp_home();
+        let endpoint = "127.0.0.1:31181";
+        let original = OriginalSystemProxy {
+            proxy_enable: Some(0),
+            proxy_server: None,
+            proxy_override: Some("localhost".into()),
+            ..Default::default()
+        };
+        let applied = expected_applied_observation(endpoint, &["localhost".into()], Some(&original))
+            .unwrap()
+            .unwrap();
+        save_compensation(
+            &home,
+            &SystemProxyCompensation {
+                version: COMPENSATION_VERSION,
+                endpoint: endpoint.into(),
+                original: original.clone(),
+                applied: applied.clone(),
+                restored_fields: Vec::new(),
+                reason: "enable_failed".into(),
+            },
+        )
+        .unwrap();
+        let called = Cell::new(false);
+        let externally_changed = windows_observed(Some(1), "10.9.9.9:8080", Some("localhost"));
+        let error = format!(
+            "{:#}",
+            recover_compensation_with(
+                &home,
+                |_| {
+                    called.set(true);
+                    Ok(())
+                },
+                || Ok(enabled_status_with(externally_changed.clone())),
+            )
+            .unwrap_err()
+        );
+        assert!(error.contains("外部修改"), "{error}");
+        assert!(error.contains("windows.proxy_server"), "{error}");
+        assert!(!called.get(), "external field changes must not be overwritten");
+        let kept = load_compensation(&home).unwrap().unwrap();
+        assert_eq!(kept.original, original);
+        assert_eq!(kept.applied, applied);
+        assert_eq!(kept.restored_fields, vec!["windows.proxy_override"]);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn compensation_clears_records_when_fields_already_match_original() {
+        let home = temp_home();
+        let endpoint = "127.0.0.1:31181";
+        let original = OriginalSystemProxy {
+            proxy_enable: Some(0),
+            proxy_server: None,
+            proxy_override: Some("localhost".into()),
+            ..Default::default()
+        };
+        let applied = expected_applied_observation(endpoint, &["localhost".into()], Some(&original))
+            .unwrap()
+            .unwrap();
+        save_record(
+            &home,
+            &SystemProxyOwnership::with_observation(
+                endpoint,
+                Some(original.clone()),
+                Some(applied.clone()),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        save_compensation(
+            &home,
+            &SystemProxyCompensation {
+                version: COMPENSATION_VERSION,
+                endpoint: endpoint.into(),
+                original: original.clone(),
+                applied,
+                restored_fields: Vec::new(),
+                reason: "enable_failed".into(),
+            },
+        )
+        .unwrap();
+        let called = Cell::new(false);
+        let original_observation = ObservedSystemProxy::Windows(WindowsObservedProxy {
+            proxy_enable: original.proxy_enable,
+            proxy_server: original.proxy_server.clone(),
+            proxy_override: original.proxy_override.clone(),
+        });
+        let recovered = recover_compensation_with(
+            &home,
+            |_| {
+                called.set(true);
+                Ok(())
+            },
+            || Ok(enabled_status_with(original_observation.clone())),
+        );
+        assert!(recovered.unwrap());
+        assert!(!called.get(), "already-restored fields need no restore call");
+        assert!(load_compensation(&home).unwrap().is_none());
+        assert!(load_ownership(&home).unwrap().is_none());
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn compensation_records_reject_unknown_versions_platform_mismatch_and_corruption() {
+        let home = temp_home();
+        let endpoint = "127.0.0.1:31181";
+        let original = OriginalSystemProxy {
+            proxy_enable: Some(0),
+            ..Default::default()
+        };
+        let applied = expected_applied_observation(endpoint, &[], Some(&original))
+            .unwrap()
+            .unwrap();
+        save_compensation(
+            &home,
+            &SystemProxyCompensation {
+                version: 99,
+                endpoint: endpoint.into(),
+                original: original.clone(),
+                applied: applied.clone(),
+                restored_fields: Vec::new(),
+                reason: "enable_failed".into(),
+            },
+        )
+        .unwrap();
+        assert!(load_compensation(&home).is_err());
+        assert!(recover_compensation_with(
+            &home,
+            |_| Ok(()),
+            || Ok(enabled_status_with(applied.clone()))
+        )
+        .is_err());
+        assert!(compensation_path(&home).exists());
+
+        save_compensation(
+            &home,
+            &SystemProxyCompensation {
+                version: COMPENSATION_VERSION,
+                endpoint: endpoint.into(),
+                original: original.clone(),
+                applied: ObservedSystemProxy::Gnome(GnomeOriginalProxy {
+                    mode: "manual".into(),
+                    ..Default::default()
+                }),
+                restored_fields: Vec::new(),
+                reason: "enable_failed".into(),
+            },
+        )
+        .unwrap();
+        assert!(load_compensation(&home).is_err());
+
+        fs::create_dir_all(compensation_path(&home).parent().unwrap()).unwrap();
+        fs::write(compensation_path(&home), b"{not json").unwrap();
+        assert!(load_compensation(&home).is_err());
+        assert_eq!(fs::read(compensation_path(&home)).unwrap(), b"{not json");
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn gnome_compensation_tracks_each_managed_field() {
+        let original = OriginalSystemProxy {
+            gnome: Some(GnomeOriginalProxy {
+                mode: "none".into(),
+                http_host: String::new(),
+                http_port: 0,
+                https_host: String::new(),
+                https_port: 0,
+                ignore_hosts: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        let applied = expected_applied_observation(
+            "127.0.0.1:31181",
+            &["localhost".into(), "*.local".into()],
+            Some(&original),
+        )
+        .unwrap()
+        .unwrap();
+        let partially_restored = ObservedSystemProxy::Gnome(GnomeOriginalProxy {
+            mode: "none".into(),
+            http_host: "127.0.0.1".into(),
+            http_port: 31181,
+            https_host: "127.0.0.1".into(),
+            https_port: 31181,
+            ignore_hosts: vec!["localhost".into(), "*.local".into()],
+        });
+        let progress = compensation_progress(
+            &partially_restored,
+            &original_observation(&original),
+            &applied,
+        );
+        assert_eq!(progress.restored, vec!["gnome.mode"]);
+        assert_eq!(
+            progress.pending,
+            vec![
+                "gnome.http_host",
+                "gnome.http_port",
+                "gnome.https_host",
+                "gnome.https_port",
+                "gnome.ignore_hosts"
+            ]
+        );
+        assert!(progress.conflicts.is_empty());
     }
 }

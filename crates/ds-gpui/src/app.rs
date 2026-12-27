@@ -265,6 +265,36 @@ impl DevSidecarApp {
             Ok(ca) => (Some(ca.fingerprint()), None),
             Err(error) => (None, Some(format!("{error:#}"))),
         };
+        let compensation_recovery = match system_proxy::recover_compensation(&home) {
+            Ok(true) => Some(Notice::warning(
+                "检测到上次未完成的系统代理恢复，已按原配置快照完成补偿并清理归属记录。",
+            )),
+            Ok(false) => None,
+            Err(error) => {
+                system_proxy_owned.store(true, Ordering::SeqCst);
+                Some(Notice::error(format!(
+                    "系统代理补偿记录尚未完成：{error:#}。请到“系统与设置”页检查系统代理状态；停止或退出时会再次尝试恢复，不会覆盖已被外部修改的字段。"
+                )))
+            }
+        };
+        if let Some(recovery_notice) = compensation_recovery {
+            notice = Some(match notice {
+                Some(existing) => {
+                    let kind = if existing.kind == NoticeKind::Error
+                        || recovery_notice.kind == NoticeKind::Error
+                    {
+                        NoticeKind::Error
+                    } else {
+                        recovery_notice.kind
+                    };
+                    Notice {
+                        text: format!("{}；{}", existing.text, recovery_notice.text),
+                        kind,
+                    }
+                }
+                None => recovery_notice,
+            });
+        }
         let system_status = system_proxy::status().map_err(|error| format!("{error:#}"));
         let system_proxy_recovery = match system_proxy::recoverable_ownership(&home) {
             Ok(Some(record)) => {
