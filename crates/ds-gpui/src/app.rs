@@ -2788,9 +2788,7 @@ impl DevSidecarApp {
             }
             Err(error) => {
                 self.ca_reset_ui.abort_action(id);
-                self.notice = Some(Notice::error(format!(
-                    "无法启动根证书后台任务：{error}"
-                )));
+                self.notice = Some(Notice::error(format!("无法启动根证书后台任务：{error}")));
             }
         }
         cx.notify();
