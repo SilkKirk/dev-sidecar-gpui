@@ -749,7 +749,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             log.into_inner(),
-            owned(&["delete ProxyServer", "delete ProxyOverride", "delete ProxyEnable"])
+            owned(&[
+                "delete ProxyServer",
+                "delete ProxyOverride",
+                "delete ProxyEnable"
+            ])
         );
     }
 

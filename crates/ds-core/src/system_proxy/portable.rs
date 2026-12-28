@@ -1381,10 +1381,16 @@ mod tests {
         );
         assert_eq!(
             calls[10],
-            call("networksetup", &["-setsecurewebproxystate", "USB LAN", "on"])
+            call(
+                "networksetup",
+                &["-setsecurewebproxystate", "USB LAN", "on"]
+            )
         );
-        assert!(calls[1..7].iter().all(|(_, args)| args[0].contains("proxy")
-            && !args[0].contains("state")));
+        assert!(
+            calls[1..7]
+                .iter()
+                .all(|(_, args)| args[0].contains("proxy") && !args[0].contains("state"))
+        );
         assert!(calls.iter().all(|(program, args)| {
             program == "networksetup" && !args.iter().any(|arg| arg.contains("Thunderbolt"))
         }));
@@ -1578,16 +1584,18 @@ mod tests {
                 &["-setsecurewebproxystate", "USB LAN", "on"]
             )
         );
-        assert!(calls[1..5].iter().all(|(_, args)| !args[0].contains("state")));
+        assert!(
+            calls[1..5]
+                .iter()
+                .all(|(_, args)| !args[0].contains("state"))
+        );
         assert!(calls.iter().all(|(program, _)| program == "networksetup"));
     }
 
     #[test]
     fn macos_enable_failure_before_any_state_switch_leaves_state_commands_unused() {
         let runner = FakeRunner::with(vec![
-            ok(
-                "An asterisk (*) denotes that a network service is disabled.\nWi-Fi\nUSB LAN\n",
-            ),
+            ok("An asterisk (*) denotes that a network service is disabled.\nWi-Fi\nUSB LAN\n"),
             ok(""),
             ok(""),
             ok(""),
