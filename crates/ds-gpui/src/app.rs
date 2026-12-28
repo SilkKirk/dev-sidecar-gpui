@@ -1897,7 +1897,15 @@ impl DevSidecarApp {
             && let Err(error) = proxy.reload_rules(&self.config)
         {
             self.config.rules[index].enabled = !enabled;
-            self.notice = Some(Notice::error(format!("热更新失败：{error:#}")));
+            let reload_error = proxy
+                .reload_rules(&self.config)
+                .err()
+                .map(|error| format!("{error:#}"));
+            self.notice = Some(Notice::error(rule_rollback_notice(
+                "规则切换热更新",
+                &format!("{error:#}"),
+                reload_error.as_deref(),
+            )));
             cx.notify();
             return;
         }
@@ -1907,15 +1915,13 @@ impl DevSidecarApp {
             let reload_error = self
                 .running
                 .as_ref()
-                .and_then(|proxy| proxy.reload_rules(&self.config).err());
-            self.notice = Some(match reload_error {
-                Some(reload_error) => Notice::error(format!(
-                    "规则切换保存失败，已回滚内存规则，但重新加载旧规则也失败：保存错误 {error:#}；热更新错误 {reload_error:#}"
-                )),
-                None => Notice::error(format!(
-                    "规则切换保存失败，已回滚内存与运行中规则：{error:#}"
-                )),
-            });
+                .and_then(|proxy| proxy.reload_rules(&self.config).err())
+                .map(|error| format!("{error:#}"));
+            self.notice = Some(Notice::error(rule_rollback_notice(
+                "规则切换保存",
+                &format!("{error:#}"),
+                reload_error.as_deref(),
+            )));
         } else {
             self.notice = Some(Notice::ok(format!(
                 "规则「{label}」已{}，{}",
@@ -1988,17 +1994,30 @@ impl DevSidecarApp {
             && let Err(error) = proxy.reload_rules(&self.config)
         {
             undo_plan(&plan, &mut self.config.rules);
-            let _ = proxy.reload_rules(&self.config);
-            self.notice = Some(Notice::error(format!("修复热更新失败，已回滚：{error:#}")));
+            let reload_error = proxy
+                .reload_rules(&self.config)
+                .err()
+                .map(|error| format!("{error:#}"));
+            self.notice = Some(Notice::error(rule_rollback_notice(
+                "修复热更新",
+                &format!("{error:#}"),
+                reload_error.as_deref(),
+            )));
             cx.notify();
             return;
         }
         if let Err(error) = self.store.save(&self.config) {
             undo_plan(&plan, &mut self.config.rules);
-            if let Some(proxy) = &self.running {
-                let _ = proxy.reload_rules(&self.config);
-            }
-            self.notice = Some(Notice::error(format!("修复保存失败，已回滚：{error:#}")));
+            let reload_error = self
+                .running
+                .as_ref()
+                .and_then(|proxy| proxy.reload_rules(&self.config).err())
+                .map(|error| format!("{error:#}"));
+            self.notice = Some(Notice::error(rule_rollback_notice(
+                "修复保存",
+                &format!("{error:#}"),
+                reload_error.as_deref(),
+            )));
             cx.notify();
             return;
         }
@@ -2049,20 +2068,29 @@ impl DevSidecarApp {
             && let Err(error) = proxy.reload_rules(&self.config)
         {
             self.config.rules.pop();
-            let _ = proxy.reload_rules(&self.config);
-            self.notice = Some(Notice::error(format!(
-                "热更新模板规则失败，已回滚：{error:#}"
+            let reload_error = proxy
+                .reload_rules(&self.config)
+                .err()
+                .map(|error| format!("{error:#}"));
+            self.notice = Some(Notice::error(rule_rollback_notice(
+                "模板规则热更新",
+                &format!("{error:#}"),
+                reload_error.as_deref(),
             )));
             cx.notify();
             return;
         }
         if let Err(error) = self.store.save(&self.config) {
             self.config.rules.pop();
-            if let Some(proxy) = &self.running {
-                let _ = proxy.reload_rules(&self.config);
-            }
-            self.notice = Some(Notice::error(format!(
-                "模板规则已回滚，保存配置失败：{error:#}"
+            let reload_error = self
+                .running
+                .as_ref()
+                .and_then(|proxy| proxy.reload_rules(&self.config).err())
+                .map(|error| format!("{error:#}"));
+            self.notice = Some(Notice::error(rule_rollback_notice(
+                "模板规则保存",
+                &format!("{error:#}"),
+                reload_error.as_deref(),
             )));
             cx.notify();
             return;
@@ -2193,20 +2221,29 @@ impl DevSidecarApp {
             && let Err(error) = proxy.reload_rules(&self.config)
         {
             self.config.rules.truncate(previous_len);
-            let _ = proxy.reload_rules(&self.config);
-            self.notice = Some(Notice::error(format!(
-                "导入规则热更新失败，已回滚：{error:#}"
+            let reload_error = proxy
+                .reload_rules(&self.config)
+                .err()
+                .map(|error| format!("{error:#}"));
+            self.notice = Some(Notice::error(rule_rollback_notice(
+                "导入规则热更新",
+                &format!("{error:#}"),
+                reload_error.as_deref(),
             )));
             cx.notify();
             return;
         }
         if let Err(error) = self.store.save(&self.config) {
             self.config.rules.truncate(previous_len);
-            if let Some(proxy) = &self.running {
-                let _ = proxy.reload_rules(&self.config);
-            }
-            self.notice = Some(Notice::error(format!(
-                "导入规则保存失败，已回滚：{error:#}"
+            let reload_error = self
+                .running
+                .as_ref()
+                .and_then(|proxy| proxy.reload_rules(&self.config).err())
+                .map(|error| format!("{error:#}"));
+            self.notice = Some(Notice::error(rule_rollback_notice(
+                "导入规则保存",
+                &format!("{error:#}"),
+                reload_error.as_deref(),
             )));
             cx.notify();
             return;
@@ -2374,20 +2411,29 @@ impl DevSidecarApp {
             && let Err(error) = proxy.reload_rules(&self.config)
         {
             self.config.rules = previous_rules;
-            let _ = proxy.reload_rules(&self.config);
-            self.notice = Some(Notice::error(format!(
-                "规则包热更新失败，已回滚：{error:#}"
+            let reload_error = proxy
+                .reload_rules(&self.config)
+                .err()
+                .map(|error| format!("{error:#}"));
+            self.notice = Some(Notice::error(rule_rollback_notice(
+                "规则包热更新",
+                &format!("{error:#}"),
+                reload_error.as_deref(),
             )));
             cx.notify();
             return;
         }
         if let Err(error) = self.store.save(&self.config) {
             self.config.rules = previous_rules;
-            if let Some(proxy) = &self.running {
-                let _ = proxy.reload_rules(&self.config);
-            }
-            self.notice = Some(Notice::error(format!(
-                "规则包保存失败，已回滚内存与运行中规则：{error:#}"
+            let reload_error = self
+                .running
+                .as_ref()
+                .and_then(|proxy| proxy.reload_rules(&self.config).err())
+                .map(|error| format!("{error:#}"));
+            self.notice = Some(Notice::error(rule_rollback_notice(
+                "规则包保存",
+                &format!("{error:#}"),
+                reload_error.as_deref(),
             )));
             cx.notify();
             return;
@@ -7210,6 +7256,18 @@ fn rollback_on_save_error<T, E>(
     }
 }
 
+/// Build the notice shown after a rule mutation was rolled back in memory.
+/// `reload_error` is the result of pushing the rolled-back rules back into a
+/// running proxy; a failure must never be reported as a clean rollback.
+fn rule_rollback_notice(context: &str, error: &str, reload_error: Option<&str>) -> String {
+    match reload_error {
+        Some(reload_error) => format!(
+            "{context}失败，已回滚内存规则：{error}；但重新加载运行中旧规则也失败：{reload_error}。运行中规则可能与内存配置不一致，请停止并重新启动代理"
+        ),
+        None => format!("{context}失败，已回滚内存与运行中规则：{error}"),
+    }
+}
+
 fn read_pac_import_file(path: &Path) -> std::result::Result<String, String> {
     let file = std::fs::File::open(path).map_err(|_| "无法打开所选文件".to_string())?;
     let metadata = file
@@ -7589,6 +7647,26 @@ mod tests {
             rollback_on_save_error(&mut value, false, Err::<(), &str>("disk full")).unwrap_err();
         assert_eq!(error, "disk full");
         assert!(!value);
+    }
+
+    #[test]
+    fn rule_rollback_notice_reports_reload_failure_without_claiming_consistency() {
+        let clean = rule_rollback_notice("导入规则保存", "disk full", None);
+        assert!(clean.contains("导入规则保存失败"));
+        assert!(clean.contains("已回滚内存与运行中规则"));
+        assert!(clean.contains("disk full"));
+
+        let stale = rule_rollback_notice("导入规则保存", "disk full", Some("compile failed"));
+        assert!(stale.contains("已回滚内存规则"));
+        assert!(stale.contains("disk full"));
+        assert!(stale.contains("重新加载运行中旧规则也失败"));
+        assert!(stale.contains("compile failed"));
+        assert!(stale.contains("运行中规则可能与内存配置不一致"));
+        assert!(stale.contains("请停止并重新启动代理"));
+        assert!(
+            !stale.contains("已回滚内存与运行中规则"),
+            "a failed reload must not be presented as a clean running-rule rollback"
+        );
     }
 
     #[test]
