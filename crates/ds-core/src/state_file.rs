@@ -204,12 +204,19 @@ fn sync_parent_directory(_parent: &Path) {}
 mod tests {
     use super::*;
 
+    static TEMP_DIR_SEQUENCE: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
     fn temp_dir(label: &str) -> PathBuf {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("ds-core-{label}-{}-{nonce}", std::process::id()))
+        let sequence = TEMP_DIR_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "ds-core-{label}-{}-{nonce}-{sequence}",
+            std::process::id()
+        ))
     }
 
     #[test]

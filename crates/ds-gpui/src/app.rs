@@ -7813,6 +7813,21 @@ fn open_url(url: &str) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    static TEMP_TEST_SEQUENCE: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    fn temp_test_directory(label: &str) -> std::path::PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sequence = TEMP_TEST_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "dev-sidecar-gpui-{label}-{}-{nonce}-{sequence}",
+            std::process::id()
+        ))
+    }
+
     #[test]
     fn config_origin_distinguishes_existing_generated_and_fallback() {
         assert_eq!(config_origin_for(true, true), ConfigOrigin::ExistingFile);
@@ -7885,14 +7900,7 @@ mod tests {
 
     #[test]
     fn pac_import_file_read_is_bounded_and_requires_utf8() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!(
-            "dev-sidecar-gpui-pac-file-{}-{nonce}",
-            std::process::id()
-        ));
+        let directory = temp_test_directory("pac-file");
         std::fs::create_dir_all(&directory).unwrap();
 
         let valid = directory.join("valid.txt");
@@ -7921,14 +7929,7 @@ mod tests {
 
     #[test]
     fn rule_import_file_read_is_bounded_and_requires_utf8() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!(
-            "dev-sidecar-gpui-rule-file-{}-{nonce}",
-            std::process::id()
-        ));
+        let directory = temp_test_directory("rule-file");
         std::fs::create_dir_all(&directory).unwrap();
 
         let valid = directory.join("valid.json5");

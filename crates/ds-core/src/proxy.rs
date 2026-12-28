@@ -4763,12 +4763,19 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
+    static TEMP_HOME_SEQUENCE: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
     fn temp_home() -> std::path::PathBuf {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("ds-core-proxy-{}-{nonce}", std::process::id()))
+        let sequence = TEMP_HOME_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "ds-core-proxy-{}-{nonce}-{sequence}",
+            std::process::id()
+        ))
     }
 
     fn test_budget(per_io: Duration, total: Duration) -> TransferBudget {
