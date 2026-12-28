@@ -2949,9 +2949,7 @@ impl DevSidecarApp {
             return;
         }
         if self.proxy_starting {
-            self.notice = Some(Notice::info(
-                "正在后台启动代理，请稍候再重新生成根证书",
-            ));
+            self.notice = Some(Notice::info("正在后台启动代理，请稍候再重新生成根证书"));
             cx.notify();
             return;
         }
