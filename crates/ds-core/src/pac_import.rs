@@ -9,7 +9,7 @@ use anyhow::{Result, bail};
 /// Maximum local text size accepted for one import.
 pub const PAC_IMPORT_MAX_BYTES: usize = 1024 * 1024;
 /// Maximum deduplicated host patterns produced by one import. A `||domain^`
-/// rule expands to two patterns (exact domain and `*.domain`).
+/// or `||domain` rule expands to two patterns (exact domain and `*.domain`).
 pub const PAC_IMPORT_MAX_PATTERNS: usize = 2048;
 
 /// Result of extracting conservative host patterns from a local domain list.
@@ -29,7 +29,9 @@ pub struct PacDomainImport {
 /// Parse a local GFWList/ABP-like text buffer using a deliberately small,
 /// conservative grammar:
 ///
-/// - `||domain^` contributes the exact domain and `*.domain`;
+/// - `||domain^` or `||domain` contributes the exact domain and `*.domain`
+///   (the caret-less form is intentionally a conservative subset of ABP URL
+///   prefix matching);
 /// - a bare domain contributes only the exact host;
 /// - blank lines, `!` comments and `[...]` metadata are ignored;
 /// - exceptions (`@@`), paths, query/options, wildcards, regexes and invalid
@@ -147,12 +149,7 @@ fn parse_domain_lines(text: &str, base64_decoded: bool) -> Result<PacDomainImpor
             continue;
         }
         let (domain_text, include_subdomains) = if let Some(rest) = line.strip_prefix("||") {
-            if let Some(domain) = rest.strip_suffix('^') {
-                (domain, true)
-            } else {
-                skipped_lines += 1;
-                continue;
-            }
+            (rest.strip_suffix('^').unwrap_or(rest), true)
         } else {
             (line, false)
         };
@@ -257,6 +254,23 @@ mod tests {
         );
         assert_eq!(report.accepted_lines, 3);
         assert_eq!(report.skipped_lines, 4);
+    }
+
+    #[test]
+    fn domain_anchor_without_caret_is_a_conservative_domain_subset() {
+        let input = "||NoCaret.Example\n||WithCaret.Example^\n||Path.Example/ads\n||Option.Example$third-party\n";
+        let report = parse_pac_domain_import(input).unwrap();
+        assert_eq!(
+            report.host_patterns,
+            vec![
+                "nocaret.example",
+                "*.nocaret.example",
+                "withcaret.example",
+                "*.withcaret.example"
+            ]
+        );
+        assert_eq!(report.accepted_lines, 2);
+        assert_eq!(report.skipped_lines, 2);
     }
 
     #[test]
