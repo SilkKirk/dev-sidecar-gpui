@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration as StdDuration, Instant},
@@ -34,6 +35,7 @@ pub struct CaPaths {
 const CA_PAIR_INTENT_VERSION: u32 = 1;
 const CA_PAIR_INTENT_FILE: &str = "root-ca-pair.intent.json";
 const MAX_CA_PAIR_INTENT_BYTES: u64 = 256 * 1024;
+const MAX_CA_PEM_FILE_BYTES: u64 = 1024 * 1024;
 const CA_OPERATION_LOCK_FILE: &str = ".operations.lock";
 const CA_OPERATION_LOCK_WAIT: StdDuration = StdDuration::from_secs(5);
 const CA_OPERATION_LOCK_RETRY: StdDuration = StdDuration::from_millis(10);
@@ -135,10 +137,8 @@ impl CertificateAuthority {
         }
         match (paths.cert.exists(), paths.key.exists()) {
             (true, true) => {
-                let cert_pem = fs::read_to_string(&paths.cert)
-                    .with_context(|| format!("无法读取根证书 {}", paths.cert.display()))?;
-                let key_pem = fs::read_to_string(&paths.key)
-                    .with_context(|| format!("无法读取根证书私钥 {}", paths.key.display()))?;
+                let cert_pem = read_ca_pem(&paths.cert, "根证书")?;
+                let key_pem = read_ca_pem(&paths.key, "根证书私钥")?;
                 Self::from_pem(cert_pem, key_pem, paths)
             }
             (false, false) => Self::generate(home),
@@ -394,14 +394,49 @@ fn acquire_ca_operation_lock(
     }
 }
 
-fn read_optional_private(path: &Path) -> Result<Option<Vec<u8>>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => {
-            Err(error).with_context(|| format!("无法读取现有 CA 文件 {}", path.display()))
-        }
+fn read_bounded_from_file(
+    file: fs::File,
+    path: &Path,
+    limit: u64,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("无法读取{label}信息 {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!("{label} {} 不是普通文件", path.display());
     }
+    if metadata.len() > limit {
+        bail!("{label} {} 超过 {limit} 字节上限", path.display());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("无法读取{label} {}", path.display()))?;
+    if bytes.len() as u64 > limit {
+        bail!("{label} {} 超过 {limit} 字节上限", path.display());
+    }
+    Ok(bytes)
+}
+
+fn read_optional_private(path: &Path) -> Result<Option<Vec<u8>>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("无法读取现有 CA 文件 {}", path.display()));
+        }
+    };
+    read_bounded_from_file(file, path, MAX_CA_PEM_FILE_BYTES, "现有 CA 文件").map(Some)
+}
+
+fn read_ca_pem(path: &Path, label: &str) -> Result<String> {
+    let file = fs::File::open(path)
+        .with_context(|| format!("无法读取{label} {}", path.display()))?;
+    let bytes = read_bounded_from_file(file, path, MAX_CA_PEM_FILE_BYTES, label)?;
+    String::from_utf8(bytes)
+        .map_err(|_| anyhow::anyhow!("{label}不是有效的 UTF-8 文本: {}", path.display()))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -440,8 +475,9 @@ fn read_pair_intent(path: &Path) -> Result<Option<CaPairCommitIntent>> {
             path.display()
         );
     }
-    let bytes =
-        fs::read(path).with_context(|| format!("无法读取根证书提交意图 {}", path.display()))?;
+    let file = fs::File::open(path)
+        .with_context(|| format!("无法打开根证书提交意图 {}", path.display()))?;
+    let bytes = read_bounded_from_file(file, path, MAX_CA_PAIR_INTENT_BYTES, "根证书提交意图")?;
     let intent: CaPairCommitIntent = serde_json::from_slice(&bytes).with_context(|| {
         format!(
             "无法解析根证书提交意图 {}，现有根证书文件保持不变",
@@ -909,6 +945,27 @@ mod tests {
         assert_eq!(fs::read(&intent_path).unwrap(), oversized);
         assert_eq!(fs::read(&paths.cert).unwrap(), original_cert);
         assert_eq!(fs::read(&paths.key).unwrap(), original_key);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn ca_pem_read_is_bounded_and_requires_regular_utf8_file() {
+        let home = temp_home();
+        let ca_dir = home.join("ca");
+        fs::create_dir_all(&ca_dir).unwrap();
+        let cert = ca_dir.join("root-ca.crt");
+        fs::write(&cert, vec![b'a'; (MAX_CA_PEM_FILE_BYTES + 1) as usize]).unwrap();
+        let error = format!("{:#}", read_ca_pem(&cert, "根证书").unwrap_err());
+        assert!(error.contains("字节上限"), "{error}");
+        assert!(cert.exists());
+
+        fs::write(&cert, [0xff, 0xfe]).unwrap();
+        let error = format!("{:#}", read_ca_pem(&cert, "根证书").unwrap_err());
+        assert!(error.contains("UTF-8"), "{error}");
+
+        fs::remove_file(&cert).unwrap();
+        fs::create_dir(&cert).unwrap();
+        assert!(read_ca_pem(&cert, "根证书").is_err());
         let _ = fs::remove_dir_all(home);
     }
 
