@@ -199,8 +199,8 @@
 
 跨平台后端（阶段 5.1 首增量）：
 
-- **Windows** 保持当前实现：通过 HKCU `Internet Settings` 写入 `ProxyEnable`、`ProxyServer`、可选 `ProxyOverride`（`bypass` 用 `;` 连接）并调用 WinINet 通知刷新。
-- **macOS** 通过参数数组调用 `networksetup -listallnetworkservices`，仅处理未标 `*` 的已启用网络服务；`status()` 读取每个启用服务的 HTTP/HTTPS 状态与绕过列表，启用前保存逐服务快照，`bypass` 非空时传给 `-setproxybypassdomains`、空时保留原值；原代理启用认证时读取即报错并在修改前拒绝自动捕获/恢复。正常归属关闭或启用失败时恢复原绕过列表（空用 `Empty` 清除）、HTTP/HTTPS 端点与启用状态；服务列表变化时拒绝恢复。普通关闭仍可对列出的服务关闭 web/secure 代理状态，个别失败继续处理其余服务后报告错误。
+- **Windows** 保持当前实现：通过 HKCU `Internet Settings` 写入 `ProxyEnable`、`ProxyServer`、可选 `ProxyOverride`（`bypass` 用 `;` 连接）并调用 WinINet 通知刷新；启用和恢复都先写 `ProxyServer` 与 `ProxyOverride`（空 bypass 为删除），最后写或恢复/删除 `ProxyEnable`，字段写入失败不会提前激活新端点。
+- **macOS** 通过参数数组调用 `networksetup -listallnetworkservices`，仅处理未标 `*` 的已启用网络服务；`status()` 读取每个启用服务的 HTTP/HTTPS 状态与绕过列表，启用前保存逐服务快照，`bypass` 非空时传给 `-setproxybypassdomains`、空时保留原值；原代理启用认证时读取即报错并在修改前拒绝自动捕获/恢复。启用时先为全部启用服务写端点与绕过列表，再统一写各服务 HTTP/HTTPS `on` 状态；正常归属关闭或启用失败时先恢复全部原绕过列表（空用 `Empty` 清除）与端点，最后统一恢复各服务 HTTP/HTTPS 启用/禁用状态；服务列表变化时拒绝恢复。普通关闭仍可对列出的服务关闭 web/secure 代理状态，个别失败继续处理其余服务后报告错误。
 - **Linux（首版仅 GNOME）** 通过参数数组调用 `gsettings`：设置 `org.gnome.system.proxy.http/https` 的 `host`/`port`，`bypass` 转成 GVariant 字符串数组写入 `org.gnome.system.proxy ignore-hosts`（仅非空时），最后写入 `mode` 为 `manual`；关闭只把 `org.gnome.system.proxy mode` 设为 `none`。需系统提供 `gsettings` 与对应 schema；非 GNOME 桌面不支持，KDE/环境变量属于后续子项。
 - 所有后端都只由现有“设为系统代理/恢复直连”按钮和自动设置开关触发，不新增配置字段；Unix 后端不调用 shell/sudo/管理员权限，只启动固定程序并传参数数组。代理地址只接受 ASCII 主机名/IP 与 1..=65535 端口（IPv6 必须方括号），绕过项去除首尾空白、拒绝控制字符且上限 128 项（配置加载/保存时同样按共享规则校验）。
 - `bypass` 是跨平台共享字段，条目会按各平台原样传入；Windows 的 `127.*`、`<local>` 等写法在其他平台的原生匹配语义未保证，实机使用时应按平台语法检查或调整。Windows 上正常关闭会恢复应用前保存的代理三值；Linux GNOME 有完整原值快照且归属仍匹配时恢复原六字段；macOS 有逐启用服务原值快照且服务列表与完整字段仍匹配时恢复 HTTP/HTTPS 状态、端点与绕过列表。即使 Windows/Linux/macOS 也尚未提供跨平台/逐项事务日志、持久补偿或系统策略级核验，不能把此增量描述为完整原配置事务。
