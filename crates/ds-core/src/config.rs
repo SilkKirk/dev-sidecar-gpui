@@ -2,6 +2,7 @@ use std::{
     env,
     ffi::OsString,
     fs::{self, File, OpenOptions},
+    io::Read,
     net::IpAddr,
     path::{Path, PathBuf},
 };
@@ -14,6 +15,7 @@ use crate::rules::{Rule, RuleSet};
 pub const APP_DIR_NAME: &str = ".dev-sidecar-gpui";
 pub const CONFIG_VERSION: u32 = 1;
 pub const MAX_CONFIG_RULES: usize = 1024;
+pub const MAX_CONFIG_FILE_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_CONFIG_SOURCE: &str = include_str!("../resources/default-config.json");
 
 /// Root configuration persisted as JSON5 in the DevSidecar GPUI home directory.
@@ -71,6 +73,30 @@ fn parse_config_text(text: &str) -> std::result::Result<Config, String> {
         Ok(result) => result,
         Err(_) => Err("JSON5 解析线程异常终止（配置可能过于复杂）".into()),
     }
+}
+
+/// Read a configuration file without letting an oversized or non-regular path
+/// consume arbitrary memory before JSON5 parsing rejects or truncates it.
+fn read_config_file_bounded(path: &Path) -> Result<Vec<u8>> {
+    let file = File::open(path)
+        .with_context(|| format!("无法打开配置文件 {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("无法读取配置文件信息 {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!("配置路径不是普通文件: {}", path.display());
+    }
+    if metadata.len() > MAX_CONFIG_FILE_BYTES as u64 {
+        bail!("配置文件超过 8 MiB 上限: {}", path.display());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("无法读取配置文件 {}", path.display()))?;
+    if bytes.len() > MAX_CONFIG_FILE_BYTES {
+        bail!("配置文件超过 8 MiB 上限: {}", path.display());
+    }
+    Ok(bytes)
 }
 
 impl Config {
@@ -414,8 +440,9 @@ impl ConfigStore {
     pub fn load_or_init(&self) -> Result<Config> {
         let path = self.config_path();
         if path.exists() {
-            let text = fs::read_to_string(&path)
-                .with_context(|| format!("无法读取配置文件 {}", path.display()))?;
+            let bytes = read_config_file_bounded(&path)?;
+            let text = String::from_utf8(bytes)
+                .map_err(|_| anyhow::anyhow!("配置文件不是有效的 UTF-8 文本: {}", path.display()))?;
             let config = parse_config_text(&text)
                 .map_err(anyhow::Error::msg)
                 .with_context(|| format!("配置文件不是有效的 JSON5: {}", path.display()))?;
@@ -441,8 +468,8 @@ impl ConfigStore {
         if path.exists() {
             // Keep the last complete file for manual rollback; the actual
             // replacement is a same-directory temp file + atomic rename.
-            let previous =
-                fs::read(&path).with_context(|| format!("无法读取当前配置 {}", path.display()))?;
+            let previous = read_config_file_bounded(&path)
+                .with_context(|| format!("无法读取当前配置 {}", path.display()))?;
             crate::state_file::write_private_atomic(&self.backup_path(), &previous)
                 .with_context(|| format!("无法备份当前配置到 {}", self.backup_path().display()))?;
         }
@@ -955,6 +982,32 @@ mod tests {
         assert_eq!(fs::read(store.config_path()).unwrap(), original.as_slice());
         assert!(!store.backup_path().exists());
         let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn config_read_is_bounded_and_requires_regular_utf8_file() {
+        let home = temp_home();
+        let store = ConfigStore::new(home.clone());
+        fs::create_dir_all(&home).unwrap();
+        let path = store.config_path();
+        let oversized = vec![b' '; MAX_CONFIG_FILE_BYTES + 1];
+        fs::write(&path, &oversized).unwrap();
+
+        let error = format!("{:#}", store.load_or_init().unwrap_err());
+        assert!(error.contains("8 MiB"), "{error}");
+        let save_error = format!("{:#}", store.save(&Config::default()).unwrap_err());
+        assert!(save_error.contains("8 MiB"), "{save_error}");
+        assert_eq!(fs::read(&path).unwrap().len(), oversized.len());
+        assert!(!store.backup_path().exists());
+
+        fs::write(&path, [0xff, 0xfe]).unwrap();
+        let error = format!("{:#}", store.load_or_init().unwrap_err());
+        assert!(error.contains("UTF-8"), "{error}");
+
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(store.load_or_init().is_err());
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
