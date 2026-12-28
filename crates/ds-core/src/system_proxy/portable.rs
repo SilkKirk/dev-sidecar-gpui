@@ -1712,6 +1712,27 @@ mod tests {
     }
 
     #[test]
+    fn macos_commands_share_remaining_operation_budget() {
+        let runner = FakeRunner::with(vec![
+            ok("An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n"),
+            mac_proxy_output(true, "127.0.0.1", 31181),
+            mac_proxy_output(true, "127.0.0.1", 31181),
+            ok(""),
+        ]);
+        let proxy = macos::MacOsProxy::with_remaining_budget(runner, Duration::from_secs(5));
+        proxy.read_status().unwrap();
+        let timeouts = proxy.runner.timeouts();
+        assert_eq!(timeouts.len(), 4);
+        assert!(
+            timeouts
+                .iter()
+                .all(|timeout| *timeout <= Duration::from_secs(5)),
+            "each networksetup command must use at most the remaining shared budget: {timeouts:?}"
+        );
+        assert!(timeouts.iter().all(|timeout| !timeout.is_zero()));
+    }
+
+    #[test]
     fn operation_budget_guard_reuses_outer_deadline_and_restores_it() {
         assert!(OPERATION_DEADLINE.with(|slot| slot.get().is_none()));
         let outer = begin_operation_budget();
