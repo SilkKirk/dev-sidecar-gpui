@@ -38,8 +38,7 @@ pub use certutil::{
 };
 pub use config::{
     CONFIG_VERSION, Config, ConfigStore, DnsRoutingConfig, LoggingConfig, MAX_CONFIG_FILE_BYTES,
-    MAX_CONFIG_RULES,
-    ServerConfig, SystemProxyConfig, default_home,
+    MAX_CONFIG_RULES, ServerConfig, SystemProxyConfig, default_home,
 };
 pub use config_backup::{
     CONFIG_BACKUP_FORMAT, CONFIG_BACKUP_MAX_BYTES, CONFIG_BACKUP_VERSION, ConfigBackupPreview,

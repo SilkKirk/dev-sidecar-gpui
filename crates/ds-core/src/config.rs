@@ -78,8 +78,7 @@ fn parse_config_text(text: &str) -> std::result::Result<Config, String> {
 /// Read a configuration file without letting an oversized or non-regular path
 /// consume arbitrary memory before JSON5 parsing rejects or truncates it.
 fn read_config_file_bounded(path: &Path) -> Result<Vec<u8>> {
-    let file = File::open(path)
-        .with_context(|| format!("无法打开配置文件 {}", path.display()))?;
+    let file = File::open(path).with_context(|| format!("无法打开配置文件 {}", path.display()))?;
     let metadata = file
         .metadata()
         .with_context(|| format!("无法读取配置文件信息 {}", path.display()))?;
@@ -441,8 +440,9 @@ impl ConfigStore {
         let path = self.config_path();
         if path.exists() {
             let bytes = read_config_file_bounded(&path)?;
-            let text = String::from_utf8(bytes)
-                .map_err(|_| anyhow::anyhow!("配置文件不是有效的 UTF-8 文本: {}", path.display()))?;
+            let text = String::from_utf8(bytes).map_err(|_| {
+                anyhow::anyhow!("配置文件不是有效的 UTF-8 文本: {}", path.display())
+            })?;
             let config = parse_config_text(&text)
                 .map_err(anyhow::Error::msg)
                 .with_context(|| format!("配置文件不是有效的 JSON5: {}", path.display()))?;
