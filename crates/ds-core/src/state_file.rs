@@ -204,8 +204,7 @@ fn sync_parent_directory(_parent: &Path) {}
 mod tests {
     use super::*;
 
-    static TEMP_DIR_SEQUENCE: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(0);
+    static TEMP_DIR_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     fn temp_dir(label: &str) -> PathBuf {
         let nonce = SystemTime::now()

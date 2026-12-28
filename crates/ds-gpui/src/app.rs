@@ -7813,8 +7813,7 @@ fn open_url(url: &str) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    static TEMP_TEST_SEQUENCE: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(0);
+    static TEMP_TEST_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     fn temp_test_directory(label: &str) -> std::path::PathBuf {
         let nonce = std::time::SystemTime::now()

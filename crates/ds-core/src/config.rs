@@ -495,8 +495,7 @@ impl ConfigStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    static TEMP_HOME_SEQUENCE: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(0);
+    static TEMP_HOME_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     #[test]
     fn embedded_default_config_is_valid() {
