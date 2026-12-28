@@ -282,6 +282,10 @@ type SystemProxySlot = Arc<Mutex<Vec<SystemProxyCompletion>>>;
 /// Outcome of a finished background dev-toolchain configuration action.
 #[derive(Debug, Clone)]
 enum ToolchainCompletion {
+    Startup {
+        recovery_errors: Vec<String>,
+        statuses: Vec<ToolchainStatus>,
+    },
     Proxy {
         id: u64,
         tool: Tool,
@@ -452,6 +456,8 @@ pub struct DevSidecarApp {
     system_proxy_loading: bool,
     toolchain_slot: ToolchainSlot,
     toolchain_ui: ToolchainUi,
+    /// Startup toolchain recovery/status check is still running on its worker thread.
+    toolchain_loading: bool,
     toolchain: ToolchainManager,
     toolchain_statuses: Vec<ToolchainStatus>,
     diagnostics_slot: Arc<Mutex<Option<DiagnosticReport>>>,
@@ -583,34 +589,48 @@ impl DevSidecarApp {
             }
         };
         let toolchain = ToolchainManager::new(home.clone());
-        let toolchain_recovery_errors = toolchain
-            .recover_pending_all()
-            .into_iter()
-            .filter_map(|(tool, result)| {
-                result
-                    .err()
-                    .map(|error| format!("{}：{error:#}", tool_display_name(tool)))
-            })
-            .collect::<Vec<_>>();
-        let toolchain_statuses = toolchain.inspect_all();
-        if !toolchain_recovery_errors.is_empty() {
-            let recovery_message = format!(
-                "检测到未完成的工具配置事务且无法自动恢复：{}",
-                toolchain_recovery_errors.join("；")
-            );
-            notice = Some(match notice {
-                Some(existing) if existing.kind == NoticeKind::Error => {
-                    Notice::error(format!("{}；{recovery_message}", existing.text))
+        let toolchain_slot: ToolchainSlot = Arc::new(Mutex::new(Vec::new()));
+        // Startup toolchain recovery (unfinished transaction roll-forward or
+        // rollback under the cross-process lock) and status inspection read
+        // user config files and snapshots, so they run on a worker thread
+        // instead of blocking window creation.
+        let (toolchain_statuses, toolchain_loading, toolchain_recovery_errors) = {
+            let slot = toolchain_slot.clone();
+            let startup_home = home.clone();
+            let spawned = std::thread::Builder::new()
+                .name("ds-toolchain-startup".to_string())
+                .spawn(move || {
+                    let manager = ToolchainManager::new(startup_home);
+                    let recovery_errors = collect_toolchain_recovery_errors(&manager);
+                    let statuses = manager.inspect_all();
+                    let mut queue = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    queue.push(ToolchainCompletion::Startup {
+                        recovery_errors,
+                        statuses,
+                    });
+                });
+            match spawned {
+                Ok(_) => (Vec::new(), true, Vec::new()),
+                Err(_) => {
+                    // Fallback so pending transactions are still recovered when
+                    // the worker thread cannot be started.
+                    let recovery_errors = collect_toolchain_recovery_errors(&toolchain);
+                    let statuses = toolchain.inspect_all();
+                    (statuses, false, recovery_errors)
                 }
-                _ => Notice::error(recovery_message),
-            });
+            }
+        };
+        if !toolchain_recovery_errors.is_empty() {
+            notice = Some(toolchain_recovery_notice(
+                notice,
+                &toolchain_recovery_errors,
+            ));
         }
         let diagnostics_slot: Arc<Mutex<Option<DiagnosticReport>>> = Arc::new(Mutex::new(None));
         let dns_probe_slot: DnsProbeSlot = Arc::new(Mutex::new(None));
         let cert_install_slot: CertInstallSlot = Arc::new(Mutex::new(None));
         let cert_removal_slot: CertRemovalSlot = Arc::new(Mutex::new(None));
         let restore_slot: RestoreSlot = Arc::new(Mutex::new(None));
-        let toolchain_slot: ToolchainSlot = Arc::new(Mutex::new(Vec::new()));
         let dns_router = Arc::new(DnsRouter::new());
         dns_router.configure(&config.dns_routing);
 
@@ -798,6 +818,7 @@ impl DevSidecarApp {
             system_proxy_loading,
             toolchain_slot,
             toolchain_ui: ToolchainUi::default(),
+            toolchain_loading,
             toolchain,
             toolchain_statuses,
             diagnostics_slot,
@@ -1090,6 +1111,11 @@ impl DevSidecarApp {
     /// Reserve the single background toolchain action slot. Refuses while a
     /// restore or another toolchain action is in progress.
     fn begin_toolchain_action(&mut self, cx: &mut Context<Self>) -> Option<u64> {
+        if self.toolchain_loading {
+            self.notice = Some(Notice::info("正在后台检查开发工具配置，请稍候再操作"));
+            cx.notify();
+            return None;
+        }
         if self.restore_in_progress.is_some() {
             self.notice = Some(Notice::info(
                 "正在恢复系统代理/工具链配置，请稍候再操作开发工具配置",
@@ -1388,6 +1414,19 @@ impl DevSidecarApp {
 
     fn handle_toolchain_completion(&mut self, completion: ToolchainCompletion) {
         match completion {
+            ToolchainCompletion::Startup {
+                recovery_errors,
+                statuses,
+            } => {
+                self.toolchain_loading = false;
+                self.toolchain_statuses = statuses;
+                if !recovery_errors.is_empty() {
+                    self.notice = Some(toolchain_recovery_notice(
+                        self.notice.take(),
+                        &recovery_errors,
+                    ));
+                }
+            }
             ToolchainCompletion::Proxy {
                 id,
                 tool,
@@ -5542,6 +5581,11 @@ impl DevSidecarApp {
                 "开发工具配置操作正在后台执行，完成后自动刷新状态；此期间其他开发工具操作不可用。",
             ));
         }
+        if self.toolchain_loading {
+            root = root.child(div().text_xs().text_color(rgb(MUTED)).child(
+                "正在后台检查开发工具配置并恢复未完成的事务，完成后自动显示状态；此期间开发工具配置操作不可用。",
+            ));
+        }
 
         root = root.child(
             div()
@@ -7087,6 +7131,31 @@ fn toolchain_owns_proxy(statuses: &[ToolchainStatus]) -> bool {
     })
 }
 
+fn collect_toolchain_recovery_errors(toolchain: &ToolchainManager) -> Vec<String> {
+    toolchain
+        .recover_pending_all()
+        .into_iter()
+        .filter_map(|(tool, result)| {
+            result
+                .err()
+                .map(|error| format!("{}：{error:#}", tool_display_name(tool)))
+        })
+        .collect()
+}
+
+fn toolchain_recovery_notice(existing: Option<Notice>, errors: &[String]) -> Notice {
+    let recovery_message = format!(
+        "检测到未完成的工具配置事务且无法自动恢复：{}",
+        errors.join("；")
+    );
+    match existing {
+        Some(existing) if existing.kind == NoticeKind::Error => {
+            Notice::error(format!("{}；{recovery_message}", existing.text))
+        }
+        _ => Notice::error(recovery_message),
+    }
+}
+
 fn clear_applied_toolchain_proxies_with(toolchain: &ToolchainManager) -> (usize, Vec<String>) {
     let mut cleared = 0;
     let mut errors = Vec::new();
@@ -8102,5 +8171,28 @@ mod tests {
         );
         ui.abort_action(second);
         assert!(!ui.is_action_running());
+    }
+
+    #[test]
+    fn toolchain_recovery_notice_merges_existing_error_and_replaces_other_notices() {
+        let errors = vec!["npm：事务记录损坏".to_string()];
+        let merged = toolchain_recovery_notice(Some(Notice::error("既有错误")), &errors);
+        assert_eq!(merged.kind, NoticeKind::Error);
+        assert!(merged.text.starts_with("既有错误；"), "{}", merged.text);
+        assert!(
+            merged
+                .text
+                .contains("检测到未完成的工具配置事务且无法自动恢复")
+        );
+        assert!(merged.text.contains("npm：事务记录损坏"));
+
+        let replaced = toolchain_recovery_notice(Some(Notice::ok("既有成功")), &errors);
+        assert_eq!(replaced.kind, NoticeKind::Error);
+        assert!(!replaced.text.contains("既有成功"), "{}", replaced.text);
+        assert!(replaced.text.contains("npm：事务记录损坏"));
+
+        let fresh = toolchain_recovery_notice(None, &errors);
+        assert_eq!(fresh.kind, NoticeKind::Error);
+        assert!(fresh.text.contains("npm：事务记录损坏"));
     }
 }

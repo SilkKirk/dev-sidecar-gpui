@@ -48,6 +48,8 @@
 
 > **W03/W10 工具链目标配置、快照与意图有界读取（2026-12-28）**：PR #120（run `52242573091` Windows `ds-core` 334 / `ds-gpui` 15、Ubuntu portable core 336 passed，新增 1 项 core 测试）新增 `MAX_TOOL_CONFIG_BYTES`（4 MiB）/`MAX_TOOL_STATE_BYTES`（64 MiB）与 `read_bounded_text`：目标配置、快照与事务意图读取要求普通文件并有界读取，超限/非普通/非 UTF-8 报错保留证据；不改变 v1/v2 快照兼容、崩溃事务、跨进程锁与目标格式语义。
 
+> **W04 启动时工具链恢复与状态检查后台化（2026-12-28）**：PR #121（run `52246291169` Windows `ds-core` 334 / `ds-gpui` 16、Ubuntu portable core 336 passed，新增 1 项 UI 纯逻辑测试）新增 `ToolchainCompletion::Startup` 与 `ds-toolchain-startup` 线程：启动时的 `recover_pending_all`/`inspect_all` 移到后台线程（线程启动失败回退同步），UI tick 应用状态与合并后的恢复错误提示；检查期间开发工具页提示并拒绝开发工具配置操作。`Drop` 仍为尽力同步清理，无操作取消/共享总预算。
+
 ## 1. 结论与执行顺序
 
 1. **项目不是“主要功能还没写”。** `v0.7.1` 已累积发布 `v0.7.0` 之后合并的可靠性修复：系统代理归属与 Windows/GNOME 原值恢复、状态读取失败可见与未知值失败关闭、证书安装核验和 Windows 当前用户 Root 移除、配置备份/规则包应用、连接与请求速率上限、流式传输总时限、日志轮转与健康告警、跨进程日志文件锁、工具链跨进程锁/私有快照/崩溃事务等。不能重新计作待迁移，也不能直接拿旧版 `v0.7.0` 的二进制验证这些修复；仍应按本文保留可选隧道期限默认关闭与真实长连接待实机验证、统一剩余总预算、macOS 逐服务原值恢复的实机验证、CA 真实断电/系统 store 原子性边界与真实实机项等边界。
@@ -129,7 +131,7 @@
   3. **可补偿事务：** 非活动字段先写、启用最后；每步记录进度与补偿信息。失败先按已完成步骤回滚，回滚失败保留归属/事务和可操作提示，不清标记、不报成功。启动时仍只认“当前状态是本应用写入”的遗留，不覆盖用户之后的手动选择。
   4. **界面不阻塞：** 真实命令离开 GPUI 主线程；增加操作 ID、整次总预算、取消及过期结果丢弃；不把单条命令 15 秒写成整次操作保证。Linux 检查实际 GNOME/`gsettings` 能力，非 GNOME 明确不支持而非伪成功。
 - **验收：** fake 后端覆盖读取错误、外部仅改 HTTPS/bypass、空 bypass、逐项写入失败、逐项恢复失败、取消、重复应用幂等与 v1/v2 兼容；Windows、macOS、Ubuntu GNOME 分别有用户实机记录。仅能在 W01、W03 后合并。
-- **实施状态（2026-12-26）：** 可观察状态/未知值失败关闭已由早期 W04/W05 落地；PR #85 完成 Windows/GNOME 完整受管字段观察、v3 `applied` 预期与完整匹配、陈旧 v1/v2 端点回退及 bypass 统一规范化（run `51921130146` Windows 279 / Ubuntu 280 passed，新增 4 项测试）；PR #88 补 macOS 逐启用服务的 HTTP/HTTPS 有效状态、端点与 bypass 观察/原值快照及恢复，含空 bypass `Empty` 清除、服务列表变化/启用认证代理拒绝与单平台快照校验（run `51930474409` Windows 287 / Ubuntu 289 passed，新增 4 项测试）；PR #89 使 GNOME `status()` 在非 manual 模式也读取并校验全部六字段并返回完整 `observed`，同时保持 `enabled=false`/`server=None`（run `51932236809` Windows 288 / Ubuntu 290 passed，新增 1 项测试）。PR #106（run `52079875850` Windows `ds-core` 325 / `ds-gpui` 6、Ubuntu 327 passed，新增 5 项测试）补齐启用失败后的私有 `system_proxy/compensation.json` 持久补偿进度、按受管字段核验、外部冲突拒绝与可重试恢复；PR #107/#108/#109 已把手动系统代理操作、状态读取、停止/退出/重试恢复与启动对账后台化（含操作 ID/过期结果丢弃、exit_requested/restore_cancelled 语义）；PR #113 为 portable 命令加入 60 秒共享总预算（每条命令 `min(15 秒, 剩余)`，嵌套入口复用外层截止，预算耗尽在启动后续命令前报错）；仍缺平台级单步原子回滚、操作取消/中断与真实平台实机记录；完整匹配依赖后端观察，不能把 fake 测试当作实机验证。
+- **实施状态（2026-12-26）：** 可观察状态/未知值失败关闭已由早期 W04/W05 落地；PR #85 完成 Windows/GNOME 完整受管字段观察、v3 `applied` 预期与完整匹配、陈旧 v1/v2 端点回退及 bypass 统一规范化（run `51921130146` Windows 279 / Ubuntu 280 passed，新增 4 项测试）；PR #88 补 macOS 逐启用服务的 HTTP/HTTPS 有效状态、端点与 bypass 观察/原值快照及恢复，含空 bypass `Empty` 清除、服务列表变化/启用认证代理拒绝与单平台快照校验（run `51930474409` Windows 287 / Ubuntu 289 passed，新增 4 项测试）；PR #89 使 GNOME `status()` 在非 manual 模式也读取并校验全部六字段并返回完整 `observed`，同时保持 `enabled=false`/`server=None`（run `51932236809` Windows 288 / Ubuntu 290 passed，新增 1 项测试）。PR #106（run `52079875850` Windows `ds-core` 325 / `ds-gpui` 6、Ubuntu 327 passed，新增 5 项测试）补齐启用失败后的私有 `system_proxy/compensation.json` 持久补偿进度、按受管字段核验、外部冲突拒绝与可重试恢复；PR #107/#108/#109 已把手动系统代理操作、状态读取、停止/退出/重试恢复与启动对账后台化（含操作 ID/过期结果丢弃、exit_requested/restore_cancelled 语义）；PR #113 为 portable 命令加入 60 秒共享总预算（每条命令 `min(15 秒, 剩余)`，嵌套入口复用外层截止，预算耗尽在启动后续命令前报错）；PR #121 把启动时的工具链恢复与状态检查移到后台线程 `ds-toolchain-startup`（线程启动失败回退同步，检查期间提示并拒绝操作）；仍缺平台级单步原子回滚、操作取消/中断与真实平台实机记录；完整匹配依赖后端观察，不能把 fake 测试当作实机验证。
 
 ### W05 自启与退出保护的“未知值”处理（FUP-12 后续；S）
 
