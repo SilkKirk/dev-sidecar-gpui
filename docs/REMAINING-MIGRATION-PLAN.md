@@ -38,6 +38,8 @@
 
 > **W09/安全：JSON5 本地规则文件有界读取（2026-12-28）**：PR #115（run `52219123651` Windows `ds-core` 329 / `ds-gpui` 15、Ubuntu portable core 331 passed，新增 1 项 UI 纯逻辑测试）新增 `read_rule_import_file`：本地 JSON5 规则文件只读普通文件并按 512 KiB 上限有界读取，拒绝超大文件/非 UTF-8/读取失败且错误不回显路径；不再无界 `read_to_string` 整体载入内存或吞错，读取失败保留现有预览与配置。
 
+> **W17 本地 PAC 无尾域锚导入（2026-12-28）**：PR #116（run `52223899009` Windows `ds-core` 330 / `ds-gpui` 15、Ubuntu portable core 332 passed，新增 1 项 core 测试）让本地 GFWList/ABP 域名导入同时接受 `||domain^` 与无尾 `||domain`，均保守生成精确域名 + `*.domain`；路径/选项/通配符/例外/非法行仍跳过并计数，仍只读预览、不完整 ABP 引擎、无实机/线上样本验证。
+
 ## 1. 结论与执行顺序
 
 1. **项目不是“主要功能还没写”。** `v0.7.1` 已累积发布 `v0.7.0` 之后合并的可靠性修复：系统代理归属与 Windows/GNOME 原值恢复、状态读取失败可见与未知值失败关闭、证书安装核验和 Windows 当前用户 Root 移除、配置备份/规则包应用、连接与请求速率上限、流式传输总时限、日志轮转与健康告警、跨进程日志文件锁、工具链跨进程锁/私有快照/崩溃事务等。不能重新计作待迁移，也不能直接拿旧版 `v0.7.0` 的二进制验证这些修复；仍应按本文保留可选隧道期限默认关闭与真实长连接待实机验证、统一剩余总预算、macOS 逐服务原值恢复的实机验证、CA 真实断电/系统 store 原子性边界与真实实机项等边界。
@@ -206,7 +208,7 @@
 - **低风险离线增量：** 可先评估从本地文件/剪贴板读取并解析 GFWList/base64 或 ABP 域名规则，只把可静态证明的域名并入现有只读 PAC 预览；不自动下载/更新、不驱动代理、不写系统设置，以固定 fixture 和隐私边界测试验收。这只是规则来源扩展，不等于 Overwall 或上游引擎。剪贴板与显式本地文件选择已分别由 PR #98/#99 实现（仅简单固定语法、仅内存、文件有界读取）；更完整解析未实现。
 - **本地新能力另立设计：** 若决定做系统 PAC，再选 loopback PAC 文件/URL 托管方案，明确浏览器兼容、代理与 PAC 互斥、原 AutoConfigURL/WPAD 快照、崩溃恢复与回滚、权限范围；Windows 先做，其他平台随后。没有可靠还原就不写系统设置。
 - **上游迁移线不混算：** GFWList/ABP 解析、更新缓存、域名匹配、多服务器 Overwall 等仍为独立增强模式门；静态 PAC 预览不是它们的部分实现。当前不实施 Overwall。
-- **实施状态（2026-12-26）：** 尾点修复已完成：`HostMatcher::compile` 与 `generate_pac_preview` 对非正则精确/通配 host 模式在正则判定后复用 `normalize_host`（trim/小写/去尾点），纯尾点模式规则拒绝/PAC 回退，PAC 条件去重，正则模式原文保留且全代理回退；PR #96 的 run `51957060903` Windows `ds-core` 305/`ds-gpui` 3、Ubuntu portable core 307 passed，新增 3 项纯函数测试。PR #97 补齐同一归一化在审计主机集合证明、全主机拦截警告、证书页拦截主机展示、模板去重与规则包同语义比较中的一致性（run `51960560602` Windows 308/`ds-gpui` 3、Ubuntu 310 passed，新增 3 项测试）；正则原文保留、审计仍为保守只读启发式。PR #98 实现本地剪贴板 GFWList/base64 与简单 ABP 域名行抽取并只读合并 PAC 预览（仅内存、固定语法、1 MiB、2048 模式、错误不回显输入；run `51963319844` Windows `ds-core` 313/`ds-gpui` 4、Ubuntu 315 passed，新增 6 项测试）；PR #99 补显式本地文件选择、metadata+有界读取双重 1 MiB 校验、UTF-8 校验与不回显路径/文件名的错误（run `51965981643` Windows `ds-core` 313/`ds-gpui` 5、Ubuntu 315 passed，新增 1 项测试）；未做自动读取/下载/更新/缓存、完整 ABP 语义、系统 PAC 托管与 Overwall；无真实文件对话框/剪贴板、浏览器 PAC 引擎或 AutoConfigURL 实机验证。
+- **实施状态（2026-12-26）：** 尾点修复已完成：`HostMatcher::compile` 与 `generate_pac_preview` 对非正则精确/通配 host 模式在正则判定后复用 `normalize_host`（trim/小写/去尾点），纯尾点模式规则拒绝/PAC 回退，PAC 条件去重，正则模式原文保留且全代理回退；PR #96 的 run `51957060903` Windows `ds-core` 305/`ds-gpui` 3、Ubuntu portable core 307 passed，新增 3 项纯函数测试。PR #97 补齐同一归一化在审计主机集合证明、全主机拦截警告、证书页拦截主机展示、模板去重与规则包同语义比较中的一致性（run `51960560602` Windows 308/`ds-gpui` 3、Ubuntu 310 passed，新增 3 项测试）；正则原文保留、审计仍为保守只读启发式。PR #98 实现本地剪贴板 GFWList/base64 与简单 ABP 域名行抽取并只读合并 PAC 预览（仅内存、固定语法、1 MiB、2048 模式、错误不回显输入；run `51963319844` Windows `ds-core` 313/`ds-gpui` 4、Ubuntu 315 passed，新增 6 项测试）；PR #99 补显式本地文件选择、metadata+有界读取双重 1 MiB 校验、UTF-8 校验与不回显路径/文件名的错误（run `51965981643` Windows `ds-core` 313/`ds-gpui` 5、Ubuntu 315 passed，新增 1 项测试）；PR #116 进一步接受无尾 `||domain`（保守子集，与 `||domain^` 均生成精确域 + `*.domain`）；未做自动读取/下载/更新/缓存、完整 ABP 语义、系统 PAC 托管与 Overwall；无真实文件对话框/剪贴板、浏览器 PAC 引擎或 AutoConfigURL 实机验证。
 
 ### W18 DNS 优选扩展（FUP-35；L，门）
 
