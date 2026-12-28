@@ -6,6 +6,7 @@
 
 use anyhow::{Context, Result, bail};
 use std::{
+    cell::Cell,
     io::Read,
     process::{Command, Stdio},
     thread,
@@ -29,13 +30,83 @@ pub(super) struct CommandOutput {
 }
 
 pub(super) trait CommandRunner {
-    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput>;
+    fn run(&self, program: &str, args: &[&str], timeout: Duration) -> Result<CommandOutput>;
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+const OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
 const COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const COMMAND_OUTPUT_LIMIT: u64 = 64 * 1024;
+
+/// Wall-clock budget shared by every command of one system-proxy operation.
+#[derive(Debug, Clone, Copy)]
+struct OperationBudget {
+    deadline: Instant,
+}
+
+impl OperationBudget {
+    fn starting_now() -> Self {
+        Self {
+            deadline: Instant::now() + OPERATION_TIMEOUT,
+        }
+    }
+
+    #[cfg(test)]
+    fn from_remaining(remaining: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + remaining,
+        }
+    }
+
+    fn remaining(&self) -> Result<Duration> {
+        let remaining = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or(Duration::ZERO);
+        if remaining.is_zero() {
+            bail!("系统代理操作超过总时限，已停止执行后续命令");
+        }
+        Ok(remaining)
+    }
+
+    fn command_timeout(&self, per_command: Duration) -> Result<Duration> {
+        Ok(per_command.min(self.remaining()?))
+    }
+}
+
+thread_local! {
+    static OPERATION_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Restores the previous operation deadline when a scoped operation ends.
+pub(super) struct OperationBudgetGuard {
+    previous: Option<Instant>,
+}
+
+impl Drop for OperationBudgetGuard {
+    fn drop(&mut self) {
+        OPERATION_DEADLINE.with(|slot| slot.set(self.previous));
+    }
+}
+
+/// Begin (or join) the shared budget for one user-visible operation. Nested
+/// entry points reuse the outer deadline instead of restarting it.
+pub(super) fn begin_operation_budget() -> OperationBudgetGuard {
+    OPERATION_DEADLINE.with(|slot| {
+        let previous = slot.get();
+        if previous.is_none() {
+            slot.set(Some(Instant::now() + OPERATION_TIMEOUT));
+        }
+        OperationBudgetGuard { previous }
+    })
+}
+
+fn current_operation_budget() -> OperationBudget {
+    OPERATION_DEADLINE.with(|slot| match slot.get() {
+        Some(deadline) => OperationBudget { deadline },
+        None => OperationBudget::starting_now(),
+    })
+}
 
 /// Run one argument-array command without inheriting stdio. Both pipes are
 /// drained on dedicated threads so a child cannot deadlock on a full pipe;
@@ -108,9 +179,15 @@ fn read_bounded(mut reader: impl Read) -> Result<String> {
     Ok(String::from_utf8_lossy(&retained).into_owned())
 }
 
-fn run_ok<R: CommandRunner>(runner: &R, program: &str, args: &[&str]) -> Result<CommandOutput> {
+fn run_ok<R: CommandRunner>(
+    runner: &R,
+    budget: &OperationBudget,
+    program: &str,
+    args: &[&str],
+) -> Result<CommandOutput> {
+    let timeout = budget.command_timeout(COMMAND_TIMEOUT)?;
     let output = runner
-        .run(program, args)
+        .run(program, args, timeout)
         .with_context(|| format!("无法启动 {program}"))?;
     if !output.success {
         let detail = output.stderr.trim();
@@ -137,8 +214,9 @@ mod gnome {
     use anyhow::{Context, Result, bail};
 
     use super::{
-        CommandOutput, CommandRunner, GnomeOriginalProxy, ObservedSystemProxy, SystemProxyStatus,
-        display_server, proxy_host_port, run_ok, validate_bypass,
+        CommandOutput, CommandRunner, GnomeOriginalProxy, ObservedSystemProxy, OperationBudget,
+        SystemProxyStatus, current_operation_budget, display_server, proxy_host_port, run_ok,
+        validate_bypass,
     };
 
     const PROXY_SCHEMA: &str = "org.gnome.system.proxy";
@@ -147,15 +225,27 @@ mod gnome {
 
     pub(super) struct GnomeProxy<R> {
         pub(super) runner: R,
+        budget: OperationBudget,
     }
 
     impl<R: CommandRunner> GnomeProxy<R> {
         pub(super) fn new(runner: R) -> Self {
-            Self { runner }
+            Self {
+                runner,
+                budget: current_operation_budget(),
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn with_remaining_budget(runner: R, remaining: std::time::Duration) -> Self {
+            Self {
+                runner,
+                budget: OperationBudget::from_remaining(remaining),
+            }
         }
 
         fn gsettings(&self, args: &[&str]) -> Result<CommandOutput> {
-            run_ok(&self.runner, "gsettings", args)
+            run_ok(&self.runner, &self.budget, "gsettings", args)
         }
 
         fn get(&self, schema: &str, key: &str) -> Result<String> {
@@ -406,8 +496,8 @@ mod macos {
 
     use super::{
         CommandOutput, CommandRunner, MacOsOriginalProxy, MacOsProxyEndpoint, MacOsServiceProxy,
-        ObservedSystemProxy, SystemProxyStatus, format_macos_endpoint, proxy_host_port, run_ok,
-        validate_bypass, validate_macos_original,
+        ObservedSystemProxy, OperationBudget, SystemProxyStatus, current_operation_budget,
+        format_macos_endpoint, proxy_host_port, run_ok, validate_bypass, validate_macos_original,
     };
 
     const NETWORKSETUP: &str = "networksetup";
@@ -421,15 +511,27 @@ mod macos {
 
     pub(super) struct MacOsProxy<R> {
         pub(super) runner: R,
+        budget: OperationBudget,
     }
 
     impl<R: CommandRunner> MacOsProxy<R> {
         pub(super) fn new(runner: R) -> Self {
-            Self { runner }
+            Self {
+                runner,
+                budget: current_operation_budget(),
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn with_remaining_budget(runner: R, remaining: std::time::Duration) -> Self {
+            Self {
+                runner,
+                budget: OperationBudget::from_remaining(remaining),
+            }
         }
 
         fn run(&self, args: &[&str]) -> Result<CommandOutput> {
-            run_ok(&self.runner, NETWORKSETUP, args)
+            run_ok(&self.runner, &self.budget, NETWORKSETUP, args)
         }
 
         fn services(&self) -> Result<Vec<String>> {
@@ -722,8 +824,8 @@ struct SystemCommandRunner;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 impl CommandRunner for SystemCommandRunner {
-    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
-        run_command_with_timeout(program, args, COMMAND_TIMEOUT)
+    fn run(&self, program: &str, args: &[&str], timeout: Duration) -> Result<CommandOutput> {
+        run_command_with_timeout(program, args, timeout)
     }
 }
 
@@ -787,6 +889,7 @@ mod tests {
     struct FakeRunner {
         outputs: RefCell<VecDeque<Result<CommandOutput, String>>>,
         calls: RefCell<Vec<(String, Vec<String>)>>,
+        timeouts: RefCell<Vec<Duration>>,
     }
 
     impl FakeRunner {
@@ -794,20 +897,26 @@ mod tests {
             Self {
                 outputs: RefCell::new(outputs.into_iter().map(Ok).collect()),
                 calls: RefCell::new(Vec::new()),
+                timeouts: RefCell::new(Vec::new()),
             }
         }
 
         fn calls(&self) -> Vec<(String, Vec<String>)> {
             self.calls.borrow().clone()
         }
+
+        fn timeouts(&self) -> Vec<Duration> {
+            self.timeouts.borrow().clone()
+        }
     }
 
     impl CommandRunner for FakeRunner {
-        fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+        fn run(&self, program: &str, args: &[&str], timeout: Duration) -> Result<CommandOutput> {
             self.calls.borrow_mut().push((
                 program.to_string(),
                 args.iter().map(|arg| arg.to_string()).collect(),
             ));
+            self.timeouts.borrow_mut().push(timeout);
             match self.outputs.borrow_mut().pop_front() {
                 Some(Ok(output)) => Ok(output),
                 Some(Err(error)) => bail!(error),
@@ -1561,5 +1670,74 @@ mod tests {
         let output = read_bounded(std::io::Cursor::new(input)).unwrap();
         assert_eq!(output.len(), COMMAND_OUTPUT_LIMIT as usize);
         assert!(output.bytes().all(|byte| byte == b'x'));
+    }
+
+    #[test]
+    fn shared_operation_budget_bounds_every_command_timeout() {
+        let runner = FakeRunner::with(vec![
+            ok("'manual'\n"),
+            ok("'127.0.0.1'\n"),
+            ok("uint32 31181\n"),
+            ok("'127.0.0.1'\n"),
+            ok("uint32 31181\n"),
+            ok("@as []\n"),
+        ]);
+        let proxy = gnome::GnomeProxy::with_remaining_budget(runner, Duration::from_secs(5));
+        proxy.read_status().unwrap();
+        let timeouts = proxy.runner.timeouts();
+        assert_eq!(timeouts.len(), 6);
+        assert!(
+            timeouts
+                .iter()
+                .all(|timeout| *timeout <= Duration::from_secs(5)),
+            "each command must use at most the remaining shared budget: {timeouts:?}"
+        );
+        assert!(timeouts.iter().all(|timeout| !timeout.is_zero()));
+    }
+
+    #[test]
+    fn expired_operation_budget_blocks_commands_before_start() {
+        let runner = FakeRunner::with(vec![ok("'manual'\n")]);
+        let proxy = gnome::GnomeProxy::with_remaining_budget(runner, Duration::ZERO);
+        let error = format!("{:#}", proxy.read_status().unwrap_err());
+        assert!(error.contains("总时限"), "{error}");
+        assert!(proxy.runner.calls().is_empty());
+        assert!(proxy.runner.timeouts().is_empty());
+    }
+
+    #[test]
+    fn macos_commands_share_remaining_operation_budget() {
+        let runner = FakeRunner::with(vec![
+            ok("An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n"),
+            mac_proxy_output(true, "127.0.0.1", 31181),
+            mac_proxy_output(true, "127.0.0.1", 31181),
+            ok(""),
+        ]);
+        let proxy = macos::MacOsProxy::with_remaining_budget(runner, Duration::from_secs(5));
+        proxy.read_status().unwrap();
+        let timeouts = proxy.runner.timeouts();
+        assert_eq!(timeouts.len(), 4);
+        assert!(
+            timeouts
+                .iter()
+                .all(|timeout| *timeout <= Duration::from_secs(5)),
+            "each networksetup command must use at most the remaining shared budget: {timeouts:?}"
+        );
+        assert!(timeouts.iter().all(|timeout| !timeout.is_zero()));
+    }
+
+    #[test]
+    fn operation_budget_guard_reuses_outer_deadline_and_restores_it() {
+        assert!(OPERATION_DEADLINE.with(|slot| slot.get().is_none()));
+        let outer = begin_operation_budget();
+        let outer_deadline = current_operation_budget().deadline;
+        {
+            let inner = begin_operation_budget();
+            assert_eq!(current_operation_budget().deadline, outer_deadline);
+            drop(inner);
+        }
+        assert_eq!(current_operation_budget().deadline, outer_deadline);
+        drop(outer);
+        assert!(OPERATION_DEADLINE.with(|slot| slot.get().is_none()));
     }
 }

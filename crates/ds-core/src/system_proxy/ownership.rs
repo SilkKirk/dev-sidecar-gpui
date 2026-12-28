@@ -411,6 +411,8 @@ fn compensation_progress(
 /// pending keeps the progress record so a later retry only has to finish the
 /// remaining fields.
 pub fn recover_compensation(home: &Path) -> Result<bool> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let _budget = super::portable::begin_operation_budget();
     recover_compensation_with(home, super::platform::restore_original, status)
 }
 
@@ -508,6 +510,8 @@ pub fn ownership_matches(status: &SystemProxyStatus, record: &SystemProxyOwnersh
 /// recorded endpoint. `Ok(None)` covers no marker and stale/non-matching
 /// markers; corrupt records surface as `Err` for an actionable UI warning.
 pub fn recoverable_ownership(home: &Path) -> Result<Option<SystemProxyOwnership>> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let _budget = super::portable::begin_operation_budget();
     recoverable_ownership_with(home, status)
 }
 
@@ -526,6 +530,8 @@ fn recoverable_ownership_with(
 /// marker is removed only when the live state no longer matches our endpoint;
 /// a partially written exact endpoint stays recoverable.
 pub fn enable_owned(home: &Path, address: &str, bypass: &[String]) -> Result<()> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let _budget = super::portable::begin_operation_budget();
     recover_compensation(home).context("处理未完成的系统代理补偿记录失败，未修改系统代理")?;
     let existing = load_ownership(home).context("无法读取已有系统代理归属记录")?;
     let current = status().context("无法读取当前系统代理状态，未修改系统代理")?;
@@ -735,6 +741,8 @@ fn compensate_after_enable_failure(
 /// Disable the proxy and only then remove the marker. A failed disable keeps
 /// the marker so startup/retry can still find the leftover setting.
 pub fn disable_owned(home: &Path) -> Result<()> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let _budget = super::portable::begin_operation_budget();
     if recover_compensation(home).context("处理未完成的系统代理补偿记录失败")? {
         return Ok(());
     }
