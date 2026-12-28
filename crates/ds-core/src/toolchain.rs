@@ -9,7 +9,7 @@
 use std::{
     env,
     fs::{self, OpenOptions},
-    io::{ErrorKind, Write as _},
+    io::{ErrorKind, Read as _, Write as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -27,6 +27,13 @@ use url::Url;
 const STATE_VERSION: u32 = 2;
 const LEGACY_STATE_VERSION: u32 = 1;
 const INTENT_VERSION: u32 = 1;
+/// Maximum size accepted for a managed user-level tool configuration file.
+/// Larger files are rejected instead of being read into memory unbounded.
+const MAX_TOOL_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+/// Snapshots and transaction intents contain up to two copies of the target
+/// text plus JSON escaping, so they get a larger bound than the target itself
+/// while still staying bounded.
+const MAX_TOOL_STATE_BYTES: u64 = 64 * 1024 * 1024;
 static TARGET_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -859,13 +866,9 @@ impl ToolchainManager {
 
     fn load_intent(&self, tool: Tool) -> Result<Option<PendingIntent>> {
         let path = self.intent_path(tool);
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("无法读取工具配置事务记录 {}", path.display()));
-            }
+        let Some(text) = read_bounded_text(&path, MAX_TOOL_STATE_BYTES, "工具配置事务记录")?
+        else {
+            return Ok(None);
         };
         let intent: PendingIntent = serde_json::from_str(&text)
             .with_context(|| format!("工具配置事务记录不是有效的 JSON: {}", path.display()))?;
@@ -918,13 +921,8 @@ impl ToolchainManager {
 
     fn load_state(&self, tool: Tool) -> Result<Option<ToolState>> {
         let path = self.state_path(tool);
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("无法读取工具配置快照 {}", path.display()));
-            }
+        let Some(text) = read_bounded_text(&path, MAX_TOOL_STATE_BYTES, "工具配置快照")? else {
+            return Ok(None);
         };
         let probe: StateVersionProbe = serde_json::from_str(&text)
             .with_context(|| format!("工具配置快照不是有效的 JSON: {}", path.display()))?;
@@ -1301,17 +1299,40 @@ fn display_package_source(raw: &str) -> Option<String> {
     Some(shown)
 }
 
-fn read_config(path: &Path) -> Result<Option<String>> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
+/// Read a bounded UTF-8 file. A missing file returns `None`; non-regular or
+/// oversized files, read errors and invalid UTF-8 are errors whose message
+/// carries only a stable label and the path, never file content.
+fn read_bounded_text(path: &Path, limit: u64, label: &str) -> Result<Option<String>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(error).with_context(|| format!("无法读取配置文件 {}", path.display()));
+            return Err(error).with_context(|| format!("无法读取{label} {}", path.display()));
         }
     };
-    let text = String::from_utf8(bytes)
-        .map_err(|_| anyhow!("配置文件不是有效的 UTF-8 文本: {}", path.display()))?;
-    Ok(Some(text))
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("无法读取{label}信息 {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!("{label} {} 不是普通文件", path.display());
+    }
+    if metadata.len() > limit {
+        bail!("{label} {} 超过 {limit} 字节上限", path.display());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("无法读取{label} {}", path.display()))?;
+    if bytes.len() as u64 > limit {
+        bail!("{label} {} 超过 {limit} 字节上限", path.display());
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| anyhow!("{label}不是有效的 UTF-8 文本: {}", path.display()))
+}
+
+fn read_config(path: &Path) -> Result<Option<String>> {
+    read_bounded_text(path, MAX_TOOL_CONFIG_BYTES, "配置文件")
 }
 
 fn snapshots_equal(left: &Option<String>, right: &Option<String>) -> bool {
@@ -3546,6 +3567,56 @@ mod tests {
                 .to_string_lossy()
                 .contains(".tmp-")
         }));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn toolchain_reads_are_bounded_and_require_regular_files() {
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let npmrc = manager.config_path(Tool::Npm).to_path_buf();
+        assert!(read_config(&npmrc).unwrap().is_none());
+
+        fs::create_dir_all(npmrc.parent().unwrap()).unwrap();
+        fs::File::create(&npmrc)
+            .unwrap()
+            .set_len(MAX_TOOL_CONFIG_BYTES + 1)
+            .unwrap();
+        let error = format!("{:#}", read_config(&npmrc).unwrap_err());
+        assert!(error.contains("字节上限"), "{error}");
+        assert!(npmrc.exists());
+
+        fs::write(&npmrc, [0xff, 0xfe]).unwrap();
+        let error = format!("{:#}", read_config(&npmrc).unwrap_err());
+        assert!(error.contains("UTF-8"), "{error}");
+
+        fs::remove_file(&npmrc).unwrap();
+        fs::create_dir(&npmrc).unwrap();
+        assert!(read_config(&npmrc).is_err());
+        fs::remove_dir(&npmrc).unwrap();
+
+        fs::create_dir_all(manager.state_path(Tool::Npm).parent().unwrap()).unwrap();
+        let state = manager.state_path(Tool::Npm);
+        fs::File::create(&state)
+            .unwrap()
+            .set_len(MAX_TOOL_STATE_BYTES + 1)
+            .unwrap();
+        let error = format!("{:#}", manager.load_state(Tool::Npm).unwrap_err());
+        assert!(error.contains("字节上限"), "{error}");
+        assert!(state.exists());
+
+        let intent = manager.intent_path(Tool::Npm);
+        fs::File::create(&intent)
+            .unwrap()
+            .set_len(MAX_TOOL_STATE_BYTES + 1)
+            .unwrap();
+        let error = format!("{:#}", manager.load_intent(Tool::Npm).unwrap_err());
+        assert!(error.contains("字节上限"), "{error}");
+        assert!(intent.exists());
+
+        fs::remove_file(&state).unwrap();
+        fs::create_dir(&state).unwrap();
+        assert!(manager.load_state(Tool::Npm).is_err());
         let _ = fs::remove_dir_all(root);
     }
 }
