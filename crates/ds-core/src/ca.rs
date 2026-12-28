@@ -394,12 +394,7 @@ fn acquire_ca_operation_lock(
     }
 }
 
-fn read_bounded_from_file(
-    file: fs::File,
-    path: &Path,
-    limit: u64,
-    label: &str,
-) -> Result<Vec<u8>> {
+fn read_bounded_from_file(file: fs::File, path: &Path, limit: u64, label: &str) -> Result<Vec<u8>> {
     let metadata = file
         .metadata()
         .with_context(|| format!("无法读取{label}信息 {}", path.display()))?;
@@ -424,16 +419,15 @@ fn read_optional_private(path: &Path) -> Result<Option<Vec<u8>>> {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(error)
-                .with_context(|| format!("无法读取现有 CA 文件 {}", path.display()));
+            return Err(error).with_context(|| format!("无法读取现有 CA 文件 {}", path.display()));
         }
     };
     read_bounded_from_file(file, path, MAX_CA_PEM_FILE_BYTES, "现有 CA 文件").map(Some)
 }
 
 fn read_ca_pem(path: &Path, label: &str) -> Result<String> {
-    let file = fs::File::open(path)
-        .with_context(|| format!("无法读取{label} {}", path.display()))?;
+    let file =
+        fs::File::open(path).with_context(|| format!("无法读取{label} {}", path.display()))?;
     let bytes = read_bounded_from_file(file, path, MAX_CA_PEM_FILE_BYTES, label)?;
     String::from_utf8(bytes)
         .map_err(|_| anyhow::anyhow!("{label}不是有效的 UTF-8 文本: {}", path.display()))
