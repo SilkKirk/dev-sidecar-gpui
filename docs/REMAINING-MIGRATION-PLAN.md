@@ -50,7 +50,7 @@
 
 > **W04 启动时工具链恢复与状态检查后台化（2026-12-28）**：PR #121（run `52246291169` Windows `ds-core` 334 / `ds-gpui` 16、Ubuntu portable core 336 passed，新增 1 项 UI 纯逻辑测试）新增 `ToolchainCompletion::Startup` 与 `ds-toolchain-startup` 线程：启动时的 `recover_pending_all`/`inspect_all` 移到后台线程（线程启动失败回退同步），UI tick 应用状态与合并后的恢复错误提示；检查期间开发工具页提示并拒绝开发工具配置操作。`Drop` 仍为尽力同步清理，无操作取消/共享总预算。
 
-> **W04 本地代理启动后台化（2026-12-28）**：PR #122（run `52252545300` Windows `ds-core` 334 / `ds-gpui` 17、Ubuntu portable core 336 passed，新增 1 项 UI 纯逻辑测试）新增 `ProxyStartSlot` 与 `ds-proxy-start` 线程：`start_proxy` 的绑定监听、CA `ensure`、Tokio 运行时创建移到后台线程并由 UI tick 应用结果；启动期间重复启动/停止与重新生成 CA 被拒绝或提示、窗口关闭等待并在完成后继续退出；线程启动失败报错且不启动代理。`RunningProxy` 自身语义不变。
+> **W04 本地代理启动后台化（2026-12-28）**：PR #122（最终 run `52259250811` Windows `ds-core` 334 / `ds-gpui` 17、Ubuntu portable core 336 passed，新增 1 项 UI 纯逻辑测试）新增 `ProxyStartSlot` 与 `ds-proxy-start` 线程：`start_proxy` 的绑定监听、CA `ensure`、Tokio 运行时创建移到后台线程并由 UI tick 应用结果；启动期间重复启动/停止与重新生成 CA 被拒绝或提示、窗口关闭等待并在完成后继续退出；线程启动失败报错且不启动代理。另为 8 个测试文件的时间戳临时目录追加进程内原子序号，修复 Windows 并行测试撞名；`RunningProxy` 自身语义不变。
 
 ## 1. 结论与执行顺序
 
