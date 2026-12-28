@@ -237,10 +237,7 @@ mod gnome {
         }
 
         #[cfg(test)]
-        pub(super) fn with_remaining_budget(
-            runner: R,
-            remaining: std::time::Duration,
-        ) -> Self {
+        pub(super) fn with_remaining_budget(runner: R, remaining: std::time::Duration) -> Self {
             Self {
                 runner,
                 budget: OperationBudget::from_remaining(remaining),
@@ -526,10 +523,7 @@ mod macos {
         }
 
         #[cfg(test)]
-        pub(super) fn with_remaining_budget(
-            runner: R,
-            remaining: std::time::Duration,
-        ) -> Self {
+        pub(super) fn with_remaining_budget(runner: R, remaining: std::time::Duration) -> Self {
             Self {
                 runner,
                 budget: OperationBudget::from_remaining(remaining),
