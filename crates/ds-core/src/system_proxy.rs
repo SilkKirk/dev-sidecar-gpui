@@ -332,16 +332,19 @@ mod platform {
         let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
             .create_subkey(INTERNET_SETTINGS)
             .context("无法打开当前用户的 Internet Settings 注册表项")?;
-        key.set_value("ProxyEnable", &1u32)
-            .context("无法启用系统代理")?;
-        key.set_value("ProxyServer", &address.to_string())
-            .context("无法写入系统代理地址")?;
-        if bypass.is_empty() {
-            delete_optional(&key, "ProxyOverride")?;
-        } else {
-            key.set_value("ProxyOverride", &bypass.join(";"))
-                .context("无法写入系统代理绕过列表")?;
-        }
+        super::windows_enable_fields(
+            address,
+            &bypass,
+            |name, value| {
+                key.set_value(name, &value.to_string())
+                    .with_context(|| format!("无法写入系统代理值 {name}"))
+            },
+            |name| delete_optional(&key, name),
+            |value| {
+                key.set_value("ProxyEnable", &value)
+                    .context("无法启用系统代理")
+            },
+        )?;
         notify_change();
         Ok(())
     }
@@ -387,24 +390,19 @@ mod platform {
         let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
             .create_subkey(INTERNET_SETTINGS)
             .context("无法打开当前用户的 Internet Settings 注册表项以恢复原配置")?;
-        match original.proxy_enable {
-            Some(value) => key
-                .set_value("ProxyEnable", &value)
-                .context("无法恢复系统代理原 ProxyEnable")?,
-            None => delete_optional(&key, "ProxyEnable")?,
-        }
-        match &original.proxy_server {
-            Some(value) => key
-                .set_value("ProxyServer", value)
-                .context("无法恢复系统代理原 ProxyServer")?,
-            None => delete_optional(&key, "ProxyServer")?,
-        }
-        match &original.proxy_override {
-            Some(value) => key
-                .set_value("ProxyOverride", value)
-                .context("无法恢复系统代理原 ProxyOverride")?,
-            None => delete_optional(&key, "ProxyOverride")?,
-        }
+        super::windows_restore_fields(
+            original,
+            |name, value| {
+                key.set_value(name, &value.to_string())
+                    .with_context(|| format!("无法恢复系统代理原 {name}"))
+            },
+            |name| delete_optional(&key, name),
+            |value| {
+                key.set_value("ProxyEnable", &value)
+                    .context("无法恢复系统代理原 ProxyEnable")
+            },
+            || delete_optional(&key, "ProxyEnable"),
+        )?;
         notify_change();
         Ok(())
     }
@@ -447,6 +445,55 @@ mod platform {
             );
         }
     }
+}
+
+/// Write endpoint and bypass values before the activation flag. If an earlier
+/// registry write fails, the old activation state still applies instead of a
+/// partially updated endpoint becoming active. Deleting an absent value is a
+/// write step too and must finish before ProxyEnable is changed.
+#[cfg(any(windows, test))]
+fn windows_enable_fields(
+    address: &str,
+    bypass: &[String],
+    mut set_text: impl FnMut(&str, &str) -> Result<()>,
+    mut delete_text: impl FnMut(&str) -> Result<()>,
+    mut set_enable: impl FnMut(u32) -> Result<()>,
+) -> Result<()> {
+    set_text("ProxyServer", address)?;
+    if bypass.is_empty() {
+        delete_text("ProxyOverride")?;
+    } else {
+        set_text("ProxyOverride", &bypass.join(";"))?;
+    }
+    set_enable(1)?;
+    Ok(())
+}
+
+/// Restore non-activation fields before returning to the saved
+/// `ProxyEnable` value or removing that value. This is the same ordering used
+/// by GNOME restore (mode last) and keeps a failed restore from activating a
+/// half-restored endpoint.
+#[cfg(any(windows, test))]
+fn windows_restore_fields(
+    original: &OriginalSystemProxy,
+    mut set_text: impl FnMut(&str, &str) -> Result<()>,
+    mut delete_text: impl FnMut(&str) -> Result<()>,
+    mut set_enable: impl FnMut(u32) -> Result<()>,
+    mut delete_enable: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    match &original.proxy_server {
+        Some(value) => set_text("ProxyServer", value)?,
+        None => delete_text("ProxyServer")?,
+    }
+    match &original.proxy_override {
+        Some(value) => set_text("ProxyOverride", value)?,
+        None => delete_text("ProxyOverride")?,
+    }
+    match original.proxy_enable {
+        Some(value) => set_enable(value)?,
+        None => delete_enable()?,
+    }
+    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -566,6 +613,180 @@ mod tests {
             is_supported(),
             cfg!(any(windows, target_os = "macos", target_os = "linux"))
         );
+    }
+
+    fn run_windows_enable(bypass: &[String]) -> Vec<String> {
+        let log = std::cell::RefCell::new(Vec::new());
+        windows_enable_fields(
+            "127.0.0.1:31181",
+            bypass,
+            |name, value| {
+                log.borrow_mut().push(format!("set {name}={value}"));
+                Ok(())
+            },
+            |name| {
+                log.borrow_mut().push(format!("delete {name}"));
+                Ok(())
+            },
+            |value| {
+                log.borrow_mut().push(format!("enable {value}"));
+                Ok(())
+            },
+        )
+        .unwrap();
+        log.into_inner()
+    }
+
+    fn owned(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn windows_enable_writes_endpoint_and_bypass_before_the_activation_flag() {
+        assert_eq!(
+            run_windows_enable(&["localhost".into(), "*.local".into()]),
+            owned(&[
+                "set ProxyServer=127.0.0.1:31181",
+                "set ProxyOverride=localhost;*.local",
+                "enable 1",
+            ])
+        );
+        assert_eq!(
+            run_windows_enable(&[]),
+            owned(&[
+                "set ProxyServer=127.0.0.1:31181",
+                "delete ProxyOverride",
+                "enable 1",
+            ])
+        );
+    }
+
+    #[test]
+    fn windows_enable_does_not_activate_when_a_field_write_fails() {
+        let log = std::cell::RefCell::new(Vec::new());
+        let result = windows_enable_fields(
+            "127.0.0.1:31181",
+            &["localhost".into()],
+            |name, value| {
+                log.borrow_mut().push(format!("set {name}={value}"));
+                if name == "ProxyOverride" {
+                    anyhow::bail!("override write denied");
+                }
+                Ok(())
+            },
+            |name| {
+                log.borrow_mut().push(format!("delete {name}"));
+                Ok(())
+            },
+            |value| {
+                log.borrow_mut().push(format!("enable {value}"));
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            *log.borrow(),
+            owned(&[
+                "set ProxyServer=127.0.0.1:31181",
+                "set ProxyOverride=localhost",
+            ])
+        );
+    }
+
+    #[test]
+    fn windows_restore_writes_saved_values_before_the_activation_flag() {
+        let original = OriginalSystemProxy {
+            proxy_enable: Some(0),
+            proxy_server: Some("proxy.corp:8080".into()),
+            proxy_override: None,
+            ..Default::default()
+        };
+        let log = std::cell::RefCell::new(Vec::new());
+        windows_restore_fields(
+            &original,
+            |name, value| {
+                log.borrow_mut().push(format!("set {name}={value}"));
+                Ok(())
+            },
+            |name| {
+                log.borrow_mut().push(format!("delete {name}"));
+                Ok(())
+            },
+            |value| {
+                log.borrow_mut().push(format!("enable {value}"));
+                Ok(())
+            },
+            || {
+                log.borrow_mut().push("delete ProxyEnable".into());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            log.into_inner(),
+            owned(&[
+                "set ProxyServer=proxy.corp:8080",
+                "delete ProxyOverride",
+                "enable 0",
+            ])
+        );
+
+        let absent = OriginalSystemProxy::default();
+        let log = std::cell::RefCell::new(Vec::new());
+        windows_restore_fields(
+            &absent,
+            |_, _| Ok(()),
+            |name| {
+                log.borrow_mut().push(format!("delete {name}"));
+                Ok(())
+            },
+            |_| Ok(()),
+            || {
+                log.borrow_mut().push("delete ProxyEnable".into());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            log.into_inner(),
+            owned(&[
+                "delete ProxyServer",
+                "delete ProxyOverride",
+                "delete ProxyEnable"
+            ])
+        );
+    }
+
+    #[test]
+    fn windows_restore_does_not_activate_when_a_field_write_fails() {
+        let original = OriginalSystemProxy {
+            proxy_enable: Some(1),
+            proxy_server: Some("proxy.corp:8080".into()),
+            proxy_override: Some("localhost".into()),
+            ..Default::default()
+        };
+        let log = std::cell::RefCell::new(Vec::new());
+        let result = windows_restore_fields(
+            &original,
+            |name, _| {
+                log.borrow_mut().push(format!("set {name}"));
+                anyhow::bail!("write denied")
+            },
+            |name| {
+                log.borrow_mut().push(format!("delete {name}"));
+                Ok(())
+            },
+            |value| {
+                log.borrow_mut().push(format!("enable {value}"));
+                Ok(())
+            },
+            || {
+                log.borrow_mut().push("delete ProxyEnable".into());
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(*log.borrow(), owned(&["set ProxyServer"]));
     }
 
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]

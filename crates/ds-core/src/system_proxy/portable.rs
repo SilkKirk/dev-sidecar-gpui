@@ -616,6 +616,9 @@ mod macos {
             let bypass = validate_bypass(bypass)?;
             let services = self.services()?;
             let port = port.to_string();
+            // Write every service's inactive endpoint and bypass data first;
+            // enabling any state before all endpoint writes succeed would
+            // activate a partially updated proxy.
             for service in &services {
                 self.run(&["-setwebproxy", service, &host, &port])?;
                 self.run(&["-setsecurewebproxy", service, &host, &port])?;
@@ -624,6 +627,8 @@ mod macos {
                     args.extend(bypass.iter().map(String::as_str));
                     self.run(&args)?;
                 }
+            }
+            for service in &services {
                 self.run(&["-setwebproxystate", service, "on"])?;
                 self.run(&["-setsecurewebproxystate", service, "on"])?;
             }
@@ -669,37 +674,52 @@ mod macos {
                     args.extend(service.bypass_domains.iter().map(String::as_str));
                     self.run(&args)?;
                 }
-                self.restore_endpoint(&service.service, &service.web, false)?;
-                self.restore_endpoint(&service.service, &service.secure, true)?;
+            }
+            // Restore saved endpoints before any state switch, matching enable:
+            // a failure partway through leaves active states unchanged until
+            // the endpoint data is complete.
+            for service in &original.services {
+                self.write_enabled_endpoint(&service.service, &service.web, false)?;
+                self.write_enabled_endpoint(&service.service, &service.secure, true)?;
+            }
+            for service in &original.services {
+                self.run(&[
+                    "-setwebproxystate",
+                    service.service.as_str(),
+                    if service.web.enabled { "on" } else { "off" },
+                ])?;
+                self.run(&[
+                    "-setsecurewebproxystate",
+                    service.service.as_str(),
+                    if service.secure.enabled { "on" } else { "off" },
+                ])?;
             }
             Ok(())
         }
 
-        fn restore_endpoint(
+        fn write_enabled_endpoint(
             &self,
             service: &str,
             endpoint: &MacOsProxyEndpoint,
             secure: bool,
         ) -> Result<()> {
-            let (set_command, state_command) = if secure {
-                ("-setsecurewebproxy", "-setsecurewebproxystate")
-            } else {
-                ("-setwebproxy", "-setwebproxystate")
-            };
-            if endpoint.enabled {
-                let server = endpoint
-                    .server
-                    .as_deref()
-                    .context("macOS 系统代理原配置缺少已启用端点服务器")?;
-                let port = endpoint
-                    .port
-                    .context("macOS 系统代理原配置缺少已启用端点端口")?
-                    .to_string();
-                self.run(&[set_command, service, server, &port])?;
-                self.run(&[state_command, service, "on"])?;
-            } else {
-                self.run(&[state_command, service, "off"])?;
+            if !endpoint.enabled {
+                return Ok(());
             }
+            let set_command = if secure {
+                "-setsecurewebproxy"
+            } else {
+                "-setwebproxy"
+            };
+            let server = endpoint
+                .server
+                .as_deref()
+                .context("macOS 系统代理原配置缺少已启用端点服务器")?;
+            let port = endpoint
+                .port
+                .context("macOS 系统代理原配置缺少已启用端点端口")?
+                .to_string();
+            self.run(&[set_command, service, server, port.as_str()])?;
             Ok(())
         }
     }
@@ -1328,7 +1348,48 @@ mod tests {
         );
         assert_eq!(
             calls[4],
+            call(
+                "networksetup",
+                &["-setwebproxy", "USB LAN", "127.0.0.1", "31181"]
+            )
+        );
+        assert_eq!(
+            calls[5],
+            call(
+                "networksetup",
+                &["-setsecurewebproxy", "USB LAN", "127.0.0.1", "31181"]
+            )
+        );
+        assert_eq!(
+            calls[6],
+            call(
+                "networksetup",
+                &["-setproxybypassdomains", "USB LAN", "localhost", "*.local"]
+            )
+        );
+        assert_eq!(
+            calls[7],
             call("networksetup", &["-setwebproxystate", "Wi-Fi", "on"])
+        );
+        assert_eq!(
+            calls[8],
+            call("networksetup", &["-setsecurewebproxystate", "Wi-Fi", "on"])
+        );
+        assert_eq!(
+            calls[9],
+            call("networksetup", &["-setwebproxystate", "USB LAN", "on"])
+        );
+        assert_eq!(
+            calls[10],
+            call(
+                "networksetup",
+                &["-setsecurewebproxystate", "USB LAN", "on"]
+            )
+        );
+        assert!(
+            calls[1..7]
+                .iter()
+                .all(|(_, args)| args[0].contains("proxy") && !args[0].contains("state"))
         );
         assert!(calls.iter().all(|(program, args)| {
             program == "networksetup" && !args.iter().any(|arg| arg.contains("Thunderbolt"))
@@ -1487,34 +1548,34 @@ mod tests {
             calls[2],
             call(
                 "networksetup",
-                &["-setwebproxy", "Wi-Fi", "proxy.corp", "8080"]
-            )
-        );
-        assert_eq!(
-            calls[3],
-            call("networksetup", &["-setwebproxystate", "Wi-Fi", "on"])
-        );
-        assert_eq!(
-            calls[4],
-            call("networksetup", &["-setsecurewebproxystate", "Wi-Fi", "off"])
-        );
-        assert_eq!(
-            calls[5],
-            call(
-                "networksetup",
                 &["-setproxybypassdomains", "USB LAN", "Empty"]
             )
         );
         assert_eq!(
-            calls[6],
-            call("networksetup", &["-setwebproxystate", "USB LAN", "off"])
+            calls[3],
+            call(
+                "networksetup",
+                &["-setwebproxy", "Wi-Fi", "proxy.corp", "8080"]
+            )
         );
         assert_eq!(
-            calls[7],
+            calls[4],
             call(
                 "networksetup",
                 &["-setsecurewebproxy", "USB LAN", "secure.corp", "8443"]
             )
+        );
+        assert_eq!(
+            calls[5],
+            call("networksetup", &["-setwebproxystate", "Wi-Fi", "on"])
+        );
+        assert_eq!(
+            calls[6],
+            call("networksetup", &["-setsecurewebproxystate", "Wi-Fi", "off"])
+        );
+        assert_eq!(
+            calls[7],
+            call("networksetup", &["-setwebproxystate", "USB LAN", "off"])
         );
         assert_eq!(
             calls[8],
@@ -1523,7 +1584,31 @@ mod tests {
                 &["-setsecurewebproxystate", "USB LAN", "on"]
             )
         );
+        assert!(
+            calls[1..5]
+                .iter()
+                .all(|(_, args)| !args[0].contains("state"))
+        );
         assert!(calls.iter().all(|(program, _)| program == "networksetup"));
+    }
+
+    #[test]
+    fn macos_enable_failure_before_any_state_switch_leaves_state_commands_unused() {
+        let runner = FakeRunner::with(vec![
+            ok("An asterisk (*) denotes that a network service is disabled.\nWi-Fi\nUSB LAN\n"),
+            ok(""),
+            ok(""),
+            ok(""),
+            fail("USB LAN endpoint write denied"),
+        ]);
+        let proxy = macos::MacOsProxy::new(runner);
+        let error = proxy
+            .enable("127.0.0.1:31181", &["localhost".into()])
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("USB LAN endpoint write denied"));
+        let calls = proxy.runner.calls();
+        assert_eq!(calls.len(), 5);
+        assert!(calls.iter().all(|(_, args)| !args[0].contains("state")));
     }
 
     #[test]
