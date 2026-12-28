@@ -14,17 +14,18 @@ use ds_core::{
     Action, AutostartPlan, CertificateAuthority, CheckStatus, Config, ConfigBackupPreview,
     ConfigStore, DIAGNOSTIC_PORT, DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage,
     DiagnosticStageKind, DiagnosticsOptions, DnsRouter, ExitDecision, ExitGuardState,
-    ImportFindingKind, ImportOutcome, Outcome, OwnedResource, PAC_IMPORT_MAX_BYTES,
-    PacDomainImport, ROUTING_TARGETS, RecoveryOutcome, RepairPlan, Rule, RuleAuditKind,
-    RuleBundleMode, RuleBundlePreview, RuleSet, RunningProxy, ShellFlavor, Stats, StatsSnapshot,
-    TargetProbeReport, Tool, ToolchainManager, ToolchainState, ToolchainStatus, apply_autostart,
-    apply_decision, apply_plan, autostart_registry, autostart_supported, block_after_failure,
-    blocked_message, command_line, convert_rule_text, default_home, evaluate_recovery,
-    export_config_backup, export_rule_bundle, generate_pac_preview_with_extra_patterns,
-    package_source_environment_snippet, package_source_presets, parse_config_backup,
-    parse_pac_domain_import, parse_rule_bundle, plan_autostart, plan_from_finding,
-    plan_rule_bundle_apply, preview_config_backup, preview_rule_bundle, rule_templates,
-    run_github_diagnostics_blocking, run_routing_probes_blocking, system_proxy, undo_plan,
+    ImportFindingKind, ImportOutcome, MAX_IMPORT_BYTES, Outcome, OwnedResource,
+    PAC_IMPORT_MAX_BYTES, PacDomainImport, ROUTING_TARGETS, RecoveryOutcome, RepairPlan, Rule,
+    RuleAuditKind, RuleBundleMode, RuleBundlePreview, RuleSet, RunningProxy, ShellFlavor, Stats,
+    StatsSnapshot, TargetProbeReport, Tool, ToolchainManager, ToolchainState, ToolchainStatus,
+    apply_autostart, apply_decision, apply_plan, autostart_registry, autostart_supported,
+    block_after_failure, blocked_message, command_line, convert_rule_text, default_home,
+    evaluate_recovery, export_config_backup, export_rule_bundle,
+    generate_pac_preview_with_extra_patterns, package_source_environment_snippet,
+    package_source_presets, parse_config_backup, parse_pac_domain_import, parse_rule_bundle,
+    plan_autostart, plan_from_finding, plan_rule_bundle_apply, preview_config_backup,
+    preview_rule_bundle, rule_templates, run_github_diagnostics_blocking,
+    run_routing_probes_blocking, system_proxy, undo_plan,
 };
 #[cfg(windows)]
 use ds_core::{
@@ -2154,18 +2155,21 @@ impl DevSidecarApp {
         });
         cx.spawn(async move |this, cx| match receiver.await {
             Ok(Ok(Some(paths))) => {
-                let text = paths
+                let result = paths
                     .first()
-                    .and_then(|path| std::fs::read_to_string(path).ok());
-                match text {
-                    Some(text) => {
+                    .ok_or_else(|| "未选择文件".to_string())
+                    .and_then(|path| read_rule_import_file(path));
+                match result {
+                    Ok(text) => {
                         this.update(cx, |this, cx| this.preview_import_text(text, cx))
                             .ok();
                     }
-                    None => {
+                    Err(error) => {
                         this.update(cx, |this, cx| {
-                            this.import_error = Some("无法读取所选文件".to_string());
-                            this.notice = Some(Notice::error("无法读取所选文件"));
+                            this.import_error = Some(error.clone());
+                            this.notice = Some(Notice::error(format!(
+                                "无法读取所选 JSON5 规则文件：{error}"
+                            )));
                             cx.notify();
                         })
                         .ok();
@@ -7290,6 +7294,28 @@ fn read_pac_import_file(path: &Path) -> std::result::Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "PAC 域名源文件不是有效的 UTF-8 文本".to_string())
 }
 
+fn read_rule_import_file(path: &Path) -> std::result::Result<String, String> {
+    let file = std::fs::File::open(path).map_err(|_| "无法打开所选规则文件".to_string())?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| "无法读取所选规则文件信息".to_string())?;
+    if !metadata.is_file() {
+        return Err("所选路径不是普通文件".to_string());
+    }
+    if metadata.len() > MAX_IMPORT_BYTES as u64 {
+        return Err("JSON5 规则文件超过 512 KiB 上限".to_string());
+    }
+    let mut bytes = Vec::new();
+    let mut limited = file.take(MAX_IMPORT_BYTES as u64 + 1);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|_| "无法读取所选规则文件".to_string())?;
+    if bytes.len() > MAX_IMPORT_BYTES {
+        return Err("JSON5 规则文件超过 512 KiB 上限".to_string());
+    }
+    String::from_utf8(bytes).map_err(|_| "JSON5 规则文件不是有效的 UTF-8 文本".to_string())
+}
+
 fn pac_import_summary(import: &PacDomainImport) -> String {
     format!(
         "{} 个去重 host 模式（接受 {} 行，跳过 {} 条其他规则；{}）",
@@ -7702,6 +7728,45 @@ mod tests {
         let nested = directory.join("nested");
         std::fs::create_dir_all(&nested).unwrap();
         assert!(read_pac_import_file(&nested).is_err());
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn rule_import_file_read_is_bounded_and_requires_utf8() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "dev-sidecar-gpui-rule-file-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+
+        let valid = directory.join("valid.json5");
+        std::fs::write(&valid, "{ server: { port: 31181 } }\n").unwrap();
+        assert_eq!(
+            read_rule_import_file(&valid).unwrap(),
+            "{ server: { port: 31181 } }\n"
+        );
+
+        let oversized = directory.join("oversized-sentinel.json5");
+        std::fs::write(&oversized, vec![b'a'; MAX_IMPORT_BYTES + 1]).unwrap();
+        let error = read_rule_import_file(&oversized).unwrap_err();
+        assert!(error.contains("512 KiB"), "{error}");
+        assert!(!error.contains("oversized-sentinel"), "{error}");
+
+        let invalid = directory.join("invalid-utf8.json5");
+        std::fs::write(&invalid, [0xff, 0xfe, 0xfd]).unwrap();
+        assert!(
+            read_rule_import_file(&invalid)
+                .unwrap_err()
+                .contains("UTF-8")
+        );
+
+        let nested = directory.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert!(read_rule_import_file(&nested).is_err());
         let _ = std::fs::remove_dir_all(&directory);
     }
 

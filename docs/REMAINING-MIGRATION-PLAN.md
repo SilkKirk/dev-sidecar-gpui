@@ -36,6 +36,8 @@
 
 > **W09 规则热表回滚失败提示真实性（2026-12-28）**：PR #114（run `52216173993` Windows `ds-core` 329 / `ds-gpui` 14、Ubuntu portable core 331 passed，新增 1 项 UI 纯逻辑测试）新增 `rule_rollback_notice` 并接入规则开关、修复、模板、JSON5 导入与规则包应用：回滚内存后尝试重载运行中旧规则，重载失败同时报告原始/重载错误并提示运行中规则可能与内存不一致、需停止并重启代理，不再忽略该错误或误报已回滚运行中规则。
 
+> **W09/安全：JSON5 本地规则文件有界读取（2026-12-28）**：PR #115（run `52219123651` Windows `ds-core` 329 / `ds-gpui` 15、Ubuntu portable core 331 passed，新增 1 项 UI 纯逻辑测试）新增 `read_rule_import_file`：本地 JSON5 规则文件只读普通文件并按 512 KiB 上限有界读取，拒绝超大文件/非 UTF-8/读取失败且错误不回显路径；不再无界 `read_to_string` 整体载入内存或吞错，读取失败保留现有预览与配置。
+
 ## 1. 结论与执行顺序
 
 1. **项目不是“主要功能还没写”。** `v0.7.1` 已累积发布 `v0.7.0` 之后合并的可靠性修复：系统代理归属与 Windows/GNOME 原值恢复、状态读取失败可见与未知值失败关闭、证书安装核验和 Windows 当前用户 Root 移除、配置备份/规则包应用、连接与请求速率上限、流式传输总时限、日志轮转与健康告警、跨进程日志文件锁、工具链跨进程锁/私有快照/崩溃事务等。不能重新计作待迁移，也不能直接拿旧版 `v0.7.0` 的二进制验证这些修复；仍应按本文保留可选隧道期限默认关闭与真实长连接待实机验证、统一剩余总预算、macOS 逐服务原值恢复的实机验证、CA 真实断电/系统 store 原子性边界与真实实机项等边界。
@@ -151,7 +153,7 @@
 
 - **修改：** `ds-gpui` 已有纯逻辑测试但覆盖仍有限。继续把弹窗/保存/恢复决策提取为可测纯逻辑，覆盖“热更新失败、证书任务完成乱序、剪贴板/文件失败、退出被阻塞、命令取消”，并持续维护用户可执行的实机清单，按 Windows、macOS、Ubuntu GNOME 分平台记录环境、候选 commit/run、产物、通过/失败/未测；不为渲染细节造假测试。
 - **验收：** 新功能同时有核心失败注入与 UI 状态测试（能自动化的部分）；每个发布候选明确哪些是 CI、哪些是用户实机、哪些仍未验证；不得用“编译通过”填写实机结果。
-- **实施状态（2026-12-26）：** 首批 `ds-gpui` 3 项纯逻辑测试已随 PR #95 加入（配置来源/失败回退、停止/运行监听与 IPv6 等价、工具链 Applied/Modified/Invalid 计数；run `51952003529` Windows `ds-gpui` 3 passed）；此后 PAC 导入摘要/有界文件读取测试添加到 `ds-gpui` 5 项。PR #100 抽取并接入 `rollback_on_save_error`，保存失败回滚旧值、成功保留新值并透传错误（run `51968562320` Windows `ds-core` 313/`ds-gpui` 6、Ubuntu 315 passed，新增 1 项测试），并新增 [docs/MANUAL-ACCEPTANCE.md](MANUAL-ACCEPTANCE.md) 分平台清单模板（全部初始未测）。PR #114（run `52216173993` Windows `ds-core` 329 / `ds-gpui` 14、Ubuntu portable core 331 passed，新增 1 项 UI 纯逻辑测试）新增 `rule_rollback_notice` 并接入规则开关/修复/模板/JSON5 导入/规则包应用：回滚内存后尝试重载运行中旧规则，热表回滚失败同时报告两错误并提示运行中规则可能与内存不一致、需停止并重启代理。证书任务完成乱序、剪贴板/文件失败、命令取消等更多可测状态提取及真实目标平台记录仍待后续；这些单测与空白模板不替代真实 GUI 或实机。
+- **实施状态（2026-12-26）：** 首批 `ds-gpui` 3 项纯逻辑测试已随 PR #95 加入（配置来源/失败回退、停止/运行监听与 IPv6 等价、工具链 Applied/Modified/Invalid 计数；run `51952003529` Windows `ds-gpui` 3 passed）；此后 PAC 导入摘要/有界文件读取测试添加到 `ds-gpui` 5 项。PR #100 抽取并接入 `rollback_on_save_error`，保存失败回滚旧值、成功保留新值并透传错误（run `51968562320` Windows `ds-core` 313/`ds-gpui` 6、Ubuntu 315 passed，新增 1 项测试），并新增 [docs/MANUAL-ACCEPTANCE.md](MANUAL-ACCEPTANCE.md) 分平台清单模板（全部初始未测）。PR #114（run `52216173993` Windows `ds-core` 329 / `ds-gpui` 14、Ubuntu portable core 331 passed，新增 1 项 UI 纯逻辑测试）新增 `rule_rollback_notice` 并接入规则开关/修复/模板/JSON5 导入/规则包应用：回滚内存后尝试重载运行中旧规则，热表回滚失败同时报告两错误并提示运行中规则可能与内存不一致、需停止并重启代理。PR #115（run `52219123651` Windows `ds-core` 329 / `ds-gpui` 15、Ubuntu portable core 331 passed，新增 1 项 UI 纯逻辑测试）修复 JSON5 本地规则文件导入的无界读取：普通文件检查 + 512 KiB 有界读取 + UTF-8 校验，错误稳定可见且不回显路径。证书任务完成乱序、命令取消等更多可测状态提取及真实目标平台记录仍待后续；这些单测与空白模板不替代真实 GUI 或实机。
 
 ### W10 工具链崩溃事务与兼容（FUP-20 后续；M）
 
