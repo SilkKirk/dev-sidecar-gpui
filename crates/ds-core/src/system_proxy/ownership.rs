@@ -816,12 +816,18 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    static TEMP_HOME_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     fn temp_home() -> PathBuf {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("ds-system-proxy-{}-{nonce}", std::process::id()))
+        let sequence = TEMP_HOME_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "ds-system-proxy-{}-{nonce}-{sequence}",
+            std::process::id()
+        ))
     }
 
     #[test]

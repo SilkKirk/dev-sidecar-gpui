@@ -395,6 +395,8 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    static TEMP_LOG_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     fn record(outcome: Outcome) -> TrafficRecord {
         TrafficRecord {
             seq: 0,
@@ -436,8 +438,12 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
+        let sequence = TEMP_LOG_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir()
-            .join(format!("ds-core-stats-{}-{nonce}", std::process::id()))
+            .join(format!(
+                "ds-core-stats-{}-{nonce}-{sequence}",
+                std::process::id()
+            ))
             .join("traffic.jsonl");
         let stats = Stats::new(Some(path.clone()));
         stats.record(record(Outcome::Mocked));
@@ -456,8 +462,12 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
+        let sequence = TEMP_LOG_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         std::env::temp_dir()
-            .join(format!("ds-core-{label}-{}-{nonce}", std::process::id()))
+            .join(format!(
+                "ds-core-{label}-{}-{nonce}-{sequence}",
+                std::process::id()
+            ))
             .join("traffic.jsonl")
     }
 
