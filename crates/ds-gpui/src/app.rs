@@ -183,9 +183,20 @@ enum CaCompletion {
         id: u64,
         result: Result<String, String>,
     },
+    Fingerprint {
+        fingerprint: String,
+    },
 }
 
 type CaSlot = Arc<Mutex<Vec<CaCompletion>>>;
+
+/// Report a successfully prepared CA fingerprint from a certificate worker so
+/// the UI tick can refresh the displayed material without blocking on ensure.
+fn publish_ca_fingerprint(slot: &CaSlot, fingerprint: String) {
+    slot.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(CaCompletion::Fingerprint { fingerprint });
+}
 
 /// Pure bookkeeping for background CA regeneration: at most one action may be
 /// in flight, and results for unknown or finished ids are stale.
@@ -2827,6 +2838,10 @@ impl DevSidecarApp {
                     }
                 }
             }
+            CaCompletion::Fingerprint { fingerprint } => {
+                self.ca_fingerprint = Some(fingerprint);
+                self.ca_error = None;
+            }
         }
     }
 
@@ -2843,15 +2858,25 @@ impl DevSidecarApp {
             cx.notify();
             return;
         }
-        let ca = match CertificateAuthority::ensure(&self.home) {
-            Ok(ca) => ca,
-            Err(error) => {
-                self.notice = Some(Notice::error(format!("无法准备根证书：{error:#}")));
-                cx.notify();
-                return;
-            }
-        };
-        let cert_path = ca.paths().cert.clone();
+        #[cfg(not(windows))]
+        {
+            let ca = match CertificateAuthority::ensure(&self.home) {
+                Ok(ca) => ca,
+                Err(error) => {
+                    self.notice = Some(Notice::error(format!("无法准备根证书：{error:#}")));
+                    cx.notify();
+                    return;
+                }
+            };
+            let cert_path = ca.paths().cert.clone();
+            self.notice = Some(Notice::info(format!(
+                "当前平台不会自动安装证书。请按系统指引手动信任 {}（证书中心提供路径与说明）",
+                cert_path.display()
+            )));
+            self.ca_fingerprint = Some(ca.fingerprint());
+            self.ca_error = None;
+            cx.notify();
+        }
         #[cfg(windows)]
         {
             *self
@@ -2859,20 +2884,27 @@ impl DevSidecarApp {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             let slot = self.cert_install_slot.clone();
-            let verify_path = cert_path.clone();
+            let ca_slot = self.ca_slot.clone();
+            let home = self.home.clone();
             let waited = std::thread::Builder::new()
                 .name("ds-certutil".to_string())
                 .spawn(move || {
-                    let result = install_certutil_root(&SystemCertutilRunner, &verify_path)
-                        .map_err(|error| format!("{error:#}"));
+                    let result = match CertificateAuthority::ensure(&home) {
+                        Ok(ca) => {
+                            publish_ca_fingerprint(&ca_slot, ca.fingerprint());
+                            let cert_path = ca.paths().cert.clone();
+                            install_certutil_root(&SystemCertutilRunner, &cert_path)
+                                .map_err(|error| format!("{error:#}"))
+                        }
+                        Err(error) => Err(format!("无法准备根证书：{error:#}")),
+                    };
                     if let Ok(mut slot) = slot.lock() {
                         *slot = Some(result);
                     }
                 });
             if let Err(error) = waited {
                 self.notice = Some(Notice::error(format!(
-                    "无法启动证书安装等待线程：{error}。请在系统证书管理器中确认或手动导入 {}",
-                    cert_path.display()
+                    "无法启动证书安装等待线程：{error}。请在系统证书管理器中确认或手动导入本地根证书（路径见证书中心）"
                 )));
             } else {
                 self.cert_install_running = true;
@@ -2880,17 +2912,8 @@ impl DevSidecarApp {
                     "已启动 certutil 安装流程，请在系统窗口确认；本应用会等待进程退出，并尝试用 SHA-1 指纹核对当前用户 Root 证书存储列表。",
                 ));
             }
+            cx.notify();
         }
-        #[cfg(not(windows))]
-        {
-            self.notice = Some(Notice::info(format!(
-                "当前平台不会自动安装证书。请按系统指引手动信任 {}（证书中心提供路径与说明）",
-                cert_path.display()
-            )));
-        }
-        self.ca_fingerprint = Some(ca.fingerprint());
-        self.ca_error = None;
-        cx.notify();
     }
 
     fn prepare_remove_ca(&mut self, cx: &mut Context<Self>) {
@@ -2916,23 +2939,22 @@ impl DevSidecarApp {
         }
         #[cfg(windows)]
         {
-            let ca = match CertificateAuthority::ensure(&self.home) {
-                Ok(ca) => ca,
-                Err(error) => {
-                    self.notice = Some(Notice::error(format!("无法准备当前根证书：{error:#}")));
-                    cx.notify();
-                    return;
-                }
-            };
-            let cert_path = ca.paths().cert.clone();
-            self.ca_fingerprint = Some(ca.fingerprint());
             let slot = self.cert_removal_slot.clone();
+            let ca_slot = self.ca_slot.clone();
+            let home = self.home.clone();
             let spawned = std::thread::Builder::new()
                 .name("ds-certutil-remove-check".to_string())
                 .spawn(move || {
-                    let result = prepare_certutil_removal(&SystemCertutilRunner, &cert_path)
-                        .map(|(sha1, present)| CertRemovalOutcome::Preview { sha1, present })
-                        .map_err(|error| format!("{error:#}"));
+                    let result = match CertificateAuthority::ensure(&home) {
+                        Ok(ca) => {
+                            publish_ca_fingerprint(&ca_slot, ca.fingerprint());
+                            let cert_path = ca.paths().cert.clone();
+                            prepare_certutil_removal(&SystemCertutilRunner, &cert_path)
+                                .map(|(sha1, present)| CertRemovalOutcome::Preview { sha1, present })
+                                .map_err(|error| format!("{error:#}"))
+                        }
+                        Err(error) => Err(format!("无法准备当前根证书：{error:#}")),
+                    };
                     if let Ok(mut slot) = slot.lock() {
                         *slot = Some(result);
                     }
@@ -2991,26 +3013,29 @@ impl DevSidecarApp {
         };
         #[cfg(windows)]
         {
-            let ca = match CertificateAuthority::ensure(&self.home) {
-                Ok(ca) => ca,
-                Err(error) => {
-                    self.notice = Some(Notice::error(format!(
-                        "无法读取当前根证书，未执行移除：{error:#}"
-                    )));
-                    cx.notify();
-                    return;
-                }
-            };
-            let cert_path = ca.paths().cert.clone();
             let slot = self.cert_removal_slot.clone();
+            let ca_slot = self.ca_slot.clone();
+            let home = self.home.clone();
             let sha1_for_thread = sha1.clone();
             let spawned = std::thread::Builder::new()
                 .name("ds-certutil-remove".to_string())
                 .spawn(move || {
-                    let result =
-                        remove_certutil_root(&SystemCertutilRunner, &sha1_for_thread, &cert_path)
-                            .map(|verified_absent| CertRemovalOutcome::Removed { verified_absent })
-                            .map_err(|error| format!("{error:#}"));
+                    let result = match CertificateAuthority::ensure(&home) {
+                        Ok(ca) => {
+                            publish_ca_fingerprint(&ca_slot, ca.fingerprint());
+                            let cert_path = ca.paths().cert.clone();
+                            remove_certutil_root(
+                                &SystemCertutilRunner,
+                                &sha1_for_thread,
+                                &cert_path,
+                            )
+                            .map(|verified_absent| {
+                                CertRemovalOutcome::Removed { verified_absent }
+                            })
+                            .map_err(|error| format!("{error:#}"))
+                        }
+                        Err(error) => Err(format!("无法读取当前根证书，未执行移除：{error:#}")),
+                    };
                     if let Ok(mut slot) = slot.lock() {
                         *slot = Some(result);
                     }
