@@ -921,7 +921,8 @@ impl ToolchainManager {
 
     fn load_state(&self, tool: Tool) -> Result<Option<ToolState>> {
         let path = self.state_path(tool);
-        let Some(text) = read_bounded_text(&path, MAX_TOOL_STATE_BYTES, "工具配置快照")? else {
+        let Some(text) = read_bounded_text(&path, MAX_TOOL_STATE_BYTES, "工具配置快照")?
+        else {
             return Ok(None);
         };
         let probe: StateVersionProbe = serde_json::from_str(&text)
