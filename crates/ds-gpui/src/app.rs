@@ -2950,7 +2950,10 @@ impl DevSidecarApp {
                             publish_ca_fingerprint(&ca_slot, ca.fingerprint());
                             let cert_path = ca.paths().cert.clone();
                             prepare_certutil_removal(&SystemCertutilRunner, &cert_path)
-                                .map(|(sha1, present)| CertRemovalOutcome::Preview { sha1, present })
+                                .map(|(sha1, present)| CertRemovalOutcome::Preview {
+                                    sha1,
+                                    present,
+                                })
                                 .map_err(|error| format!("{error:#}"))
                         }
                         Err(error) => Err(format!("无法准备当前根证书：{error:#}")),
@@ -3029,9 +3032,7 @@ impl DevSidecarApp {
                                 &sha1_for_thread,
                                 &cert_path,
                             )
-                            .map(|verified_absent| {
-                                CertRemovalOutcome::Removed { verified_absent }
-                            })
+                            .map(|verified_absent| CertRemovalOutcome::Removed { verified_absent })
                             .map_err(|error| format!("{error:#}"))
                         }
                         Err(error) => Err(format!("无法读取当前根证书，未执行移除：{error:#}")),
