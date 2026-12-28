@@ -537,16 +537,22 @@ mod platform {
 /// Supported backends return an error when their state cannot be read or
 /// parsed. Callers must not substitute `enabled = false` for that error.
 pub fn status() -> Result<SystemProxyStatus> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let _budget = portable::begin_operation_budget();
     platform::status()
 }
 
 /// Point the current user's HTTP and HTTPS proxy at `address` (for example `127.0.0.1:31181`).
 pub fn enable(address: &str, bypass: &[String]) -> Result<()> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let _budget = portable::begin_operation_budget();
     platform::enable(address, bypass)
 }
 
 /// Restore direct access for the current user. Other proxy settings are left untouched.
 pub fn disable() -> Result<()> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let _budget = portable::begin_operation_budget();
     platform::disable()
 }
 
