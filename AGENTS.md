@@ -176,6 +176,7 @@ cargo build --release -p ds-gpui
   配置文件名为 `config.json5`，允许 JSON5 语法，界面保存时写严格 JSON。
 - 默认 `version = 1`、`server.host = "127.0.0.1"`、`server.port = 31181`。
 - 已存在的配置文件解析失败时**不得覆盖原文件**；UI 会尝试备份为 `config.invalid.json5` 并临时使用默认配置。
+- 现有 `config.json5` 的加载与保存前备份读取都必须先确认普通文件并按 `MAX_CONFIG_FILE_BYTES`（8 MiB）有界读取（metadata 预检 + `take(上限+1)` 再校验），超限/非普通文件/非 UTF-8 报错；不得用无界 `read_to_string`/`fs::read` 载入超大配置，失败时不覆盖原文件、不生成半写 `.bak`。
 - 内置默认配置 `resources/default-config.json` 必须是合法 JSON。
 - **不要给 `Config` 结构体整个加 `#[serde(default)]`**：其 `Default` 读取嵌入默认配置，
   serde 缺字段时会递归调用自身导致栈溢出。字段级默认值只能指向简单常量/简单子结构。
