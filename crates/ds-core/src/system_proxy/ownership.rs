@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -27,6 +28,7 @@ const OWNERSHIP_DIR: &str = "system_proxy";
 const OWNERSHIP_FILE: &str = "ownership.json";
 const COMPENSATION_VERSION: u32 = 1;
 const COMPENSATION_FILE: &str = "compensation.json";
+const MAX_SYSTEM_PROXY_STATE_BYTES: usize = 1024 * 1024;
 const COMPENSATION_REASON_MAX_BYTES: usize = 64;
 const COMPENSATION_FIELD_LABEL_MAX_BYTES: usize = 2048;
 /// Maximum byte length accepted for a snapshotted Windows `ProxyServer`.
@@ -175,17 +177,43 @@ pub fn ownership_path(home: &Path) -> PathBuf {
     home.join(OWNERSHIP_DIR).join(OWNERSHIP_FILE)
 }
 
+/// Read a private system-proxy state file without letting an oversized or
+/// non-regular path consume arbitrary memory before JSON validation.
+fn read_bounded_state(path: &Path, label: &str) -> Result<Option<String>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("无法读取{label} {}", path.display()));
+        }
+    };
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("无法读取{label}信息 {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!("{label}不是普通文件: {}", path.display());
+    }
+    if metadata.len() > MAX_SYSTEM_PROXY_STATE_BYTES as u64 {
+        bail!("{label}超过 1 MiB 上限: {}", path.display());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_SYSTEM_PROXY_STATE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("无法读取{label} {}", path.display()))?;
+    if bytes.len() > MAX_SYSTEM_PROXY_STATE_BYTES {
+        bail!("{label}超过 1 MiB 上限: {}", path.display());
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| anyhow::anyhow!("{label}不是有效的 UTF-8 文本: {}", path.display()))?;
+    Ok(Some(text))
+}
+
 /// Read the marker. A missing file means no ownership was recorded; malformed
 /// or unsupported markers are errors and are never silently overwritten here.
 pub fn load_ownership(home: &Path) -> Result<Option<SystemProxyOwnership>> {
     let path = ownership_path(home);
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("无法读取系统代理归属记录 {}", path.display()));
-        }
+    let Some(text) = read_bounded_state(&path, "系统代理归属记录")? else {
+        return Ok(None);
     };
     let record: SystemProxyOwnership = serde_json::from_str(&text)
         .with_context(|| format!("系统代理归属记录格式无效 {}", path.display()))?;
@@ -247,13 +275,8 @@ pub fn compensation_path(home: &Path) -> PathBuf {
 
 fn load_compensation(home: &Path) -> Result<Option<SystemProxyCompensation>> {
     let path = compensation_path(home);
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("无法读取系统代理补偿记录 {}", path.display()));
-        }
+    let Some(text) = read_bounded_state(&path, "系统代理补偿记录")? else {
+        return Ok(None);
     };
     let record: SystemProxyCompensation = serde_json::from_str(&text)
         .with_context(|| format!("系统代理补偿记录格式无效 {}", path.display()))?;
@@ -831,6 +854,33 @@ mod tests {
         assert!(load_ownership(&home).is_err());
         assert!(path.exists());
         let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn oversized_or_non_utf8_ownership_and_compensation_records_are_rejected() {
+        let home = temp_home();
+        let directory = ownership_path(&home).parent().unwrap().to_path_buf();
+        fs::create_dir_all(&directory).unwrap();
+        let ownership = ownership_path(&home);
+        fs::write(&ownership, vec![b' '; MAX_SYSTEM_PROXY_STATE_BYTES + 1]).unwrap();
+        let error = format!("{:#}", load_ownership(&home).unwrap_err());
+        assert!(error.contains("1 MiB"), "{error}");
+        assert!(ownership.exists());
+
+        let compensation = compensation_path(&home);
+        fs::write(&compensation, vec![b' '; MAX_SYSTEM_PROXY_STATE_BYTES + 1]).unwrap();
+        let error = format!("{:#}", load_compensation(&home).unwrap_err());
+        assert!(error.contains("1 MiB"), "{error}");
+        assert!(compensation.exists());
+
+        fs::write(&ownership, [0xff, 0xfe]).unwrap();
+        let error = format!("{:#}", load_ownership(&home).unwrap_err());
+        assert!(error.contains("UTF-8"), "{error}");
+
+        fs::remove_file(&ownership).unwrap();
+        fs::create_dir(&ownership).unwrap();
+        assert!(load_ownership(&home).is_err());
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
