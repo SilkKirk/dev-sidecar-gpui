@@ -621,7 +621,10 @@ impl DevSidecarApp {
             }
         };
         if !toolchain_recovery_errors.is_empty() {
-            notice = Some(toolchain_recovery_notice(notice, &toolchain_recovery_errors));
+            notice = Some(toolchain_recovery_notice(
+                notice,
+                &toolchain_recovery_errors,
+            ));
         }
         let diagnostics_slot: Arc<Mutex<Option<DiagnosticReport>>> = Arc::new(Mutex::new(None));
         let dns_probe_slot: DnsProbeSlot = Arc::new(Mutex::new(None));
@@ -1109,9 +1112,7 @@ impl DevSidecarApp {
     /// restore or another toolchain action is in progress.
     fn begin_toolchain_action(&mut self, cx: &mut Context<Self>) -> Option<u64> {
         if self.toolchain_loading {
-            self.notice = Some(Notice::info(
-                "正在后台检查开发工具配置，请稍候再操作",
-            ));
+            self.notice = Some(Notice::info("正在后台检查开发工具配置，请稍候再操作"));
             cx.notify();
             return None;
         }
@@ -8178,7 +8179,11 @@ mod tests {
         let merged = toolchain_recovery_notice(Some(Notice::error("既有错误")), &errors);
         assert_eq!(merged.kind, NoticeKind::Error);
         assert!(merged.text.starts_with("既有错误；"), "{}", merged.text);
-        assert!(merged.text.contains("检测到未完成的工具配置事务且无法自动恢复"));
+        assert!(
+            merged
+                .text
+                .contains("检测到未完成的工具配置事务且无法自动恢复")
+        );
         assert!(merged.text.contains("npm：事务记录损坏"));
 
         let replaced = toolchain_recovery_notice(Some(Notice::ok("既有成功")), &errors);
