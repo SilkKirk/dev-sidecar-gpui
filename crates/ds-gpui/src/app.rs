@@ -19,13 +19,13 @@ use ds_core::{
     RuleAuditKind, RuleBundleMode, RuleBundlePreview, RuleSet, RunningProxy, ShellFlavor, Stats,
     StatsSnapshot, TargetProbeReport, Tool, ToolchainManager, ToolchainState, ToolchainStatus,
     apply_autostart, apply_decision, apply_plan, autostart_registry, autostart_supported,
-    block_after_failure,
-    blocked_message, command_line, convert_rule_text, default_home, evaluate_recovery,
-    export_config_backup, export_rule_bundle, generate_pac_preview_with_extra_patterns,
-    package_source_environment_snippet, package_source_presets, parse_config_backup,
-    parse_pac_domain_import, parse_rule_bundle, plan_autostart, plan_from_finding,
-    plan_rule_bundle_apply, preview_config_backup, preview_rule_bundle, rule_templates,
-    run_github_diagnostics_blocking, run_routing_probes_blocking, system_proxy, undo_plan,
+    block_after_failure, blocked_message, command_line, convert_rule_text, default_home,
+    evaluate_recovery, export_config_backup, export_rule_bundle,
+    generate_pac_preview_with_extra_patterns, package_source_environment_snippet,
+    package_source_presets, parse_config_backup, parse_pac_domain_import, parse_rule_bundle,
+    plan_autostart, plan_from_finding, plan_rule_bundle_apply, preview_config_backup,
+    preview_rule_bundle, rule_templates, run_github_diagnostics_blocking,
+    run_routing_probes_blocking, system_proxy, undo_plan,
 };
 #[cfg(windows)]
 use ds_core::{
@@ -7295,8 +7295,7 @@ fn read_pac_import_file(path: &Path) -> std::result::Result<String, String> {
 }
 
 fn read_rule_import_file(path: &Path) -> std::result::Result<String, String> {
-    let file =
-        std::fs::File::open(path).map_err(|_| "无法打开所选规则文件".to_string())?;
+    let file = std::fs::File::open(path).map_err(|_| "无法打开所选规则文件".to_string())?;
     let metadata = file
         .metadata()
         .map_err(|_| "无法读取所选规则文件信息".to_string())?;
