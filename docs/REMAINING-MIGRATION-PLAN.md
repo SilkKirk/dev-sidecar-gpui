@@ -42,6 +42,8 @@
 
 > **W03/W09 配置读取有界上限（2026-12-28）**：PR #117（run `52227705934` Windows `ds-core` 331 / `ds-gpui` 15、Ubuntu portable core 333 passed，新增 1 项 core 测试）新增 `MAX_CONFIG_FILE_BYTES`（8 MiB）与 `read_config_file_bounded`：`config.json5` 加载与保存前备份读取先确认普通文件并按 8 MiB 有界读取；超限/非普通文件/非 UTF-8 拒绝且不覆盖原文件、不生成新 `.bak`。未做真实磁盘满/只读挂载实机。
 
+> **W03/W04 归属与补偿记录有界读取（2026-12-28）**：PR #118（run `52231131055` Windows `ds-core` 332 / `ds-gpui` 15、Ubuntu portable core 334 passed，新增 1 项 core 测试）新增 `MAX_SYSTEM_PROXY_STATE_BYTES`（1 MiB）与 `read_bounded_state`：`ownership.json`/`compensation.json` 加载要求普通文件并按 1 MiB 有界读取；超限/非普通/非 UTF-8 报错且保留证据，不改变字段校验、原子写入或补偿语义。
+
 ## 1. 结论与执行顺序
 
 1. **项目不是“主要功能还没写”。** `v0.7.1` 已累积发布 `v0.7.0` 之后合并的可靠性修复：系统代理归属与 Windows/GNOME 原值恢复、状态读取失败可见与未知值失败关闭、证书安装核验和 Windows 当前用户 Root 移除、配置备份/规则包应用、连接与请求速率上限、流式传输总时限、日志轮转与健康告警、跨进程日志文件锁、工具链跨进程锁/私有快照/崩溃事务等。不能重新计作待迁移，也不能直接拿旧版 `v0.7.0` 的二进制验证这些修复；仍应按本文保留可选隧道期限默认关闭与真实长连接待实机验证、统一剩余总预算、macOS 逐服务原值恢复的实机验证、CA 真实断电/系统 store 原子性边界与真实实机项等边界。
@@ -110,7 +112,7 @@
   - CA 生成先写新证书/私钥并自校验，再提交；reset 未成功前保留旧对，避免毁掉已信任的根。进程中断恢复进一步由 PR #84 的私有 `ca/root-ca-pair.intent.json` 补齐：下次 `ensure`/`reset` 校验并前向补齐或拒绝覆盖外部变化，同步失败仍回滚旧对。
   - 配置保存补唯一临时名、保存互斥与父目录持久化；保留 `.bak` 和旧备份校验兼容。
 - **验收：** 在临时写入、同步、替换各点注入失败，文件始终是完整旧版或完整新版，归属记录绝不消失；Unix 权限测试、Windows ACL 构造测试不触碰真实用户目录；CA 重置失败后旧证书/私钥仍能加载。不得输出私钥或原始快照到日志。
-- **实施状态（2026-12-28）：** `config.json5` 加载与保存前备份读取已由 PR #117 增加普通文件校验与 8 MiB 有界上限（`MAX_CONFIG_FILE_BYTES`/`read_config_file_bounded`），超限/非 UTF-8/非普通文件报错且不覆盖原文件、不生成新 `.bak`；其余本机状态写入边界不变。
+- **实施状态（2026-12-28）：** `config.json5` 加载与保存前备份读取已由 PR #117 增加普通文件校验与 8 MiB 有界上限（`MAX_CONFIG_FILE_BYTES`/`read_config_file_bounded`），超限/非 UTF-8/非普通文件报错且不覆盖原文件、不生成新 `.bak`。PR #118 进一步为 `system_proxy/ownership.json` 与 `compensation.json` 加载加入普通文件 + 1 MiB 有界读取（`read_bounded_state`），超限/非普通/非 UTF-8 报错且保留证据；其余本机状态写入边界不变。
 
 ## 5. P1：可靠性收口后再扩展功能
 
