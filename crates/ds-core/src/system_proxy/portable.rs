@@ -1542,14 +1542,14 @@ mod tests {
             calls[2],
             call(
                 "networksetup",
-                &["-setwebproxy", "Wi-Fi", "proxy.corp", "8080"]
+                &["-setproxybypassdomains", "USB LAN", "Empty"]
             )
         );
         assert_eq!(
             calls[3],
             call(
                 "networksetup",
-                &["-setproxybypassdomains", "USB LAN", "Empty"]
+                &["-setwebproxy", "Wi-Fi", "proxy.corp", "8080"]
             )
         );
         assert_eq!(

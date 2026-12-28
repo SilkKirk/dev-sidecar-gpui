@@ -332,7 +332,7 @@ mod platform {
         let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
             .create_subkey(INTERNET_SETTINGS)
             .context("无法打开当前用户的 Internet Settings 注册表项")?;
-        windows_enable_fields(
+        super::windows_enable_fields(
             address,
             &bypass,
             |name, value| {
@@ -390,7 +390,7 @@ mod platform {
         let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
             .create_subkey(INTERNET_SETTINGS)
             .context("无法打开当前用户的 Internet Settings 注册表项以恢复原配置")?;
-        windows_restore_fields(
+        super::windows_restore_fields(
             original,
             |name, value| {
                 key.set_value(name, &value.to_string())
