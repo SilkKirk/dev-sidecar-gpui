@@ -37,8 +37,8 @@ pub use certutil::{
     install_certutil_root, prepare_certutil_removal, remove_certutil_root, verify_certutil_install,
 };
 pub use config::{
-    CONFIG_VERSION, Config, ConfigStore, DnsRoutingConfig, LoggingConfig, MAX_CONFIG_RULES,
-    ServerConfig, SystemProxyConfig, default_home,
+    CONFIG_VERSION, Config, ConfigStore, DnsRoutingConfig, LoggingConfig, MAX_CONFIG_FILE_BYTES,
+    MAX_CONFIG_RULES, ServerConfig, SystemProxyConfig, default_home,
 };
 pub use config_backup::{
     CONFIG_BACKUP_FORMAT, CONFIG_BACKUP_MAX_BYTES, CONFIG_BACKUP_VERSION, ConfigBackupPreview,
