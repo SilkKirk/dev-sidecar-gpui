@@ -1137,9 +1137,10 @@ impl DevSidecarApp {
         match outcome {
             Ok(proxy) => {
                 let addr = proxy.local_addr();
+                let addr_text = addr.to_string();
                 self.running = Some(proxy);
                 if !exit_requested {
-                    self.notice = Some(proxy_start_notice(Ok(addr.as_str())));
+                    self.notice = Some(proxy_start_notice(Ok(addr_text.as_str())));
                     if self.config.system_proxy.auto_enable {
                         self.spawn_system_proxy_enable(cx, true);
                     }
@@ -1149,7 +1150,7 @@ impl DevSidecarApp {
                     return;
                 }
                 self.notice = Some(Notice::info(format!(
-                    "代理已启动（{addr}），正在继续退出流程"
+                    "代理已启动（{addr_text}），正在继续退出流程"
                 )));
             }
             Err(error) => {
