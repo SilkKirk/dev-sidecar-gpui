@@ -72,6 +72,9 @@ struct RestoreReport {
 
 type RestoreSlot = Arc<Mutex<Option<(RestoreTrigger, RestoreReport)>>>;
 
+/// Outcome of starting the local proxy on a worker thread.
+type ProxyStartSlot = Arc<Mutex<Option<std::result::Result<RunningProxy, String>>>>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConfigOrigin {
     ExistingFile,
@@ -440,6 +443,9 @@ pub struct DevSidecarApp {
     config_origin: ConfigOrigin,
     page: Page,
     running: Option<RunningProxy>,
+    proxy_start_slot: ProxyStartSlot,
+    /// The local proxy is being started on a worker thread.
+    proxy_starting: bool,
     stats: Arc<Stats>,
     snapshot: StatsSnapshot,
     notice: Option<Notice>,
@@ -535,6 +541,7 @@ impl DevSidecarApp {
             config.logs,
         ));
         let snapshot = stats.snapshot();
+        let proxy_start_slot: ProxyStartSlot = Arc::new(Mutex::new(None));
         // CA material preparation (intent recovery, lock wait, read or
         // generation and private writes) runs on a worker thread so window
         // creation does not wait for disk/crypto work.
@@ -643,6 +650,7 @@ impl DevSidecarApp {
         let system_proxy_for_tick = system_proxy_slot.clone();
         let restore_for_tick = restore_slot.clone();
         let toolchain_for_tick = toolchain_slot.clone();
+        let proxy_start_for_tick = proxy_start_slot.clone();
         let dns_router_for_tick = dns_router.clone();
         cx.spawn(async move |this, cx| {
             loop {
@@ -686,6 +694,10 @@ impl DevSidecarApp {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .drain(..)
                     .collect::<Vec<_>>();
+                let finished_proxy_start = proxy_start_for_tick
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
                 if this
                     .update(cx, |this, cx| {
                         this.snapshot = snapshot;
@@ -780,6 +792,9 @@ impl DevSidecarApp {
                         if let Some((trigger, report)) = finished_restore {
                             this.handle_restore_completion(trigger, report, cx);
                         }
+                        if let Some(outcome) = finished_proxy_start {
+                            this.handle_proxy_start_completion(outcome, cx);
+                        }
                         for completion in finished_toolchain {
                             this.handle_toolchain_completion(completion);
                         }
@@ -803,6 +818,8 @@ impl DevSidecarApp {
             config_origin,
             page: Page::Overview,
             running: None,
+            proxy_start_slot,
+            proxy_starting: false,
             stats,
             snapshot,
             notice,
@@ -988,6 +1005,14 @@ impl DevSidecarApp {
             cx.notify();
             return false;
         }
+        if self.proxy_starting {
+            // Wait for the in-flight start so exit can decide whether owned
+            // state needs restoring; the completion handler continues it.
+            self.exit_requested = true;
+            self.guard_context = GuardContext::Exit;
+            cx.notify();
+            return false;
+        }
         if self.restore_in_progress.is_some() {
             self.exit_requested = true;
             self.guard_context = GuardContext::Exit;
@@ -1062,28 +1087,94 @@ impl DevSidecarApp {
             cx.notify();
             return;
         }
+        if self.proxy_starting {
+            self.notice = Some(Notice::info("正在后台启动代理，请稍候查看结果"));
+            cx.notify();
+            return;
+        }
         if self.running.is_some() {
             return;
         }
-        match RunningProxy::start_with_router(
-            &self.config,
-            &self.home,
-            self.stats.clone(),
-            self.dns_router.clone(),
-        ) {
+        // Binding the listener, loading or creating the CA (which may wait on
+        // the CA operation lock) and creating the Tokio runtime run on a
+        // worker thread; the UI tick applies the outcome.
+        *self
+            .proxy_start_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        let config = self.config.clone();
+        let home = self.home.clone();
+        let stats = self.stats.clone();
+        let dns_router = self.dns_router.clone();
+        let slot = self.proxy_start_slot.clone();
+        let spawned = std::thread::Builder::new()
+            .name("ds-proxy-start".to_string())
+            .spawn(move || {
+                let result = RunningProxy::start_with_router(&config, &home, stats, dns_router)
+                    .map_err(|error| format!("{error:#}"));
+                let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                *slot = Some(result);
+            });
+        match spawned {
+            Ok(_) => {
+                self.proxy_starting = true;
+                self.notice = Some(Notice::info("正在后台启动本地代理…"));
+            }
+            Err(error) => {
+                self.notice = Some(Notice::error(format!("无法启动代理后台任务：{error}")));
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_proxy_start_completion(
+        &mut self,
+        outcome: std::result::Result<RunningProxy, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.proxy_starting = false;
+        let exit_requested = self.exit_requested;
+        match outcome {
             Ok(proxy) => {
                 let addr = proxy.local_addr();
                 self.running = Some(proxy);
-                self.notice = Some(Notice::ok(format!("代理已启动，监听 {addr}")));
-                if self.config.system_proxy.auto_enable {
-                    self.spawn_system_proxy_enable(cx, true);
+                if !exit_requested {
+                    self.notice = Some(proxy_start_notice(Ok(addr.as_str())));
+                    if self.config.system_proxy.auto_enable {
+                        self.spawn_system_proxy_enable(cx, true);
+                    }
+                    self.request_system_status_refresh();
+                    self.snapshot = self.stats.snapshot();
+                    cx.notify();
+                    return;
                 }
-                self.request_system_status_refresh();
-                self.snapshot = self.stats.snapshot();
+                self.notice = Some(Notice::info(format!(
+                    "代理已启动（{addr}），正在继续退出流程"
+                )));
             }
             Err(error) => {
-                self.notice = Some(Notice::error(format!("启动失败：{error:#}")));
+                self.notice = Some(proxy_start_notice(Err(error.as_str())));
+                if !exit_requested {
+                    cx.notify();
+                    return;
+                }
             }
+        }
+        // A window close was requested while the proxy was starting; continue
+        // it now that the start outcome is known.
+        self.exit_requested = false;
+        if self.restore_in_progress.is_some() {
+            self.exit_requested = true;
+            cx.notify();
+            return;
+        }
+        let system_owned = self.system_proxy_owned.load(Ordering::SeqCst);
+        let toolchain_owned = toolchain_owns_proxy(&self.toolchain.inspect_all());
+        if system_owned || toolchain_owned {
+            self.guard_context = GuardContext::Exit;
+            self.start_restore(RestoreTrigger::Exit, cx);
+        } else {
+            cx.quit();
         }
         cx.notify();
     }
@@ -1091,6 +1182,11 @@ impl DevSidecarApp {
     fn stop_proxy(&mut self, cx: &mut Context<Self>) {
         if self.system_proxy_loading {
             self.notice = Some(Notice::info("正在后台读取系统代理状态，请稍候再停止代理"));
+            cx.notify();
+            return;
+        }
+        if self.proxy_starting {
+            self.notice = Some(Notice::info("正在后台启动代理，请稍候再停止代理"));
             cx.notify();
             return;
         }
@@ -2851,6 +2947,13 @@ impl DevSidecarApp {
             cx.notify();
             return;
         }
+        if self.proxy_starting {
+            self.notice = Some(Notice::info(
+                "正在后台启动代理，请稍候再重新生成根证书",
+            ));
+            cx.notify();
+            return;
+        }
         if self.cert_install_running
             || self.cert_removal_running
             || self.pending_cert_removal.is_some()
@@ -3381,6 +3484,8 @@ impl DevSidecarApp {
                     .child(pill(
                         if running {
                             "● 代理运行中"
+                        } else if self.proxy_starting {
+                            "◌ 正在启动代理"
                         } else {
                             "○ 代理未启动"
                         },
@@ -3391,6 +3496,8 @@ impl DevSidecarApp {
                         button(
                             if running {
                                 "停止代理"
+                            } else if self.proxy_starting {
+                                "正在启动…"
                             } else {
                                 "启动代理"
                             },
@@ -3494,7 +3601,13 @@ impl DevSidecarApp {
                                 .mt_2()
                                 .child(
                                     button(
-                                        if running { "停止代理" } else { "启动代理" },
+                                        if running {
+                                            "停止代理"
+                                        } else if self.proxy_starting {
+                                            "正在启动…"
+                                        } else {
+                                            "启动代理"
+                                        },
                                         switch_kind,
                                     )
                                     .id("overview-toggle-proxy")
@@ -7131,6 +7244,13 @@ fn toolchain_owns_proxy(statuses: &[ToolchainStatus]) -> bool {
     })
 }
 
+fn proxy_start_notice(result: std::result::Result<&str, &str>) -> Notice {
+    match result {
+        Ok(addr) => Notice::ok(format!("代理已启动，监听 {addr}")),
+        Err(error) => Notice::error(format!("启动失败：{error}")),
+    }
+}
+
 fn collect_toolchain_recovery_errors(toolchain: &ToolchainManager) -> Vec<String> {
     toolchain
         .recover_pending_all()
@@ -8194,5 +8314,18 @@ mod tests {
         let fresh = toolchain_recovery_notice(None, &errors);
         assert_eq!(fresh.kind, NoticeKind::Error);
         assert!(fresh.text.contains("npm：事务记录损坏"));
+    }
+
+    #[test]
+    fn proxy_start_notice_reports_success_and_failure_without_claiming_start() {
+        let ok = proxy_start_notice(Ok("127.0.0.1:31181"));
+        assert_eq!(ok.kind, NoticeKind::Ok);
+        assert!(ok.text.contains("代理已启动，监听 127.0.0.1:31181"));
+
+        let failed = proxy_start_notice(Err("无法监听 127.0.0.1:31181"));
+        assert_eq!(failed.kind, NoticeKind::Error);
+        assert!(failed.text.contains("启动失败"));
+        assert!(failed.text.contains("无法监听"));
+        assert!(!failed.text.contains("代理已启动"));
     }
 }
