@@ -59,6 +59,7 @@ impl OperationBudget {
     }
 
     fn remaining(&self) -> Result<Duration> {
+        super::ensure_operation_not_cancelled()?;
         let remaining = self
             .deadline
             .checked_duration_since(Instant::now())
@@ -1788,6 +1789,52 @@ mod tests {
         assert!(error.contains("总时限"), "{error}");
         assert!(proxy.runner.calls().is_empty());
         assert!(proxy.runner.timeouts().is_empty());
+    }
+
+    #[test]
+    fn cancelled_operation_blocks_commands_before_start() {
+        let runner = FakeRunner::with(vec![ok("'manual'\n")]);
+        let proxy = gnome::GnomeProxy::with_remaining_budget(runner, Duration::from_secs(5));
+        let control = super::super::SystemProxyOperationControl::new();
+        let guard = super::super::begin_operation_control(&control);
+        control.cancel();
+        let error = format!("{:#}", proxy.read_status().unwrap_err());
+        assert!(error.contains("已取消"), "{error}");
+        assert!(proxy.runner.calls().is_empty());
+        assert!(proxy.runner.timeouts().is_empty());
+        drop(guard);
+        assert!(OperationBudget::starting_now().remaining().is_ok());
+    }
+
+    #[test]
+    fn cancellation_between_commands_stops_the_next_write_but_preserves_command_errors() {
+        use crate::system_proxy::{
+            OperationCancelled, SystemProxyOperationControl, begin_operation_control,
+        };
+        struct CancelOnFirstCall {
+            control: SystemProxyOperationControl,
+            fail: bool,
+        }
+        impl CommandRunner for CancelOnFirstCall {
+            fn run(&self, _: &str, args: &[&str], _: Duration) -> Result<CommandOutput> {
+                assert_eq!(args[2], "host");
+                assert!(!self.control.is_cancelled(), "unexpected second command");
+                self.control.cancel();
+                Ok(if self.fail {
+                    fail("拒绝访问")
+                } else {
+                    ok("")
+                })
+            }
+        }
+        for fail in [false, true] {
+            let control = SystemProxyOperationControl::new();
+            let _guard = begin_operation_control(&control);
+            let proxy = gnome::GnomeProxy::new(CancelOnFirstCall { control, fail });
+            let error = proxy.enable("127.0.0.1:31181", &[]).unwrap_err();
+            assert_eq!(error.is::<OperationCancelled>(), !fail);
+            assert_eq!(format!("{error:#}").contains("拒绝访问"), fail);
+        }
     }
 
     #[test]
