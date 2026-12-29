@@ -361,8 +361,7 @@ impl ToolchainUi {
 #[derive(Debug, Default)]
 struct SystemProxyUi {
     next_action_id: u64,
-    active_action: Option<u64>,
-    active_cancel: Option<system_proxy::SystemProxyOperationControl>,
+    active_action: Option<(u64, system_proxy::SystemProxyOperationControl)>,
     latest_status_seq: u64,
 }
 
@@ -376,36 +375,26 @@ impl SystemProxyUi {
             return None;
         }
         self.next_action_id = self.next_action_id.wrapping_add(1);
-        self.active_action = Some(self.next_action_id);
         let control = system_proxy::SystemProxyOperationControl::new();
-        self.active_cancel = Some(control.clone());
+        self.active_action = Some((self.next_action_id, control.clone()));
         Some((self.next_action_id, control))
     }
 
     fn abort_action(&mut self, id: u64) {
-        if self.active_action == Some(id) {
-            self.active_action = None;
-            self.active_cancel = None;
-        }
+        self.finish_action(id);
     }
 
     /// Returns `true` only for the currently active action; results for an
     /// unknown or already-finished id are stale and must be ignored.
     fn finish_action(&mut self, id: u64) -> bool {
-        if self.active_action == Some(id) {
-            self.active_action = None;
-            self.active_cancel = None;
-            true
-        } else {
-            false
-        }
+        self.active_action.take_if(|(active, _)| *active == id).is_some()
     }
 
     /// Ask the active action's worker to stop before its next command or
     /// registry field write. Returns false when no action is running.
-    fn request_cancel(&mut self) -> bool {
-        match &self.active_cancel {
-            Some(control) => {
+    fn request_cancel(&self) -> bool {
+        match &self.active_action {
+            Some((_, control)) => {
                 control.cancel();
                 true
             }
@@ -1870,7 +1859,7 @@ impl DevSidecarApp {
     fn cancel_system_proxy_action(&mut self, cx: &mut Context<Self>) {
         if self.system_proxy_ui.request_cancel() {
             self.notice = Some(Notice::info(
-                "已请求取消系统代理操作：当前命令或注册表字段完成后停止后续步骤；启用失败后的补偿仍会尝试回滚已写入内容，请等待结果后在系统与设置页确认状态",
+                "已请求取消。当前步骤不会被打断，若操作已完成则以实际结果为准。请等待状态刷新。",
             ));
         } else {
             self.notice = Some(Notice::info("当前没有正在进行的系统代理操作"));
@@ -1908,10 +1897,11 @@ impl DevSidecarApp {
                 let result = {
                     let _cancel_scope = system_proxy::begin_operation_control(&control);
                     system_proxy::enable_owned(&home, &address, &bypass)
-                        .map_err(|error| format!("{error:#}"))
                 };
-                let cancelled = control.is_cancelled();
-                let ownership_present = !matches!(system_proxy::load_ownership(&home), Ok(None));
+                let cancelled = result.as_ref().is_err_and(|e| e.is::<system_proxy::OperationCancelled>());
+                let result = result.map_err(|error| format!("{error:#}"));
+                let ownership_present = !matches!(system_proxy::load_ownership(&home), Ok(None))
+                    || system_proxy::compensation_path(&home).try_exists().unwrap_or(true);
                 let mut queue = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 queue.push(SystemProxyCompletion::Action {
                     id,
@@ -1963,9 +1953,10 @@ impl DevSidecarApp {
             .spawn(move || {
                 let result = {
                     let _cancel_scope = system_proxy::begin_operation_control(&control);
-                    system_proxy::disable_owned(&home).map_err(|error| format!("{error:#}"))
+                    system_proxy::disable_owned(&home)
                 };
-                let cancelled = control.is_cancelled();
+                let cancelled = result.as_ref().is_err_and(|e| e.is::<system_proxy::OperationCancelled>());
+                let result = result.map_err(|error| format!("{error:#}"));
                 let mut queue = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 queue.push(SystemProxyCompletion::Action {
                     id,
@@ -2032,9 +2023,9 @@ impl DevSidecarApp {
                         ownership_present,
                         cancelled,
                     } => {
-                        if result.is_ok() || ownership_present {
-                            self.system_proxy_owned.store(true, Ordering::SeqCst);
-                        }
+                        // Re-applying may have rolled back an earlier enable.
+                        // Do not disable the user's restored proxy again at exit.
+                        self.system_proxy_owned.store(result.is_ok() || ownership_present, Ordering::SeqCst);
                         self.notice = Some(system_proxy_enable_notice(
                             &address,
                             launched_by_start,
@@ -7325,7 +7316,7 @@ fn system_proxy_disable_notice(
     cancelled: bool,
 ) -> Notice {
     match result {
-        Ok(()) => Notice::ok("已关闭当前用户的系统代理"),
+        Ok(()) => Notice::ok("系统代理恢复操作已完成，请以刷新后的状态为准"),
         Err(error) if cancelled => Notice::warning(format!(
             "恢复系统代理已取消：{error}；已写入的部分设置可能尚未还原，请在系统与设置页检查或重试"
         )),
@@ -8487,7 +8478,8 @@ mod tests {
 
         let disabled = system_proxy_disable_notice(&Ok(()), false);
         assert_eq!(disabled.kind, NoticeKind::Ok);
-        assert!(disabled.text.contains("已关闭当前用户的系统代理"));
+        assert!(disabled.text.contains("恢复操作已完成"));
+        assert!(!disabled.text.contains("已关闭"));
 
         let disable_cancelled =
             system_proxy_disable_notice(&Err("系统代理操作已取消".into()), true);

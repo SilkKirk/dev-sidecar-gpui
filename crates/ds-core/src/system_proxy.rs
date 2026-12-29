@@ -7,8 +7,10 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
+    marker::PhantomData,
     net::{Ipv4Addr, Ipv6Addr},
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -49,66 +51,58 @@ impl SystemProxyOperationControl {
 
 thread_local! {
     static OPERATION_CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
-    static OPERATION_CANCEL_SUPPRESSED: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Scoped binding of one cancellation control to the current worker thread.
 /// Dropping restores the previously bound control.
+#[must_use]
 pub struct SystemProxyOperationGuard {
     previous: Option<Arc<AtomicBool>>,
+    // A thread-local binding must be restored on the thread that installed it.
+    _thread_bound: PhantomData<Rc<()>>,
 }
 
 impl Drop for SystemProxyOperationGuard {
     fn drop(&mut self) {
-        OPERATION_CANCEL.with(|slot| {
-            *slot.borrow_mut() = self.previous.take();
-        });
+        let _ = OPERATION_CANCEL.replace(self.previous.take());
     }
 }
 
 pub fn begin_operation_control(control: &SystemProxyOperationControl) -> SystemProxyOperationGuard {
-    let previous =
-        OPERATION_CANCEL.with(|slot| slot.borrow_mut().replace(Arc::clone(&control.cancelled)));
-    SystemProxyOperationGuard { previous }
+    bind_operation_control(Some(Arc::clone(&control.cancelled)))
 }
 
-fn operation_cancelled() -> bool {
-    if OPERATION_CANCEL_SUPPRESSED.with(|depth| depth.get()) > 0 {
-        return false;
+fn bind_operation_control(control: Option<Arc<AtomicBool>>) -> SystemProxyOperationGuard {
+    SystemProxyOperationGuard {
+        previous: OPERATION_CANCEL.replace(control),
+        _thread_bound: PhantomData,
     }
-    OPERATION_CANCEL.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::SeqCst))
-    })
 }
+
+/// An actual cancellation checkpoint, not just a request racing with an I/O error.
+#[derive(Debug)]
+pub struct OperationCancelled;
+
+impl std::fmt::Display for OperationCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("系统代理操作已取消，已停止执行后续步骤")
+    }
+}
+
+impl std::error::Error for OperationCancelled {}
 
 fn ensure_operation_not_cancelled() -> Result<()> {
-    if operation_cancelled() {
-        bail!("系统代理操作已取消，已停止执行后续步骤");
+    if OPERATION_CANCEL.with_borrow(|control| {
+        control.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }) {
+        bail!(OperationCancelled);
     }
     Ok(())
 }
 
-/// Limit cancellation during failure compensation so a cancelled enable can
-/// still roll back the fields it already wrote.
-pub(crate) struct OperationCancelSuppression;
-
-impl OperationCancelSuppression {
-    fn new() -> Self {
-        OPERATION_CANCEL_SUPPRESSED.with(|depth| depth.set(depth.get().saturating_add(1)));
-        Self
-    }
-}
-
-impl Drop for OperationCancelSuppression {
-    fn drop(&mut self) {
-        OPERATION_CANCEL_SUPPRESSED.with(|depth| depth.set(depth.get().saturating_sub(1)));
-    }
-}
-
-pub(crate) fn suppress_operation_cancel() -> OperationCancelSuppression {
-    OperationCancelSuppression::new()
+/// A cancelled enable must still be allowed to roll back its own writes.
+fn suppress_operation_cancel() -> SystemProxyOperationGuard {
+    bind_operation_control(None)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -513,6 +507,7 @@ mod platform {
         let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
             .create_subkey(INTERNET_SETTINGS)
             .context("无法打开当前用户的 Internet Settings 注册表项")?;
+        super::ensure_operation_not_cancelled()?;
         key.set_value("ProxyEnable", &0u32)
             .context("无法关闭系统代理")?;
         notify_change();
@@ -698,6 +693,7 @@ pub fn enable(address: &str, bypass: &[String]) -> Result<()> {
 
 /// Restore direct access for the current user. Other proxy settings are left untouched.
 pub fn disable() -> Result<()> {
+    ensure_operation_not_cancelled()?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let _budget = portable::begin_operation_budget();
     platform::disable()

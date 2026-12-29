@@ -265,7 +265,7 @@ pub struct SystemProxyCompensation {
     /// Managed field labels currently verified equal to the original snapshot.
     #[serde(default)]
     pub restored_fields: Vec<String>,
-    /// Stable category that started compensation (`enable_failed`).
+    /// Stable category that started compensation (`enable_failed` or `restore_cancelled`).
     pub reason: String,
 }
 
@@ -553,6 +553,7 @@ fn recoverable_ownership_with(
 /// marker is removed only when the live state no longer matches our endpoint;
 /// a partially written exact endpoint stays recoverable.
 pub fn enable_owned(home: &Path, address: &str, bypass: &[String]) -> Result<()> {
+    super::ensure_operation_not_cancelled()?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let _budget = super::portable::begin_operation_budget();
     recover_compensation(home).context("处理未完成的系统代理补偿记录失败，未修改系统代理")?;
@@ -695,6 +696,8 @@ fn enable_with_applied_backend(
     status_fn: impl Fn() -> Result<SystemProxyStatus>,
 ) -> Result<()> {
     let record = SystemProxyOwnership::with_observation(address, original, applied)?;
+    // Don't replace a previous marker or start rollback if cancelled during capture.
+    super::ensure_operation_not_cancelled()?;
     save_record(home, &record).context("无法写入系统代理归属记录，未修改系统代理")?;
     match enable_fn(address, bypass) {
         Ok(()) => Ok(()),
@@ -710,9 +713,10 @@ fn enable_with_applied_backend(
                         let _ = clear_ownership(home);
                         Err(error).context("设置系统代理失败；已恢复原配置")
                     }
-                    Err(compensation_error) => Err(error).context(format!(
-                        "设置系统代理失败，且恢复原配置未完成：{compensation_error:#}"
-                    )),
+                    // A failed rollback needs attention even if cancellation
+                    // triggered it. Keep the rollback error as the typed cause.
+                    Err(compensation_error) => Err(compensation_error)
+                        .context(format!("设置系统代理失败（{error:#}），且恢复原配置未完成")),
                 };
             }
             let current = match status_fn() {
@@ -767,6 +771,7 @@ fn compensate_after_enable_failure(
 /// Disable the proxy and only then remove the marker. A failed disable keeps
 /// the marker so startup/retry can still find the leftover setting.
 pub fn disable_owned(home: &Path) -> Result<()> {
+    super::ensure_operation_not_cancelled()?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let _budget = super::portable::begin_operation_budget();
     if recover_compensation(home).context("处理未完成的系统代理补偿记录失败")? {
@@ -781,6 +786,7 @@ fn disable_with_backend(
     restore_fn: impl FnOnce(&OriginalSystemProxy) -> Result<()>,
     status_fn: impl FnOnce() -> Result<SystemProxyStatus>,
 ) -> Result<()> {
+    super::ensure_operation_not_cancelled()?;
     let Some(record) = load_ownership(home)? else {
         disable_fn().context("关闭系统代理失败")?;
         return clear_ownership(home).context("系统代理已关闭，但清理归属记录失败");
@@ -794,7 +800,28 @@ fn disable_with_backend(
                 record.endpoint
             );
         }
-        restore_fn(original).context("恢复系统代理原配置失败")?;
+        super::ensure_operation_not_cancelled()?;
+        if let Err(error) = restore_fn(original) {
+            // After the first restored field, an exact ownership check may no
+            // longer match. Retry through the existing per-field conflict guard
+            // rather than weakening that check or treating external edits as ours.
+            if error.is::<super::OperationCancelled>()
+                && let (Some(applied), Some(_)) = (record.applied, current.observed)
+            {
+                let pending = SystemProxyCompensation {
+                    version: COMPENSATION_VERSION,
+                    endpoint: record.endpoint,
+                    original: original.clone(),
+                    applied,
+                    restored_fields: Vec::new(),
+                    reason: "restore_cancelled".into(),
+                };
+                save_compensation(home, &pending)
+                    .context("恢复已取消，但无法保存补偿记录；归属记录已保留，请手动检查系统代理")?;
+                return Err(error).context("已保留补偿记录，重试时将逐字段核对");
+            }
+            return Err(error).context("恢复系统代理原配置失败");
+        }
         clear_ownership(home).context("已恢复系统代理原配置，但清理归属记录失败")
     } else {
         disable_fn().context("关闭系统代理失败")?;
@@ -816,6 +843,10 @@ pub fn clear_ownership(home: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::system_proxy::{
+        OperationCancelled, SystemProxyOperationControl, begin_operation_control,
+        ensure_operation_not_cancelled, windows_restore_fields,
+    };
     use std::cell::{Cell, RefCell};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1800,6 +1831,146 @@ mod tests {
         assert_eq!(restored.borrow().as_ref(), Some(&original));
         assert_eq!(load_ownership(&home).unwrap(), None);
         let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn cancelled_before_writing_keeps_existing_ownership_and_skips_direct_disable() {
+        let home = temp_home();
+        let control = SystemProxyOperationControl::new();
+        let _guard = begin_operation_control(&control);
+        control.cancel();
+        let error = disable_with_backend(
+            &home,
+            || panic!("must not disable an unowned proxy after cancellation"),
+            |_| unreachable!(),
+            || unreachable!(),
+        )
+        .unwrap_err();
+        assert!(error.is::<OperationCancelled>());
+
+        let existing = SystemProxyOwnership::current("127.0.0.1:8118").unwrap();
+        save_record(&home, &existing).unwrap();
+        let error = enable_with_backend(
+            &home,
+            "127.0.0.1:31181",
+            &[],
+            |_, _| panic!("must not enable after cancellation"),
+            || unreachable!(),
+        )
+        .unwrap_err();
+        assert!(error.is::<OperationCancelled>());
+        assert_eq!(load_ownership(&home).unwrap(), Some(existing));
+        assert!(!compensation_path(&home).exists());
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn cancelled_partial_restore_is_retryable_without_overwriting_external_changes() {
+        let home = temp_home();
+        let address = "127.0.0.1:31181";
+        let original = OriginalSystemProxy {
+            proxy_enable: Some(0),
+            proxy_server: Some("proxy.corp:8080".into()),
+            ..Default::default()
+        };
+        let applied = windows_observed(Some(1), address, Some("localhost"));
+        let record = SystemProxyOwnership::with_observation(
+            address,
+            Some(original.clone()),
+            Some(applied.clone()),
+        )
+        .unwrap();
+        save_record(&home, &record).unwrap();
+        let control = SystemProxyOperationControl::new();
+        let guard = begin_operation_control(&control);
+        let error = disable_with_backend(
+            &home,
+            || unreachable!(),
+            |saved| {
+                windows_restore_fields(
+                    saved,
+                    |name, value| {
+                        assert_eq!((name, value), ("ProxyServer", "proxy.corp:8080"));
+                        control.cancel();
+                        Ok(())
+                    },
+                    |_| panic!("override must not be deleted after cancellation"),
+                    |_| unreachable!(),
+                    || unreachable!(),
+                )
+            },
+            || Ok(enabled_status_with(applied.clone())),
+        )
+        .unwrap_err();
+        assert!(error.is::<OperationCancelled>());
+        drop(guard);
+        assert_eq!(load_ownership(&home).unwrap(), Some(record));
+        assert_eq!(load_compensation(&home).unwrap().unwrap().reason, "restore_cancelled");
+        let conflict = windows_observed(Some(1), "proxy.corp:8080", Some("external-sentinel"));
+        let error = recover_compensation_with(
+            &home,
+            |_| panic!("external changes must not be overwritten"),
+            || Ok(enabled_status_with(conflict.clone())),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("windows.proxy_override"));
+        assert!(!error.to_string().contains("external-sentinel"));
+        assert!(ownership_path(&home).exists() && compensation_path(&home).exists());
+
+        let live = RefCell::new(windows_observed(Some(1), "proxy.corp:8080", Some("localhost")));
+        let restored = recover_compensation_with(
+            &home,
+            |saved| {
+                assert_eq!(saved, &original);
+                live.replace(original_observation(saved));
+                Ok(())
+            },
+            || Ok(enabled_status_with(live.borrow().clone())),
+        )
+        .unwrap();
+        assert!(restored);
+        assert!(!ownership_path(&home).exists() && !compensation_path(&home).exists());
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn cancelled_enable_runs_compensation_and_surfaces_rollback_failure() {
+        for fail_restore in [false, true] {
+            let home = temp_home();
+            let control = SystemProxyOperationControl::new();
+            let _scope = begin_operation_control(&control);
+            let original = OriginalSystemProxy::default();
+            let endpoint = "127.0.0.1:31181";
+            let applied = windows_observed(Some(1), endpoint, None);
+            let live = RefCell::new(windows_observed(None, endpoint, None));
+            let error = enable_with_applied_backend(
+                &home,
+                endpoint,
+                &[],
+                Some(original),
+                Some(applied),
+                |_, _| {
+                    control.cancel();
+                    ensure_operation_not_cancelled()
+                },
+                |saved| {
+                    ensure_operation_not_cancelled().unwrap();
+                    if fail_restore {
+                        bail!("拒绝恢复");
+                    }
+                    live.replace(original_observation(saved));
+                    Ok(())
+                },
+                || Ok(enabled_status_with(live.borrow().clone())),
+            )
+            .unwrap_err();
+            assert_eq!(error.is::<OperationCancelled>(), !fail_restore);
+            assert_eq!(format!("{error:#}").contains("拒绝恢复"), fail_restore);
+            assert_eq!(ownership_path(&home).exists(), fail_restore);
+            assert_eq!(compensation_path(&home).exists(), fail_restore);
+            assert!(ensure_operation_not_cancelled().is_err());
+            let _ = fs::remove_dir_all(home);
+        }
     }
 
     #[test]

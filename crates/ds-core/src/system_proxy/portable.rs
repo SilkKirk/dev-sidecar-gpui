@@ -1807,6 +1807,33 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_between_commands_stops_the_next_write_but_preserves_command_errors() {
+        use crate::system_proxy::{
+            OperationCancelled, SystemProxyOperationControl, begin_operation_control,
+        };
+        struct CancelOnFirstCall {
+            control: SystemProxyOperationControl,
+            fail: bool,
+        }
+        impl CommandRunner for CancelOnFirstCall {
+            fn run(&self, _: &str, args: &[&str], _: Duration) -> Result<CommandOutput> {
+                assert_eq!(args[2], "host");
+                assert!(!self.control.is_cancelled(), "unexpected second command");
+                self.control.cancel();
+                Ok(if self.fail { fail("拒绝访问") } else { ok("") })
+            }
+        }
+        for fail in [false, true] {
+            let control = SystemProxyOperationControl::new();
+            let _guard = begin_operation_control(&control);
+            let proxy = gnome::GnomeProxy::new(CancelOnFirstCall { control, fail });
+            let error = proxy.enable("127.0.0.1:31181", &[]).unwrap_err();
+            assert_eq!(error.is::<OperationCancelled>(), !fail);
+            assert_eq!(format!("{error:#}").contains("拒绝访问"), fail);
+        }
+    }
+
+    #[test]
     fn macos_commands_share_remaining_operation_budget() {
         let runner = FakeRunner::with(vec![
             ok("An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n"),
