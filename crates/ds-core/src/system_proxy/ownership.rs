@@ -816,8 +816,9 @@ fn disable_with_backend(
                     restored_fields: Vec::new(),
                     reason: "restore_cancelled".into(),
                 };
-                save_compensation(home, &pending)
-                    .context("恢复已取消，但无法保存补偿记录；归属记录已保留，请手动检查系统代理")?;
+                save_compensation(home, &pending).context(
+                    "恢复已取消，但无法保存补偿记录；归属记录已保留，请手动检查系统代理",
+                )?;
                 return Err(error).context("已保留补偿记录，重试时将逐字段核对");
             }
             return Err(error).context("恢复系统代理原配置失败");
@@ -1905,7 +1906,10 @@ mod tests {
         assert!(error.is::<OperationCancelled>());
         drop(guard);
         assert_eq!(load_ownership(&home).unwrap(), Some(record));
-        assert_eq!(load_compensation(&home).unwrap().unwrap().reason, "restore_cancelled");
+        assert_eq!(
+            load_compensation(&home).unwrap().unwrap().reason,
+            "restore_cancelled"
+        );
         let conflict = windows_observed(Some(1), "proxy.corp:8080", Some("external-sentinel"));
         let error = recover_compensation_with(
             &home,
@@ -1917,7 +1921,11 @@ mod tests {
         assert!(!error.to_string().contains("external-sentinel"));
         assert!(ownership_path(&home).exists() && compensation_path(&home).exists());
 
-        let live = RefCell::new(windows_observed(Some(1), "proxy.corp:8080", Some("localhost")));
+        let live = RefCell::new(windows_observed(
+            Some(1),
+            "proxy.corp:8080",
+            Some("localhost"),
+        ));
         let restored = recover_compensation_with(
             &home,
             |saved| {

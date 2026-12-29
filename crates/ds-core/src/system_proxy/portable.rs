@@ -1820,7 +1820,11 @@ mod tests {
                 assert_eq!(args[2], "host");
                 assert!(!self.control.is_cancelled(), "unexpected second command");
                 self.control.cancel();
-                Ok(if self.fail { fail("拒绝访问") } else { ok("") })
+                Ok(if self.fail {
+                    fail("拒绝访问")
+                } else {
+                    ok("")
+                })
             }
         }
         for fail in [false, true] {

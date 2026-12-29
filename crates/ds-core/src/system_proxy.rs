@@ -93,7 +93,9 @@ impl std::error::Error for OperationCancelled {}
 
 fn ensure_operation_not_cancelled() -> Result<()> {
     if OPERATION_CANCEL.with_borrow(|control| {
-        control.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst))
+        control
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
     }) {
         bail!(OperationCancelled);
     }

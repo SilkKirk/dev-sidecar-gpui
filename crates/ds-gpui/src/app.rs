@@ -387,7 +387,9 @@ impl SystemProxyUi {
     /// Returns `true` only for the currently active action; results for an
     /// unknown or already-finished id are stale and must be ignored.
     fn finish_action(&mut self, id: u64) -> bool {
-        self.active_action.take_if(|(active, _)| *active == id).is_some()
+        self.active_action
+            .take_if(|(active, _)| *active == id)
+            .is_some()
     }
 
     /// Ask the active action's worker to stop before its next command or
@@ -1898,10 +1900,14 @@ impl DevSidecarApp {
                     let _cancel_scope = system_proxy::begin_operation_control(&control);
                     system_proxy::enable_owned(&home, &address, &bypass)
                 };
-                let cancelled = result.as_ref().is_err_and(|e| e.is::<system_proxy::OperationCancelled>());
+                let cancelled = result
+                    .as_ref()
+                    .is_err_and(|e| e.is::<system_proxy::OperationCancelled>());
                 let result = result.map_err(|error| format!("{error:#}"));
                 let ownership_present = !matches!(system_proxy::load_ownership(&home), Ok(None))
-                    || system_proxy::compensation_path(&home).try_exists().unwrap_or(true);
+                    || system_proxy::compensation_path(&home)
+                        .try_exists()
+                        .unwrap_or(true);
                 let mut queue = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 queue.push(SystemProxyCompletion::Action {
                     id,
@@ -1955,7 +1961,9 @@ impl DevSidecarApp {
                     let _cancel_scope = system_proxy::begin_operation_control(&control);
                     system_proxy::disable_owned(&home)
                 };
-                let cancelled = result.as_ref().is_err_and(|e| e.is::<system_proxy::OperationCancelled>());
+                let cancelled = result
+                    .as_ref()
+                    .is_err_and(|e| e.is::<system_proxy::OperationCancelled>());
                 let result = result.map_err(|error| format!("{error:#}"));
                 let mut queue = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 queue.push(SystemProxyCompletion::Action {
@@ -2025,7 +2033,8 @@ impl DevSidecarApp {
                     } => {
                         // Re-applying may have rolled back an earlier enable.
                         // Do not disable the user's restored proxy again at exit.
-                        self.system_proxy_owned.store(result.is_ok() || ownership_present, Ordering::SeqCst);
+                        self.system_proxy_owned
+                            .store(result.is_ok() || ownership_present, Ordering::SeqCst);
                         self.notice = Some(system_proxy_enable_notice(
                             &address,
                             launched_by_start,
