@@ -406,6 +406,31 @@ impl SystemProxyUi {
     }
 }
 
+/// Background work that can still change or reveal owned system-proxy or
+/// toolchain state. A window close must wait for all of it before deciding
+/// whether restoration is needed; the decision then uses cached statuses
+/// instead of reading tool configuration files on the UI thread.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ExitBackground {
+    system_proxy_loading: bool,
+    toolchain_loading: bool,
+    proxy_starting: bool,
+    restore_running: bool,
+    system_proxy_action_running: bool,
+    toolchain_action_running: bool,
+}
+
+impl ExitBackground {
+    fn must_wait(self) -> bool {
+        self.system_proxy_loading
+            || self.toolchain_loading
+            || self.proxy_starting
+            || self.restore_running
+            || self.system_proxy_action_running
+            || self.toolchain_action_running
+    }
+}
+
 impl Notice {
     fn ok(text: impl Into<String>) -> Self {
         Self {
@@ -796,7 +821,7 @@ impl DevSidecarApp {
                             this.handle_proxy_start_completion(outcome, cx);
                         }
                         for completion in finished_toolchain {
-                            this.handle_toolchain_completion(completion);
+                            this.handle_toolchain_completion(completion, cx);
                         }
                         for completion in finished_ca {
                             this.handle_ca_completion(completion);
@@ -996,31 +1021,17 @@ impl DevSidecarApp {
     /// kept open until it succeeds (then the app quits) or the blocking panel
     /// is shown on failure. Returning `false` therefore never fakes success.
     pub(crate) fn begin_guarded_exit(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.system_proxy_loading {
-            // Wait for startup reconciliation before deciding whether
-            // ownership records need restoring; the startup completion
-            // handler continues this exit request.
-            self.exit_requested = true;
-            self.guard_context = GuardContext::Exit;
-            cx.notify();
-            return false;
-        }
-        if self.proxy_starting {
-            // Wait for the in-flight start so exit can decide whether owned
-            // state needs restoring; the completion handler continues it.
-            self.exit_requested = true;
-            self.guard_context = GuardContext::Exit;
-            cx.notify();
-            return false;
-        }
-        if self.restore_in_progress.is_some() {
+        if self.exit_background().must_wait() {
+            // Startup checks, an in-flight proxy start or an action can still
+            // change owned state; their completion handlers continue this
+            // request once no background blocker remains.
             self.exit_requested = true;
             self.guard_context = GuardContext::Exit;
             cx.notify();
             return false;
         }
         let system_owned = self.system_proxy_owned.load(Ordering::SeqCst);
-        let toolchain_owned = toolchain_owns_proxy(&self.toolchain.inspect_all());
+        let toolchain_owned = toolchain_owns_proxy(&self.toolchain_statuses);
         if !system_owned && !toolchain_owned {
             self.exit_guard = ExitGuardState::Idle;
             return true;
@@ -1029,6 +1040,36 @@ impl DevSidecarApp {
         self.exit_requested = false;
         self.start_restore(RestoreTrigger::Exit, cx);
         false
+    }
+
+    fn exit_background(&self) -> ExitBackground {
+        ExitBackground {
+            system_proxy_loading: self.system_proxy_loading,
+            toolchain_loading: self.toolchain_loading,
+            proxy_starting: self.proxy_starting,
+            restore_running: self.restore_in_progress.is_some(),
+            system_proxy_action_running: self.system_proxy_ui.is_action_running(),
+            toolchain_action_running: self.toolchain_ui.is_action_running(),
+        }
+    }
+
+    /// Continue a deferred window close once all background checks/actions
+    /// have finished. Restoration still re-inspects the real toolchain state
+    /// on its worker thread; this only decides whether to start it.
+    fn continue_deferred_exit(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.exit_requested || self.exit_background().must_wait() {
+            return false;
+        }
+        self.exit_requested = false;
+        self.guard_context = GuardContext::Exit;
+        if self.system_proxy_owned.load(Ordering::SeqCst)
+            || toolchain_owns_proxy(&self.toolchain_statuses)
+        {
+            self.start_restore(RestoreTrigger::Exit, cx);
+        } else {
+            cx.quit();
+        }
+        true
     }
 
     fn handle_guard_decision(&mut self, decision: ExitDecision, cx: &mut Context<Self>) {
@@ -1162,21 +1203,8 @@ impl DevSidecarApp {
             }
         }
         // A window close was requested while the proxy was starting; continue
-        // it now that the start outcome is known.
-        self.exit_requested = false;
-        if self.restore_in_progress.is_some() {
-            self.exit_requested = true;
-            cx.notify();
-            return;
-        }
-        let system_owned = self.system_proxy_owned.load(Ordering::SeqCst);
-        let toolchain_owned = toolchain_owns_proxy(&self.toolchain.inspect_all());
-        if system_owned || toolchain_owned {
-            self.guard_context = GuardContext::Exit;
-            self.start_restore(RestoreTrigger::Exit, cx);
-        } else {
-            cx.quit();
-        }
+        // it once other background checks/actions are also finished.
+        self.continue_deferred_exit(cx);
         cx.notify();
     }
 
@@ -1199,10 +1227,6 @@ impl DevSidecarApp {
         // Restore system-proxy/toolchain state on a worker thread; the UI tick
         // applies the outcome (idle notice or blocking recovery panel).
         self.start_restore(RestoreTrigger::Stop, cx);
-    }
-
-    fn refresh_toolchain_statuses(&mut self) {
-        self.toolchain_statuses = self.toolchain.inspect_all();
     }
 
     /// Reserve the single background toolchain action slot. Refuses while a
@@ -1509,7 +1533,11 @@ impl DevSidecarApp {
         cx.notify();
     }
 
-    fn handle_toolchain_completion(&mut self, completion: ToolchainCompletion) {
+    fn handle_toolchain_completion(
+        &mut self,
+        completion: ToolchainCompletion,
+        cx: &mut Context<Self>,
+    ) {
         match completion {
             ToolchainCompletion::Startup {
                 recovery_errors,
@@ -1594,14 +1622,7 @@ impl DevSidecarApp {
                 });
             }
         }
-    }
-
-    /// Clear local proxy keys only while the file still matches what this app wrote.
-    /// Explicitly applied npm/pip package sources persist until the user restores them.
-    fn clear_applied_toolchain_proxies(&mut self) -> (usize, Vec<String>) {
-        let result = clear_applied_toolchain_proxies_with(&self.toolchain);
-        self.refresh_toolchain_statuses();
-        result
+        self.continue_deferred_exit(cx);
     }
 
     fn run_diagnostics(&mut self, cx: &mut Context<Self>) {
@@ -1799,14 +1820,8 @@ impl DevSidecarApp {
         self.notice = updated_notice;
         if self.exit_requested {
             // A window close was requested while startup reconciliation ran;
-            // continue it now that ownership and status are known.
-            self.exit_requested = false;
-            if owned || toolchain_owns_proxy(&self.toolchain.inspect_all()) {
-                self.guard_context = GuardContext::Exit;
-                self.start_restore(RestoreTrigger::Exit, cx);
-            } else {
-                cx.quit();
-            }
+            // continue it once other startup checks/actions are also finished.
+            self.continue_deferred_exit(cx);
         }
     }
 
@@ -2014,6 +2029,9 @@ impl DevSidecarApp {
                         self.request_system_status_refresh();
                     }
                 }
+                // A close requested while this action was running can now
+                // continue once no other background blocker remains.
+                self.continue_deferred_exit(cx);
             }
         }
     }
@@ -7145,7 +7163,9 @@ impl Render for DevSidecarApp {
 
 impl Drop for DevSidecarApp {
     fn drop(&mut self) {
-        let _ = self.clear_applied_toolchain_proxies();
+        // Drop cannot wait for a background restore; this remains the
+        // best-effort synchronous cleanup fallback.
+        let _ = clear_applied_toolchain_proxies_with(&self.toolchain);
         if self.running.is_some() {
             let _ = self.running.take().map(RunningProxy::stop);
         }
@@ -8326,5 +8346,39 @@ mod tests {
         assert!(failed.text.contains("启动失败"));
         assert!(failed.text.contains("无法监听"));
         assert!(!failed.text.contains("代理已启动"));
+    }
+
+    #[test]
+    fn exit_waits_for_all_background_checks_and_actions() {
+        assert!(!ExitBackground::default().must_wait());
+        let blockers = [
+            ExitBackground {
+                system_proxy_loading: true,
+                ..Default::default()
+            },
+            ExitBackground {
+                toolchain_loading: true,
+                ..Default::default()
+            },
+            ExitBackground {
+                proxy_starting: true,
+                ..Default::default()
+            },
+            ExitBackground {
+                restore_running: true,
+                ..Default::default()
+            },
+            ExitBackground {
+                system_proxy_action_running: true,
+                ..Default::default()
+            },
+            ExitBackground {
+                toolchain_action_running: true,
+                ..Default::default()
+            },
+        ];
+        for blocker in blockers {
+            assert!(blocker.must_wait(), "{blocker:?}");
+        }
     }
 }
