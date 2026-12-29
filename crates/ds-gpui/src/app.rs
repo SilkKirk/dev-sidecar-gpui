@@ -371,9 +371,7 @@ impl SystemProxyUi {
         self.active_action.is_some()
     }
 
-    fn try_start_action(
-        &mut self,
-    ) -> Option<(u64, system_proxy::SystemProxyOperationControl)> {
+    fn try_start_action(&mut self) -> Option<(u64, system_proxy::SystemProxyOperationControl)> {
         if self.active_action.is_some() {
             return None;
         }
@@ -8476,14 +8474,14 @@ mod tests {
             true,
         );
         assert_eq!(started_cancelled.kind, NoticeKind::Warning);
-        assert!(started_cancelled.text.contains("代理已启动，但系统代理设置已取消"));
-
-        let failed = system_proxy_enable_notice(
-            "127.0.0.1:31181",
-            false,
-            &Err("拒绝访问".into()),
-            false,
+        assert!(
+            started_cancelled
+                .text
+                .contains("代理已启动，但系统代理设置已取消")
         );
+
+        let failed =
+            system_proxy_enable_notice("127.0.0.1:31181", false, &Err("拒绝访问".into()), false);
         assert_eq!(failed.kind, NoticeKind::Error);
         assert!(failed.text.contains("设置系统代理失败"));
 

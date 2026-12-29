@@ -67,10 +67,8 @@ impl Drop for SystemProxyOperationGuard {
 }
 
 pub fn begin_operation_control(control: &SystemProxyOperationControl) -> SystemProxyOperationGuard {
-    let previous = OPERATION_CANCEL.with(|slot| {
-        slot.borrow_mut()
-            .replace(Arc::clone(&control.cancelled))
-    });
+    let previous =
+        OPERATION_CANCEL.with(|slot| slot.borrow_mut().replace(Arc::clone(&control.cancelled)));
     SystemProxyOperationGuard { previous }
 }
 
@@ -916,10 +914,7 @@ mod tests {
             },
         );
         assert!(result.is_err());
-        assert_eq!(
-            *log.borrow(),
-            owned(&["set ProxyServer=127.0.0.1:31181"])
-        );
+        assert_eq!(*log.borrow(), owned(&["set ProxyServer=127.0.0.1:31181"]));
 
         let original = OriginalSystemProxy {
             proxy_enable: Some(0),
