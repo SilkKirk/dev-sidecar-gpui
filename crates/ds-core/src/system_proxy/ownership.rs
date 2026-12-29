@@ -699,6 +699,9 @@ fn enable_with_applied_backend(
     match enable_fn(address, bypass) {
         Ok(()) => Ok(()),
         Err(error) => {
+            // A cancelled enable must still be allowed to compensate what it
+            // already wrote; cancellation applies to forward progress only.
+            let _suppress_cancel = super::suppress_operation_cancel();
             if let Some(original) = &record.original {
                 return match compensate_after_enable_failure(
                     home, &record, original, restore_fn, status_fn,

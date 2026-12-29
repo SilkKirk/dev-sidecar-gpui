@@ -6,7 +6,14 @@
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::{
+    cell::{Cell, RefCell},
+    net::{Ipv4Addr, Ipv6Addr},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 mod ownership;
 #[cfg(any(test, target_os = "macos", target_os = "linux"))]
@@ -16,6 +23,95 @@ pub use ownership::{
     SystemProxyOwnership, clear_compensation, clear_ownership, compensation_path, disable_owned,
     enable_owned, load_ownership, ownership_path, recover_compensation, recoverable_ownership,
 };
+
+/// Cooperative cancellation for one user-visible system-proxy operation.
+/// Portable backends check it before every external command and Windows
+/// checks it before each registry field write; an already-running command or
+/// registry call is not interrupted.
+#[derive(Debug, Clone, Default)]
+pub struct SystemProxyOperationControl {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl SystemProxyOperationControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+thread_local! {
+    static OPERATION_CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    static OPERATION_CANCEL_SUPPRESSED: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Scoped binding of one cancellation control to the current worker thread.
+/// Dropping restores the previously bound control.
+pub struct SystemProxyOperationGuard {
+    previous: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for SystemProxyOperationGuard {
+    fn drop(&mut self) {
+        OPERATION_CANCEL.with(|slot| {
+            *slot.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
+pub fn begin_operation_control(control: &SystemProxyOperationControl) -> SystemProxyOperationGuard {
+    let previous = OPERATION_CANCEL.with(|slot| {
+        slot.borrow_mut()
+            .replace(Arc::clone(&control.cancelled))
+    });
+    SystemProxyOperationGuard { previous }
+}
+
+fn operation_cancelled() -> bool {
+    if OPERATION_CANCEL_SUPPRESSED.with(|depth| depth.get()) > 0 {
+        return false;
+    }
+    OPERATION_CANCEL.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    })
+}
+
+fn ensure_operation_not_cancelled() -> Result<()> {
+    if operation_cancelled() {
+        bail!("系统代理操作已取消，已停止执行后续步骤");
+    }
+    Ok(())
+}
+
+/// Limit cancellation during failure compensation so a cancelled enable can
+/// still roll back the fields it already wrote.
+pub(crate) struct OperationCancelSuppression;
+
+impl OperationCancelSuppression {
+    fn new() -> Self {
+        OPERATION_CANCEL_SUPPRESSED.with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for OperationCancelSuppression {
+    fn drop(&mut self) {
+        OPERATION_CANCEL_SUPPRESSED.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+pub(crate) fn suppress_operation_cancel() -> OperationCancelSuppression {
+    OperationCancelSuppression::new()
+}
 
 #[derive(Debug, Clone, Default)]
 /// Known state reported by a system proxy backend.
@@ -459,12 +555,15 @@ fn windows_enable_fields(
     mut delete_text: impl FnMut(&str) -> Result<()>,
     mut set_enable: impl FnMut(u32) -> Result<()>,
 ) -> Result<()> {
+    ensure_operation_not_cancelled()?;
     set_text("ProxyServer", address)?;
+    ensure_operation_not_cancelled()?;
     if bypass.is_empty() {
         delete_text("ProxyOverride")?;
     } else {
         set_text("ProxyOverride", &bypass.join(";"))?;
     }
+    ensure_operation_not_cancelled()?;
     set_enable(1)?;
     Ok(())
 }
@@ -481,14 +580,17 @@ fn windows_restore_fields(
     mut set_enable: impl FnMut(u32) -> Result<()>,
     mut delete_enable: impl FnMut() -> Result<()>,
 ) -> Result<()> {
+    ensure_operation_not_cancelled()?;
     match &original.proxy_server {
         Some(value) => set_text("ProxyServer", value)?,
         None => delete_text("ProxyServer")?,
     }
+    ensure_operation_not_cancelled()?;
     match &original.proxy_override {
         Some(value) => set_text("ProxyOverride", value)?,
         None => delete_text("ProxyOverride")?,
     }
+    ensure_operation_not_cancelled()?;
     match original.proxy_enable {
         Some(value) => set_enable(value)?,
         None => delete_enable()?,
@@ -787,6 +889,89 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(*log.borrow(), owned(&["set ProxyServer"]));
+    }
+
+    #[test]
+    fn cancelled_windows_enable_stops_before_activation_and_restores_when_suppressed() {
+        let control = SystemProxyOperationControl::new();
+        let _scope = begin_operation_control(&control);
+        let log = std::cell::RefCell::new(Vec::new());
+        let result = windows_enable_fields(
+            "127.0.0.1:31181",
+            &["localhost".into()],
+            |name, value| {
+                log.borrow_mut().push(format!("set {name}={value}"));
+                if name == "ProxyServer" {
+                    control.cancel();
+                }
+                Ok(())
+            },
+            |name| {
+                log.borrow_mut().push(format!("delete {name}"));
+                Ok(())
+            },
+            |value| {
+                log.borrow_mut().push(format!("enable {value}"));
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            *log.borrow(),
+            owned(&["set ProxyServer=127.0.0.1:31181"])
+        );
+
+        let original = OriginalSystemProxy {
+            proxy_enable: Some(0),
+            proxy_server: Some("proxy.corp:8080".into()),
+            proxy_override: None,
+            ..Default::default()
+        };
+        let log = std::cell::RefCell::new(Vec::new());
+        let result = {
+            let _suppress = suppress_operation_cancel();
+            windows_restore_fields(
+                &original,
+                |name, value| {
+                    log.borrow_mut().push(format!("set {name}={value}"));
+                    Ok(())
+                },
+                |name| {
+                    log.borrow_mut().push(format!("delete {name}"));
+                    Ok(())
+                },
+                |value| {
+                    log.borrow_mut().push(format!("enable {value}"));
+                    Ok(())
+                },
+                || {
+                    log.borrow_mut().push("delete ProxyEnable".into());
+                    Ok(())
+                },
+            )
+        };
+        assert!(result.is_ok());
+        assert_eq!(
+            log.into_inner(),
+            owned(&[
+                "set ProxyServer=proxy.corp:8080",
+                "delete ProxyOverride",
+                "enable 0",
+            ])
+        );
+    }
+
+    #[test]
+    fn cancel_suppression_is_scoped_and_restored_on_drop() {
+        let control = SystemProxyOperationControl::new();
+        control.cancel();
+        let _scope = begin_operation_control(&control);
+        assert!(ensure_operation_not_cancelled().is_err());
+        {
+            let _suppress = suppress_operation_cancel();
+            assert!(ensure_operation_not_cancelled().is_ok());
+        }
+        assert!(ensure_operation_not_cancelled().is_err());
     }
 
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]

@@ -249,9 +249,11 @@ enum SystemProxyActionOutcome {
         launched_by_start: bool,
         result: std::result::Result<(), String>,
         ownership_present: bool,
+        cancelled: bool,
     },
     Disable {
         result: std::result::Result<(), String>,
+        cancelled: bool,
     },
 }
 
@@ -360,6 +362,7 @@ impl ToolchainUi {
 struct SystemProxyUi {
     next_action_id: u64,
     active_action: Option<u64>,
+    active_cancel: Option<system_proxy::SystemProxyOperationControl>,
     latest_status_seq: u64,
 }
 
@@ -368,18 +371,23 @@ impl SystemProxyUi {
         self.active_action.is_some()
     }
 
-    fn try_start_action(&mut self) -> Option<u64> {
+    fn try_start_action(
+        &mut self,
+    ) -> Option<(u64, system_proxy::SystemProxyOperationControl)> {
         if self.active_action.is_some() {
             return None;
         }
         self.next_action_id = self.next_action_id.wrapping_add(1);
         self.active_action = Some(self.next_action_id);
-        Some(self.next_action_id)
+        let control = system_proxy::SystemProxyOperationControl::new();
+        self.active_cancel = Some(control.clone());
+        Some((self.next_action_id, control))
     }
 
     fn abort_action(&mut self, id: u64) {
         if self.active_action == Some(id) {
             self.active_action = None;
+            self.active_cancel = None;
         }
     }
 
@@ -388,9 +396,22 @@ impl SystemProxyUi {
     fn finish_action(&mut self, id: u64) -> bool {
         if self.active_action == Some(id) {
             self.active_action = None;
+            self.active_cancel = None;
             true
         } else {
             false
+        }
+    }
+
+    /// Ask the active action's worker to stop before its next command or
+    /// registry field write. Returns false when no action is running.
+    fn request_cancel(&mut self) -> bool {
+        match &self.active_cancel {
+            Some(control) => {
+                control.cancel();
+                true
+            }
+            None => false,
         }
     }
 
@@ -1848,6 +1869,17 @@ impl DevSidecarApp {
         self.spawn_system_proxy_disable(cx);
     }
 
+    fn cancel_system_proxy_action(&mut self, cx: &mut Context<Self>) {
+        if self.system_proxy_ui.request_cancel() {
+            self.notice = Some(Notice::info(
+                "已请求取消系统代理操作：当前命令或注册表字段完成后停止后续步骤；启用失败后的补偿仍会尝试回滚已写入内容，请等待结果后在系统与设置页确认状态",
+            ));
+        } else {
+            self.notice = Some(Notice::info("当前没有正在进行的系统代理操作"));
+        }
+        cx.notify();
+    }
+
     /// Run `system_proxy::enable_owned` on a worker thread so Unix system
     /// commands never block the GPUI main thread. At most one action may be in
     /// flight; its result is applied by the UI tick through `system_proxy_slot`.
@@ -1859,7 +1891,7 @@ impl DevSidecarApp {
             cx.notify();
             return;
         }
-        let Some(id) = self.system_proxy_ui.try_start_action() else {
+        let Some((id, control)) = self.system_proxy_ui.try_start_action() else {
             self.notice = Some(Notice::info(if launched_by_start {
                 "代理已启动；系统代理操作仍在进行中，请稍候查看结果"
             } else {
@@ -1875,8 +1907,12 @@ impl DevSidecarApp {
         let spawned = std::thread::Builder::new()
             .name("ds-system-proxy".to_string())
             .spawn(move || {
-                let result = system_proxy::enable_owned(&home, &address, &bypass)
-                    .map_err(|error| format!("{error:#}"));
+                let result = {
+                    let _cancel_scope = system_proxy::begin_operation_control(&control);
+                    system_proxy::enable_owned(&home, &address, &bypass)
+                        .map_err(|error| format!("{error:#}"))
+                };
+                let cancelled = control.is_cancelled();
                 let ownership_present = !matches!(system_proxy::load_ownership(&home), Ok(None));
                 let mut queue = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 queue.push(SystemProxyCompletion::Action {
@@ -1886,6 +1922,7 @@ impl DevSidecarApp {
                         launched_by_start,
                         result,
                         ownership_present,
+                        cancelled,
                     },
                 });
             });
@@ -1916,7 +1953,7 @@ impl DevSidecarApp {
             cx.notify();
             return;
         }
-        let Some(id) = self.system_proxy_ui.try_start_action() else {
+        let Some((id, control)) = self.system_proxy_ui.try_start_action() else {
             self.notice = Some(Notice::info("系统代理操作仍在进行中，请等待其完成后再试"));
             cx.notify();
             return;
@@ -1926,12 +1963,15 @@ impl DevSidecarApp {
         let spawned = std::thread::Builder::new()
             .name("ds-system-proxy".to_string())
             .spawn(move || {
-                let result =
-                    system_proxy::disable_owned(&home).map_err(|error| format!("{error:#}"));
+                let result = {
+                    let _cancel_scope = system_proxy::begin_operation_control(&control);
+                    system_proxy::disable_owned(&home).map_err(|error| format!("{error:#}"))
+                };
+                let cancelled = control.is_cancelled();
                 let mut queue = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 queue.push(SystemProxyCompletion::Action {
                     id,
-                    outcome: SystemProxyActionOutcome::Disable { result },
+                    outcome: SystemProxyActionOutcome::Disable { result, cancelled },
                 });
             });
         match spawned {
@@ -1992,40 +2032,24 @@ impl DevSidecarApp {
                         launched_by_start,
                         result,
                         ownership_present,
+                        cancelled,
                     } => {
-                        match result {
-                            Ok(()) => {
-                                self.system_proxy_owned.store(true, Ordering::SeqCst);
-                                self.notice = Some(Notice::ok(if launched_by_start {
-                                    format!("代理已启动，并将当前用户系统代理设为 {address}")
-                                } else {
-                                    format!("系统代理已设为 {address}")
-                                }));
-                            }
-                            Err(error) => {
-                                if ownership_present {
-                                    self.system_proxy_owned.store(true, Ordering::SeqCst);
-                                }
-                                self.notice = Some(Notice::error(if launched_by_start {
-                                    format!("代理已启动，但设置系统代理失败：{error}")
-                                } else {
-                                    format!("设置系统代理失败：{error}")
-                                }));
-                            }
+                        if result.is_ok() || ownership_present {
+                            self.system_proxy_owned.store(true, Ordering::SeqCst);
                         }
+                        self.notice = Some(system_proxy_enable_notice(
+                            &address,
+                            launched_by_start,
+                            &result,
+                            cancelled,
+                        ));
                         self.request_system_status_refresh();
                     }
-                    SystemProxyActionOutcome::Disable { result } => {
-                        match result {
-                            Ok(()) => {
-                                self.system_proxy_owned.store(false, Ordering::SeqCst);
-                                self.notice = Some(Notice::ok("已关闭当前用户的系统代理"));
-                            }
-                            Err(error) => {
-                                self.notice =
-                                    Some(Notice::error(format!("恢复系统代理失败：{error}")));
-                            }
+                    SystemProxyActionOutcome::Disable { result, cancelled } => {
+                        if result.is_ok() {
+                            self.system_proxy_owned.store(false, Ordering::SeqCst);
                         }
+                        self.notice = Some(system_proxy_disable_notice(&result, cancelled));
                         self.request_system_status_refresh();
                     }
                 }
@@ -5339,6 +5363,31 @@ impl DevSidecarApp {
         } else {
             ("非本应用接管", MUTED, PANEL_ALT)
         };
+        let mut proxy_buttons = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .flex_none()
+            .child(
+                button("设为系统代理", ButtonKind::Primary)
+                    .id("system-enable")
+                    .hover(|style| style.bg(rgb(ACCENT_HOVER)))
+                    .on_click(cx.listener(|this, _, _, cx| this.enable_system_proxy(cx))),
+            )
+            .child(
+                button("恢复直连", ButtonKind::Secondary)
+                    .id("system-disable")
+                    .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                    .on_click(cx.listener(|this, _, _, cx| this.disable_system_proxy(cx))),
+            );
+        if busy {
+            proxy_buttons = proxy_buttons.child(
+                button("取消系统代理操作", ButtonKind::Secondary)
+                    .id("system-proxy-cancel")
+                    .hover(|style| style.bg(rgb(PANEL_HOVER)))
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_system_proxy_action(cx))),
+            );
+        }
         let mut root = div().flex().flex_col().gap_4().w_full().child(page_header(
             "系统与设置",
             "修改监听端口、HTTPS 解密、上游证书校验和请求体流式选项前，请先停止代理；规则开关不受影响。".into(),
@@ -5383,29 +5432,7 @@ impl DevSidecarApp {
                         .child(div().text_sm().text_color(rgb(MUTED)).child(server_line))
                         .child(div().text_xs().text_color(rgb(MUTED)).child(help_line)),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .flex_none()
-                        .child(
-                            button("设为系统代理", ButtonKind::Primary)
-                                .id("system-enable")
-                                .hover(|style| style.bg(rgb(ACCENT_HOVER)))
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.enable_system_proxy(cx)),
-                                ),
-                        )
-                        .child(
-                            button("恢复直连", ButtonKind::Secondary)
-                                .id("system-disable")
-                                .hover(|style| style.bg(rgb(PANEL_HOVER)))
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.disable_system_proxy(cx)),
-                                ),
-                        ),
-                ),
+                .child(proxy_buttons),
         );
 
         let mut settings = div()
@@ -7270,6 +7297,44 @@ fn proxy_start_notice(result: std::result::Result<&str, &str>) -> Notice {
     }
 }
 
+fn system_proxy_enable_notice(
+    address: &str,
+    launched_by_start: bool,
+    result: &std::result::Result<(), String>,
+    cancelled: bool,
+) -> Notice {
+    match result {
+        Ok(()) => Notice::ok(if launched_by_start {
+            format!("代理已启动，并将当前用户系统代理设为 {address}")
+        } else {
+            format!("系统代理已设为 {address}")
+        }),
+        Err(error) if cancelled => Notice::warning(if launched_by_start {
+            format!("代理已启动，但系统代理设置已取消：{error}；请检查系统代理或在系统与设置页重试")
+        } else {
+            format!("系统代理设置已取消：{error}；请检查系统代理或在系统与设置页重试")
+        }),
+        Err(error) => Notice::error(if launched_by_start {
+            format!("代理已启动，但设置系统代理失败：{error}")
+        } else {
+            format!("设置系统代理失败：{error}")
+        }),
+    }
+}
+
+fn system_proxy_disable_notice(
+    result: &std::result::Result<(), String>,
+    cancelled: bool,
+) -> Notice {
+    match result {
+        Ok(()) => Notice::ok("已关闭当前用户的系统代理"),
+        Err(error) if cancelled => Notice::warning(format!(
+            "恢复系统代理已取消：{error}；已写入的部分设置可能尚未还原，请在系统与设置页检查或重试"
+        )),
+        Err(error) => Notice::error(format!("恢复系统代理失败：{error}")),
+    }
+}
+
 fn collect_toolchain_recovery_errors(toolchain: &ToolchainManager) -> Vec<String> {
     toolchain
         .recover_pending_all()
@@ -8041,13 +8106,16 @@ mod tests {
     fn system_proxy_ui_allows_one_active_action_and_discards_stale_results() {
         let mut ui = SystemProxyUi::default();
         assert!(!ui.is_action_running());
-        let first = ui.try_start_action().unwrap();
+        assert!(!ui.request_cancel());
+        let (first, first_control) = ui.try_start_action().unwrap();
         assert!(ui.is_action_running());
-        assert_eq!(
-            ui.try_start_action(),
-            None,
+        assert!(!first_control.is_cancelled());
+        assert!(
+            ui.try_start_action().is_none(),
             "a second click while running must not start another action"
         );
+        assert!(ui.request_cancel());
+        assert!(first_control.is_cancelled());
         assert!(
             !ui.finish_action(first + 1),
             "a result for an unknown id must be discarded"
@@ -8058,9 +8126,11 @@ mod tests {
         );
         assert!(ui.finish_action(first));
         assert!(!ui.is_action_running());
+        assert!(!ui.request_cancel());
 
-        let second = ui.try_start_action().unwrap();
+        let (second, second_control) = ui.try_start_action().unwrap();
         assert!(second > first);
+        assert!(!second_control.is_cancelled());
         ui.abort_action(first);
         assert!(
             ui.is_action_running(),
@@ -8068,6 +8138,7 @@ mod tests {
         );
         ui.abort_action(second);
         assert!(!ui.is_action_running());
+        assert!(!ui.request_cancel());
     }
 
     #[test]
@@ -8380,5 +8451,54 @@ mod tests {
         for blocker in blockers {
             assert!(blocker.must_wait(), "{blocker:?}");
         }
+    }
+
+    #[test]
+    fn system_proxy_action_notices_distinguish_cancel_from_success_and_failure() {
+        let ok = system_proxy_enable_notice("127.0.0.1:31181", false, &Ok(()), false);
+        assert_eq!(ok.kind, NoticeKind::Ok);
+        assert!(ok.text.contains("系统代理已设为 127.0.0.1:31181"));
+
+        let cancelled = system_proxy_enable_notice(
+            "127.0.0.1:31181",
+            false,
+            &Err("系统代理操作已取消，已停止执行后续步骤".into()),
+            true,
+        );
+        assert_eq!(cancelled.kind, NoticeKind::Warning);
+        assert!(cancelled.text.contains("系统代理设置已取消"));
+        assert!(!cancelled.text.contains("代理已启动"));
+
+        let started_cancelled = system_proxy_enable_notice(
+            "127.0.0.1:31181",
+            true,
+            &Err("系统代理操作已取消，已停止执行后续步骤".into()),
+            true,
+        );
+        assert_eq!(started_cancelled.kind, NoticeKind::Warning);
+        assert!(started_cancelled.text.contains("代理已启动，但系统代理设置已取消"));
+
+        let failed = system_proxy_enable_notice(
+            "127.0.0.1:31181",
+            false,
+            &Err("拒绝访问".into()),
+            false,
+        );
+        assert_eq!(failed.kind, NoticeKind::Error);
+        assert!(failed.text.contains("设置系统代理失败"));
+
+        let disabled = system_proxy_disable_notice(&Ok(()), false);
+        assert_eq!(disabled.kind, NoticeKind::Ok);
+        assert!(disabled.text.contains("已关闭当前用户的系统代理"));
+
+        let disable_cancelled =
+            system_proxy_disable_notice(&Err("系统代理操作已取消".into()), true);
+        assert_eq!(disable_cancelled.kind, NoticeKind::Warning);
+        assert!(disable_cancelled.text.contains("恢复系统代理已取消"));
+        assert!(disable_cancelled.text.contains("检查或重试"));
+
+        let disable_failed = system_proxy_disable_notice(&Err("拒绝访问".into()), false);
+        assert_eq!(disable_failed.kind, NoticeKind::Error);
+        assert!(disable_failed.text.contains("恢复系统代理失败"));
     }
 }

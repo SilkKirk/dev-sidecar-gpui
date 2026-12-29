@@ -59,6 +59,7 @@ impl OperationBudget {
     }
 
     fn remaining(&self) -> Result<Duration> {
+        super::ensure_operation_not_cancelled()?;
         let remaining = self
             .deadline
             .checked_duration_since(Instant::now())
@@ -1788,6 +1789,21 @@ mod tests {
         assert!(error.contains("总时限"), "{error}");
         assert!(proxy.runner.calls().is_empty());
         assert!(proxy.runner.timeouts().is_empty());
+    }
+
+    #[test]
+    fn cancelled_operation_blocks_commands_before_start() {
+        let runner = FakeRunner::with(vec![ok("'manual'\n")]);
+        let proxy = gnome::GnomeProxy::with_remaining_budget(runner, Duration::from_secs(5));
+        let control = super::super::SystemProxyOperationControl::new();
+        let guard = super::super::begin_operation_control(&control);
+        control.cancel();
+        let error = format!("{:#}", proxy.read_status().unwrap_err());
+        assert!(error.contains("已取消"), "{error}");
+        assert!(proxy.runner.calls().is_empty());
+        assert!(proxy.runner.timeouts().is_empty());
+        drop(guard);
+        assert!(OperationBudget::starting_now().remaining().is_ok());
     }
 
     #[test]
