@@ -24,9 +24,9 @@ jobs:
           cargo clippy -p ds-core --all-targets --message-format=short -- -D warnings > clippy.out 2>&1
           status=$?
           if [ $status -ne 0 ]; then
-            while IFS= read -r line; do
-              echo "::error file=crates/ds-core/src/lib.rs::$line"
-            done < clippy.out
-            tail -n 300 clippy.out
+            grep -E '^(warning|error)(\[|:)' clippy.out | head -n 20 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            tail -n 100 clippy.out
             exit $status
           fi
