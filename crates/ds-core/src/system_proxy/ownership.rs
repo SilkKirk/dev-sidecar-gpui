@@ -857,7 +857,7 @@ fn disable_with_backend(
                         "恢复系统代理原配置失败，且无法保存补偿记录（{save_error:#}）；归属记录已保留，请手动检查系统代理设置"
                     ));
                 }
-                return Err(error).context("恢复系统代理原配置失败");
+                Err(error).context("恢复系统代理原配置失败")
             }
         }
     } else {
