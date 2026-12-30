@@ -3,6 +3,8 @@ name = "ds-gpui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 description = "Native GPUI desktop application for dev-sidecar"
 
 [[bin]]
@@ -14,8 +16,5 @@ ds-core = { path = "../ds-core" }
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
 
-# Embed the original app icon and VERSIONINFO into the Windows executable.
-# Only needed on Windows hosts/targets; the build script is a no-op elsewhere.
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1.34"
-
