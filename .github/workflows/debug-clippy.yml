@@ -1,0 +1,32 @@
+name: Debug Clippy
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  clippy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy diagnostics
+        shell: bash
+        run: |
+          set +e
+          cargo clippy -p ds-core --all-targets --message-format=short -- -D warnings > clippy.out 2>&1
+          status=$?
+          if [ $status -ne 0 ]; then
+            while IFS= read -r line; do
+              echo "::error file=crates/ds-core/src/lib.rs::$line"
+            done < clippy.out
+            tail -n 300 clippy.out
+            exit $status
+          fi
