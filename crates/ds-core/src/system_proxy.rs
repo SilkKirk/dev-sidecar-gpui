@@ -2,7 +2,8 @@
 //!
 //! Windows uses HKCU Internet Settings. macOS uses `networksetup` for enabled
 //! network services; Linux uses GNOME `gsettings` manual HTTP/HTTPS proxy keys.
-//! Other Unix targets report unsupported and the UI explains manual setup.
+//! Other Unix targets and non-GNOME Linux sessions report unsupported and the
+//! UI explains manual setup.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -343,8 +344,36 @@ pub(crate) fn format_macos_endpoint(server: &str, port: u16) -> String {
     }
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn desktop_tokens_indicate_gnome(values: &[Option<&str>]) -> bool {
+    values.iter().flatten().any(|value| {
+        value
+            .split(|character: char| !character.is_ascii_alphanumeric())
+            .any(|token| token.eq_ignore_ascii_case("gnome"))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn gnome_desktop_available() -> bool {
+    let current = std::env::var("XDG_CURRENT_DESKTOP").ok();
+    let session = std::env::var("XDG_SESSION_DESKTOP").ok();
+    let desktop = std::env::var("DESKTOP_SESSION").ok();
+    let gnome_session = std::env::var("GNOME_DESKTOP_SESSION_ID").ok();
+    desktop_tokens_indicate_gnome(&[
+        current.as_deref(),
+        session.as_deref(),
+        desktop.as_deref(),
+    ]) || gnome_session.is_some_and(|value| !value.trim().is_empty())
+}
+
+#[cfg(target_os = "linux")]
 pub fn is_supported() -> bool {
-    cfg!(windows) || cfg!(target_os = "macos") || cfg!(target_os = "linux")
+    gnome_desktop_available()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn is_supported() -> bool {
+    cfg!(any(windows, target_os = "macos"))
 }
 
 #[cfg(windows)]
@@ -603,6 +632,11 @@ mod platform {
 
     #[cfg(target_os = "linux")]
     pub(super) fn capture_original() -> Result<Option<OriginalSystemProxy>> {
+        if !super::is_supported() {
+            anyhow::bail!(
+                "当前桌面环境不是 GNOME，无法读取或保存系统代理原配置；请手动检查系统代理设置"
+            );
+        }
         let gnome = super::portable::native_capture_original()?;
         Ok(Some(OriginalSystemProxy {
             gnome: Some(gnome),
@@ -626,6 +660,11 @@ mod platform {
 
     #[cfg(target_os = "linux")]
     pub(super) fn restore_original(original: &OriginalSystemProxy) -> Result<()> {
+        if !super::is_supported() {
+            anyhow::bail!(
+                "当前桌面环境不是 GNOME，未写入系统代理原配置；请手动检查系统代理设置"
+            );
+        }
         let Some(gnome) = &original.gnome else {
             anyhow::bail!("GNOME 原配置快照缺失或不完整，未恢复系统代理；请手动检查系统代理设置");
         };
@@ -645,8 +684,16 @@ mod platform {
         anyhow::bail!("当前平台暂不支持恢复系统代理原配置，请手动检查系统代理设置")
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     pub fn status() -> Result<SystemProxyStatus> {
+        super::portable::native_status()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn status() -> Result<SystemProxyStatus> {
+        if !super::is_supported() {
+            return Ok(SystemProxyStatus::default());
+        }
         super::portable::native_status()
     }
 
@@ -655,8 +702,18 @@ mod platform {
         Ok(SystemProxyStatus::default())
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     pub fn enable(address: &str, bypass: &[String]) -> Result<()> {
+        super::portable::native_enable(address, bypass)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn enable(address: &str, bypass: &[String]) -> Result<()> {
+        if !super::is_supported() {
+            anyhow::bail!(
+                "当前桌面环境不是 GNOME，无法自动设置系统代理；请手动把 HTTP 与 HTTPS 代理指向本应用地址"
+            );
+        }
         super::portable::native_enable(address, bypass)
     }
 
@@ -665,8 +722,18 @@ mod platform {
         bail!("当前平台暂不支持自动设置系统代理，请手动把 HTTP 与 HTTPS 代理指向本应用地址")
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     pub fn disable() -> Result<()> {
+        super::portable::native_disable()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn disable() -> Result<()> {
+        if !super::is_supported() {
+            anyhow::bail!(
+                "当前桌面环境不是 GNOME，无法自动恢复系统代理；请手动检查系统代理设置"
+            );
+        }
         super::portable::native_disable()
     }
 
@@ -706,11 +773,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn support_flag_matches_the_implemented_backends() {
-        assert_eq!(
-            is_supported(),
-            cfg!(any(windows, target_os = "macos", target_os = "linux"))
-        );
+    fn support_flag_matches_compiled_backends() {
+        #[cfg(any(windows, target_os = "macos"))]
+        assert!(is_supported());
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        assert!(!is_supported());
+        #[cfg(target_os = "linux")]
+        assert_eq!(is_supported(), gnome_desktop_available());
+    }
+
+    #[test]
+    fn gnome_desktop_tokens_are_detected_conservatively() {
+        assert!(desktop_tokens_indicate_gnome(&[Some("ubuntu:GNOME"), None]));
+        assert!(desktop_tokens_indicate_gnome(&[
+            Some("GNOME-Flashback:GNOME"),
+            None
+        ]));
+        assert!(desktop_tokens_indicate_gnome(&[
+            None,
+            Some("gnome-wayland")
+        ]));
+        assert!(!desktop_tokens_indicate_gnome(&[
+            None,
+            Some("cinnamon")
+        ]));
+        assert!(!desktop_tokens_indicate_gnome(&[
+            Some("KDE"),
+            Some("plasma")
+        ]));
+        assert!(!desktop_tokens_indicate_gnome(&[None, None]));
     }
 
     fn run_windows_enable(bypass: &[String]) -> Vec<String> {

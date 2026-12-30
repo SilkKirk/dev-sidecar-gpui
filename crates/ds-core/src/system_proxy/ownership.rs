@@ -265,7 +265,8 @@ pub struct SystemProxyCompensation {
     /// Managed field labels currently verified equal to the original snapshot.
     #[serde(default)]
     pub restored_fields: Vec<String>,
-    /// Stable category that started compensation (`enable_failed` or `restore_cancelled`).
+    /// Stable category that started compensation (`enable_failed`,
+    /// `restore_cancelled`, or `restore_failed`).
     pub reason: String,
 }
 
@@ -801,29 +802,64 @@ fn disable_with_backend(
             );
         }
         super::ensure_operation_not_cancelled()?;
-        if let Err(error) = restore_fn(original) {
-            // After the first restored field, an exact ownership check may no
-            // longer match. Retry through the existing per-field conflict guard
-            // rather than weakening that check or treating external edits as ours.
-            if error.is::<super::OperationCancelled>()
-                && let (Some(applied), Some(_)) = (record.applied, current.observed)
-            {
-                let pending = SystemProxyCompensation {
-                    version: COMPENSATION_VERSION,
-                    endpoint: record.endpoint,
-                    original: original.clone(),
-                    applied,
-                    restored_fields: Vec::new(),
-                    reason: "restore_cancelled".into(),
-                };
-                save_compensation(home, &pending).context(
-                    "恢复已取消，但无法保存补偿记录；归属记录已保留，请手动检查系统代理",
-                )?;
-                return Err(error).context("已保留补偿记录，重试时将逐字段核对");
+        // Persist the per-field rollback journal before touching the live
+        // settings. A crash or ordinary command error after the first restored
+        // field then still leaves enough information for startup recovery.
+        let journal = match (&record.applied, &current.observed) {
+            (Some(applied), Some(_)) => Some(SystemProxyCompensation {
+                version: COMPENSATION_VERSION,
+                endpoint: record.endpoint.clone(),
+                original: original.clone(),
+                applied: applied.clone(),
+                restored_fields: Vec::new(),
+                reason: "restore_failed".into(),
+            }),
+            _ => None,
+        };
+        let journal_save_error = match &journal {
+            Some(pending) => save_compensation(home, pending).err(),
+            None => None,
+        };
+        let journal_saved = journal.is_some() && journal_save_error.is_none();
+        match restore_fn(original) {
+            Ok(()) => {
+                if journal_saved {
+                    clear_compensation(home).context(
+                        "已恢复系统代理原配置，但清理补偿记录失败；归属记录已保留，请手动检查系统代理设置",
+                    )?;
+                }
+                clear_ownership(home).context("已恢复系统代理原配置，但清理归属记录失败")
             }
-            return Err(error).context("恢复系统代理原配置失败");
+            Err(error) => {
+                let cancelled = error.is::<super::OperationCancelled>();
+                if journal_saved {
+                    if cancelled {
+                        let Some(mut pending) = journal else {
+                            return Err(error).context(
+                                "恢复已取消，但补偿记录缺失；归属记录已保留，请手动检查系统代理设置",
+                            );
+                        };
+                        pending.reason = "restore_cancelled".into();
+                        if let Err(update_error) = save_compensation(home, &pending) {
+                            return Err(error).context(format!(
+                                "恢复已取消，且无法更新补偿记录（{update_error:#}）；归属记录已保留，请手动检查系统代理设置"
+                            ));
+                        }
+                    }
+                    return Err(error).context(if cancelled {
+                        "恢复已取消，已保留补偿记录，重试时将逐字段核对"
+                    } else {
+                        "恢复系统代理原配置失败，已保留补偿记录，重试时将逐字段核对"
+                    });
+                }
+                if let Some(save_error) = journal_save_error {
+                    return Err(error).context(format!(
+                        "恢复系统代理原配置失败，且无法保存补偿记录（{save_error:#}）；归属记录已保留，请手动检查系统代理设置"
+                    ));
+                }
+                return Err(error).context("恢复系统代理原配置失败");
+            }
         }
-        clear_ownership(home).context("已恢复系统代理原配置，但清理归属记录失败")
     } else {
         disable_fn().context("关闭系统代理失败")?;
         clear_ownership(home).context("系统代理已关闭，但清理归属记录失败")
@@ -1938,6 +1974,97 @@ mod tests {
         .unwrap();
         assert!(restored);
         assert!(!ownership_path(&home).exists() && !compensation_path(&home).exists());
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn non_cancel_partial_restore_failure_keeps_retryable_compensation() {
+        let home = temp_home();
+        let address = "127.0.0.1:31181";
+        let original = OriginalSystemProxy {
+            proxy_enable: Some(0),
+            proxy_server: Some("proxy.corp:8080".into()),
+            ..Default::default()
+        };
+        let applied = windows_observed(Some(1), address, Some("localhost"));
+        let record = SystemProxyOwnership::with_observation(
+            address,
+            Some(original.clone()),
+            Some(applied.clone()),
+        )
+        .unwrap();
+        save_record(&home, &record).unwrap();
+        let live = RefCell::new(applied.clone());
+        let error = disable_with_backend(
+            &home,
+            || unreachable!(),
+            |saved| {
+                assert_eq!(saved, &original);
+                assert!(
+                    compensation_path(&home).exists(),
+                    "the rollback journal must exist before the live restore starts"
+                );
+                // Simulate a restore that already changed ProxyServer before a
+                // non-cancel command error. The ownership check can no longer
+                // match, so only the compensation journal can make retry safe.
+                live.replace(windows_observed(
+                    Some(1),
+                    "proxy.corp:8080",
+                    Some("localhost"),
+                ));
+                bail!("模拟系统代理命令失败")
+            },
+            || Ok(enabled_status_with(live.borrow().clone())),
+        )
+        .unwrap_err();
+        assert!(!error.is::<OperationCancelled>());
+        assert!(format!("{error:#}").contains("模拟系统代理命令失败"));
+        assert_eq!(load_ownership(&home).unwrap(), Some(record));
+        let compensation = load_compensation(&home).unwrap().unwrap();
+        assert_eq!(compensation.reason, "restore_failed");
+        assert!(compensation.restored_fields.is_empty());
+
+        let restored = recover_compensation_with(
+            &home,
+            |saved| {
+                assert_eq!(saved, &original);
+                live.replace(original_observation(saved));
+                Ok(())
+            },
+            || Ok(enabled_status_with(live.borrow().clone())),
+        )
+        .unwrap();
+        assert!(restored);
+        assert!(!ownership_path(&home).exists() && !compensation_path(&home).exists());
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn successful_restore_clears_presaved_compensation() {
+        let home = temp_home();
+        let address = "127.0.0.1:31181";
+        let original = OriginalSystemProxy {
+            proxy_enable: Some(0),
+            proxy_server: Some("proxy.corp:8080".into()),
+            ..Default::default()
+        };
+        let applied = windows_observed(Some(1), address, Some("localhost"));
+        let record = SystemProxyOwnership::with_observation(
+            address,
+            Some(original),
+            Some(applied.clone()),
+        )
+        .unwrap();
+        save_record(&home, &record).unwrap();
+        disable_with_backend(
+            &home,
+            || unreachable!(),
+            |_| Ok(()),
+            || Ok(enabled_status_with(applied.clone())),
+        )
+        .unwrap();
+        assert!(load_ownership(&home).unwrap().is_none());
+        assert!(!compensation_path(&home).exists());
         let _ = fs::remove_dir_all(home);
     }
 

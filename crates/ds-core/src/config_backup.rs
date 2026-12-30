@@ -14,7 +14,9 @@ use crate::config::Config;
 
 pub const CONFIG_BACKUP_FORMAT: &str = "dev-sidecar-gpui.config-backup";
 pub const CONFIG_BACKUP_VERSION: u32 = 1;
-pub const CONFIG_BACKUP_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Keep backups large enough for the largest configuration accepted by the
+/// store, including JSON metadata and pretty-printing overhead.
+pub const CONFIG_BACKUP_MAX_BYTES: usize = crate::config::MAX_CONFIG_FILE_BYTES * 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -88,7 +90,13 @@ pub fn export_config_backup(config: &Config, created_unix: u64) -> Result<String
         checksum_sha256,
         config: config.clone(),
     };
-    serde_json::to_string_pretty(&wire).context("无法序列化完整配置备份")
+    let text = serde_json::to_string_pretty(&wire).context("无法序列化完整配置备份")?;
+    if text.len() > CONFIG_BACKUP_MAX_BYTES {
+        bail!(
+            "配置备份超过 {CONFIG_BACKUP_MAX_BYTES} 字节上限，无法导出；请减少规则正文或描述后再试"
+        );
+    }
+    Ok(text)
 }
 
 /// Strictly parse a local backup, rejecting unknown fields, mismatched
@@ -209,6 +217,24 @@ mod tests {
         assert!(parse_config_backup(&serde_json::to_string(&wire).unwrap()).is_err());
         assert!(parse_config_backup("").is_err());
         assert!(parse_config_backup(&" ".repeat(CONFIG_BACKUP_MAX_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn backup_export_rejects_text_over_limit() {
+        let mut config = Config::default();
+        config.rules[0].description = "x".repeat(CONFIG_BACKUP_MAX_BYTES);
+        let error = export_config_backup(&config, 42).unwrap_err();
+        assert!(error.to_string().contains("字节上限"));
+    }
+
+    #[test]
+    fn backup_roundtrips_config_beyond_old_four_mib_limit() {
+        let mut config = Config::default();
+        config.rules[0].description = "x".repeat(5 * 1024 * 1024);
+        let text = export_config_backup(&config, 42).unwrap();
+        assert!(text.len() > 4 * 1024 * 1024);
+        let parsed = parse_config_backup(&text).unwrap();
+        assert_eq!(parsed.config, config);
     }
 
     #[test]

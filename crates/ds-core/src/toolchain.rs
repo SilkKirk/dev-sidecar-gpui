@@ -335,16 +335,10 @@ impl ToolchainManager {
         fs::create_dir_all(&self.state_dir)
             .with_context(|| format!("无法创建工具配置快照目录 {}", self.state_dir.display()))?;
         let path = self.state_dir.join(".operations.lock");
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&path)
+        let file = crate::state_file::open_private_lock(&path)
             .with_context(|| format!("无法打开工具配置操作锁 {}", path.display()))?;
         file.lock()
             .with_context(|| format!("无法获取工具配置操作锁 {}", path.display()))?;
-        restrict_private_permissions(&path);
         Ok(OperationLock { _file: file })
     }
 
@@ -1107,7 +1101,8 @@ fn normalize_package_source_url(source_url: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-/// Build a copy-only, process-scoped environment snippet for npm/pip's package source.
+/// Build a copy-only, process-scoped environment snippet for npm/pip/Yarn's
+/// package source.
 ///
 /// This function only formats text: it never writes files, environment variables, or the
 /// registry, and it never executes a shell. The URL goes through the same HTTPS/no-credentials/
@@ -1134,8 +1129,14 @@ pub fn package_source_environment_snippet(
         Tool::Npm => "NPM_CONFIG_REGISTRY",
         Tool::Pip => "PIP_INDEX_URL",
         Tool::Git => bail!("Git 不使用包源环境变量片段"),
-        Tool::YarnClassic => bail!("Yarn Classic 当前不生成包源环境变量片段"),
-        Tool::YarnBerry => bail!("Yarn Berry 当前不生成包源环境变量片段"),
+        // Yarn Classic documents npm-compatible configuration through
+        // `npm_config_*` environment variables. Keep the documented lowercase
+        // key; Windows environment lookup is case-insensitive, POSIX Yarn
+        // expects this spelling.
+        Tool::YarnClassic => "npm_config_registry",
+        // Yarn Berry maps settings to YARN_* snake-case environment variables;
+        // `npmRegistryServer` therefore becomes YARN_NPM_REGISTRY_SERVER.
+        Tool::YarnBerry => "YARN_NPM_REGISTRY_SERVER",
     };
     Ok(match shell {
         ShellFlavor::PowerShell => format!("$env:{variable} = '{normalized}'"),
@@ -1385,7 +1386,17 @@ fn create_target_temp(path: &Path) -> Result<(PathBuf, fs::File)> {
             ".{file_name}.ds-tmp-{}-{nonce}-{sequence}",
             std::process::id()
         ));
-        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        // The temporary target file contains the user's existing config
+        // (possibly credentials) before the final permissions are restored,
+        // so create it privately on Unix instead of relying on umask.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temp) {
             Ok(file) => return Ok((temp, file)),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => collision = Some(error),
             Err(error) => {
@@ -1900,15 +1911,6 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     crate::state_file::write_private_atomic(path, bytes).context("无法写入工具配置快照")
 }
 
-#[cfg(unix)]
-fn restrict_private_permissions(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-}
-
-#[cfg(not(unix))]
-fn restrict_private_permissions(_path: &Path) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2073,7 +2075,8 @@ mod tests {
                 "https://registry.yarnpkg.com/",
                 ShellFlavor::PowerShell
             )
-            .is_err()
+            .unwrap()
+            .contains("npm_config_registry")
         );
 
         let externally_modified = format!(
@@ -2125,7 +2128,8 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), sourced);
         assert!(
             package_source_environment_snippet(Tool::YarnClassic, source, ShellFlavor::Posix)
-                .is_err()
+                .unwrap()
+                .contains("npm_config_registry")
         );
 
         manager.apply(Tool::YarnClassic, proxy).unwrap();
@@ -2274,7 +2278,8 @@ mod tests {
                 "https://registry.yarnpkg.com/",
                 ShellFlavor::Posix
             )
-            .is_err()
+            .unwrap()
+            .contains("YARN_NPM_REGISTRY_SERVER")
         );
 
         let externally_modified = format!(
@@ -2320,7 +2325,9 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), sourced);
         assert!(
-            package_source_environment_snippet(Tool::YarnBerry, source, ShellFlavor::Cmd).is_err()
+            package_source_environment_snippet(Tool::YarnBerry, source, ShellFlavor::Cmd)
+                .unwrap()
+                .contains("YARN_NPM_REGISTRY_SERVER")
         );
 
         manager.apply(Tool::YarnBerry, proxy).unwrap();
@@ -2797,6 +2804,50 @@ mod tests {
             manager.inspect(Tool::Npm).state,
             ToolchainState::Invalid(_)
         ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn operation_lock_file_is_private_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root();
+        let manager = manager_for(&root);
+        manager
+            .apply(Tool::Npm, "http://127.0.0.1:45731")
+            .unwrap();
+        let mode = fs::metadata(
+            root.join("app-home")
+                .join("toolchain")
+                .join(".operations.lock"),
+        )
+        .unwrap()
+        .permissions()
+        .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "工具配置操作锁文件必须仅当前用户可读写");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_tool_config_file_is_private_and_existing_permissions_are_preserved() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::Npm).to_path_buf();
+        manager
+            .apply(Tool::Npm, "http://127.0.0.1:45732")
+            .unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "新建目标配置不应以默认宽权限落盘");
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        manager
+            .apply(Tool::Npm, "http://127.0.0.1:45733")
+            .unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640, "已有目标配置权限必须保持不变");
         let _ = fs::remove_dir_all(root);
     }
 
@@ -3411,6 +3462,42 @@ mod tests {
             .unwrap(),
             "export PIP_INDEX_URL='https://pypi.tuna.tsinghua.edu.cn/simple/'"
         );
+        assert_eq!(
+            package_source_environment_snippet(
+                Tool::YarnClassic,
+                "https://registry.npmmirror.com/",
+                ShellFlavor::PowerShell
+            )
+            .unwrap(),
+            "$env:npm_config_registry = 'https://registry.npmmirror.com/'"
+        );
+        assert_eq!(
+            package_source_environment_snippet(
+                Tool::YarnClassic,
+                "https://registry.npmmirror.com/",
+                ShellFlavor::Posix
+            )
+            .unwrap(),
+            "export npm_config_registry='https://registry.npmmirror.com/'"
+        );
+        assert_eq!(
+            package_source_environment_snippet(
+                Tool::YarnBerry,
+                "https://registry.npmmirror.com/",
+                ShellFlavor::Cmd
+            )
+            .unwrap(),
+            "set \"YARN_NPM_REGISTRY_SERVER=https://registry.npmmirror.com/\""
+        );
+        assert_eq!(
+            package_source_environment_snippet(
+                Tool::YarnBerry,
+                "https://registry.npmmirror.com/",
+                ShellFlavor::Posix
+            )
+            .unwrap(),
+            "export YARN_NPM_REGISTRY_SERVER='https://registry.npmmirror.com/'"
+        );
         assert!(
             package_source_environment_snippet(
                 Tool::Git,
@@ -3447,11 +3534,7 @@ mod tests {
                     ShellFlavor::Posix,
                 ] {
                     let snippet = package_source_environment_snippet(tool, url, shell);
-                    if matches!(tool, Tool::Npm | Tool::Pip) {
-                        assert!(snippet.unwrap().contains(url));
-                    } else {
-                        assert!(snippet.is_err());
-                    }
+                    assert!(snippet.unwrap().contains(url));
                 }
                 assert!(!slugs.contains(&slug));
                 assert!(!urls.contains(&url));

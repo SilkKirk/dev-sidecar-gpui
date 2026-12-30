@@ -1,7 +1,7 @@
 use std::{
     env,
     ffi::OsString,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::Read,
     net::IpAddr,
     path::{Path, PathBuf},
@@ -479,12 +479,9 @@ impl ConfigStore {
 
     fn acquire_save_lock(&self) -> Result<File> {
         let path = self.home.join(".config.json5.lock");
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&path)
+        // The lock file is application-owned state: create it privately
+        // (Unix 0600, Windows protected DACL) before taking the OS lock.
+        let file = crate::state_file::open_private_lock(&path)
             .with_context(|| format!("无法打开配置保存锁 {}", path.display()))?;
         file.lock()
             .with_context(|| format!("无法获取配置保存锁 {}", path.display()))?;
@@ -931,6 +928,22 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(".config.json5.tmp-")
         }));
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn save_lock_file_is_private_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = temp_home();
+        let store = ConfigStore::new(home.clone());
+        store.save(&Config::default()).unwrap();
+        let mode = fs::metadata(home.join(".config.json5.lock"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "配置保存锁文件必须仅当前用户可读写");
         let _ = fs::remove_dir_all(home);
     }
 
