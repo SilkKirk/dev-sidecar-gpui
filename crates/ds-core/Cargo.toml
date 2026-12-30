@@ -21,7 +21,6 @@ json5.workspace = true
 # parser on the last compatible 2.8.x release until json5 is updated.
 pest = "=2.8.8"
 pest_derive = "=2.8.8"
-pest_generator = "=2.8.8"
 chrono = { version = "0.4", features = ["clock"] }
 httparse = "1"
 rcgen = { version = "0.14.12", features = ["ring", "pem", "x509-parser"] }
