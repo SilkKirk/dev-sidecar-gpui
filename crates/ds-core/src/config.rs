@@ -486,6 +486,22 @@ impl ConfigStore {
             .with_context(|| format!("无法保存配置 {}", path.display()))
     }
 
+    /// Preserve an unparseable or invalid `config.json5` as
+    /// `config.invalid.json5` before the UI falls back to defaults.
+    ///
+    /// The source is read through the same bounded, regular-file-only path as
+    /// normal loading and the backup is written with the private atomic writer,
+    /// so an oversized/hostile file cannot exhaust memory or expose sensitive
+    /// rule content through a default-permission copy.
+    pub fn backup_invalid_config(&self) -> Result<PathBuf> {
+        let source = self.config_path();
+        let bytes = read_config_file_bounded(&source)?;
+        let backup = self.home.join("config.invalid.json5");
+        crate::state_file::write_private_atomic(&backup, &bytes)
+            .with_context(|| format!("无法备份无效配置到 {}", backup.display()))?;
+        Ok(backup)
+    }
+
     fn acquire_save_lock(&self) -> Result<File> {
         let path = self.home.join(".config.json5.lock");
         // The lock file is application-owned state: create it privately
@@ -1103,6 +1119,40 @@ mod tests {
         fs::create_dir(&path).unwrap();
         assert!(store.load_or_init().is_err());
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn invalid_config_backup_is_private_and_bounded() {
+        let home = temp_home();
+        let store = ConfigStore::new(home.clone());
+        fs::create_dir_all(&home).unwrap();
+        let path = store.config_path();
+        let original = b"{ not valid json".to_vec();
+        fs::write(&path, &original).unwrap();
+
+        let backup = store.backup_invalid_config().unwrap();
+        assert_eq!(backup, home.join("config.invalid.json5"));
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&backup).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "无效配置备份必须仅当前用户可读写");
+        }
+
+        let oversized_home = temp_home();
+        let oversized_store = ConfigStore::new(oversized_home.clone());
+        fs::create_dir_all(&oversized_home).unwrap();
+        fs::write(
+            oversized_store.config_path(),
+            vec![b' '; MAX_CONFIG_FILE_BYTES + 1],
+        )
+        .unwrap();
+        assert!(oversized_store.backup_invalid_config().is_err());
+        assert!(!oversized_home.join("config.invalid.json5").exists());
+
+        let _ = fs::remove_dir_all(home);
+        let _ = fs::remove_dir_all(oversized_home);
     }
 
     #[test]

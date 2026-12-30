@@ -563,13 +563,9 @@ impl DevSidecarApp {
         let (config, mut notice, config_origin) = match store.load_or_init() {
             Ok(config) => (config, None, config_origin_for(config_path_existed, true)),
             Err(error) => {
-                let backup = home.join("config.invalid.json5");
-                let backup_note = if store.config_path().exists()
-                    && std::fs::copy(store.config_path(), &backup).is_ok()
-                {
-                    format!("，原文件已备份为 {}", backup.display())
-                } else {
-                    String::new()
+                let backup_note = match store.backup_invalid_config() {
+                    Ok(backup) => format!("，原文件已备份为 {}", backup.display()),
+                    Err(_) => String::new(),
                 };
                 (
                     Config::default(),

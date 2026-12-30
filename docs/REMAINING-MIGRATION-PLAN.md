@@ -66,6 +66,8 @@
 
 > **W10 Git 配置命令有界等待（2026-12-30，PR #126，CI run 52691097546 通过）**：工具链写入/清理 Git 配置的 `git config --file` 改经 `run_git_config_bounded` 执行：stdin 置空、stdout/stderr 独立线程排空且各仅保留 1 MiB、15 秒超时后 kill/wait 直接子进程并报错；新增超时终止测试。不承诺终止 Git 派生后代进程，不改变 Git 目标事务与冲突语义。
 
+> **W03/W09 无效配置备份私有化（2026-12-30，待 CI）**：`ConfigStore::backup_invalid_config` 复用有界普通文件读取与共享私有原子写入器，UI 不再使用无界 `std::fs::copy`；超限/非普通文件不生成备份，Unix 0600/Windows 受保护 DACL。新增边界与权限测试。
+
 > **W03 锁文件私有化与输入上限校验（2026-12-30，PR #126，CI run 52691097546 通过）**：`.config.json5.lock` 与 `toolchain/.operations.lock` 改由共享私有锁原语 `state_file::open_private_lock` 创建（Unix 从创建起 0600、Windows 受保护 DACL），并补 Unix 0600 测试；不再先以默认权限打开再补权限。工具链目标配置写前临时文件在 Unix 从创建起 0600，新建目标为 0600，已有目标替换前恢复原权限（不修改 ACL）。`Config::validate` 新增 `server.max_header_bytes`（256..=1048576）、`server.max_request_body_bytes`（1..=268435456）与 `server.default_timeout_ms` 上限（≤86400000）范围校验，拒绝 0、过小或超出上限的配置。锁文件仍为空文件、只用于跨进程串行。
 
 ## 1. 结论与执行顺序
