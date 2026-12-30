@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: write
 
 jobs:
   clippy:
@@ -30,16 +31,17 @@ jobs:
           cargo clippy -p ds-core --all-targets --message-format=short -- -D warnings > clippy.out 2>&1
           status=$?
           if [ $status -ne 0 ]; then
-            matches=$(grep -E '^(warning|error)(\[|:)' clippy.out | head -n 20)
-            if [ -n "$matches" ]; then
-              printf '%s\n' "$matches" | while IFS= read -r line; do
-                echo "::error::$line"
-              done
-            else
-              tail -n 40 clippy.out | while IFS= read -r line; do
-                echo "::error::$line"
-              done
-            fi
-            tail -n 120 clippy.out
+            tail -n 300 clippy.out
             exit $status
           fi
+      - name: Post clippy output
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f clippy.out ]; then
+            tail -n 300 clippy.out > comment.txt
+          else
+            echo "no clippy.out produced" > comment.txt
+          fi
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.txt
