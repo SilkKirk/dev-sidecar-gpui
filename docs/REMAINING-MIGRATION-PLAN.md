@@ -58,15 +58,15 @@
 
 > **W04 系统代理操作协作取消（2026-12-29）**：PR #125（[CI 52439405424](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/52439405424)，Windows 核心 346 / 界面 19、Ubuntu 核心 348，通过）支持在命令或字段写入前取消。启用失败仍尝试补偿，完整快照恢复中途取消可保留重试记录；外部冲突拒绝覆盖。运行中的命令不强制中断，目标平台实机未测。
 
-> **W04 恢复失败补偿、Linux GNOME 检测与备份上限（2026-12-29，待 CI）**：完整快照恢复开始前先保存 `reason = "restore_failed"` 的私有补偿记录，成功后清理；恢复中取消时更新为 `restore_cancelled`，重试继续按逐字段冲突检查；Linux 按桌面会话环境变量识别 GNOME，非 GNOME 返回不支持且不执行 `gsettings`；系统代理界面文案改为“恢复原配置”；规则包与完整配置备份上限提升到 16 MiB（`MAX_CONFIG_FILE_BYTES * 2`），导出与导入统一校验。仍需目标平台实机验证与 CI 结果。
+> **W04 恢复失败补偿、Linux GNOME 检测与备份上限（2026-12-29，PR #126，CI run 52691097546 通过）**：完整快照恢复开始前先保存 `reason = "restore_failed"` 的私有补偿记录，成功后清理；恢复中取消时更新为 `restore_cancelled`，重试继续按逐字段冲突检查；Linux 按桌面会话环境变量识别 GNOME，非 GNOME 返回不支持且不执行 `gsettings`；系统代理界面文案改为“恢复原配置”；规则包与完整配置备份上限提升到 16 MiB（`MAX_CONFIG_FILE_BYTES * 2`），导出与导入统一校验。仍需目标平台实机验证与 CI 结果。
 
-> **W11 Yarn 包源环境片段（2026-12-29，待 CI）**：`package_source_environment_snippet` 增加 Yarn Classic `npm_config_registry`（Yarn 1 的 npm 配置兼容环境变量）与 Yarn Berry `YARN_NPM_REGISTRY_SERVER`，复用同一 HTTPS/无凭据/无查询/ASCII 白名单与三种 shell 格式；UI 工具链导出源允许 Yarn，三种 shell 均可生成。真实 Yarn CLI 与目标平台仍待实机验证。
+> **W11 Yarn 包源环境片段（2026-12-29，PR #126，CI run 52691097546 通过）**：`package_source_environment_snippet` 增加 Yarn Classic `npm_config_registry`（Yarn 1 的 npm 配置兼容环境变量）与 Yarn Berry `YARN_NPM_REGISTRY_SERVER`，复用同一 HTTPS/无凭据/无查询/ASCII 白名单与三种 shell 格式；UI 工具链导出源允许 Yarn，三种 shell 均可生成。真实 Yarn CLI 与目标平台仍待实机验证。
 
-> **W06 非 Windows 安装指引后台化（2026-12-29，待 CI）**：非 Windows 点击“安装证书”时 `CertificateAuthority::ensure` 改由后台线程 `ds-ca-guide` 执行，经 `CaCompletion::InstallGuide` 由 UI tick 显示手动信任指引/错误；线程创建失败回退同步；准备期间沿用 `cert_install_running` 拒绝并发证书操作。GPUI 非 Windows 平台仍未构建验证，真实平台指引需实机确认。
+> **W06 非 Windows 安装指引后台化（2026-12-29，PR #126，CI run 52691097546 通过）**：非 Windows 点击“安装证书”时 `CertificateAuthority::ensure` 改由后台线程 `ds-ca-guide` 执行，经 `CaCompletion::InstallGuide` 由 UI tick 显示手动信任指引/错误；线程创建失败回退同步；准备期间沿用 `cert_install_running` 拒绝并发证书操作。GPUI 非 Windows 平台仍未构建验证，真实平台指引需实机确认。
 
-> **W10 Git 配置命令有界等待（2026-12-30，待 CI）**：工具链写入/清理 Git 配置的 `git config --file` 改经 `run_git_config_bounded` 执行：stdin 置空、stdout/stderr 独立线程排空且各仅保留 1 MiB、15 秒超时后 kill/wait 直接子进程并报错；新增超时终止测试。不承诺终止 Git 派生后代进程，不改变 Git 目标事务与冲突语义。
+> **W10 Git 配置命令有界等待（2026-12-30，PR #126，CI run 52691097546 通过）**：工具链写入/清理 Git 配置的 `git config --file` 改经 `run_git_config_bounded` 执行：stdin 置空、stdout/stderr 独立线程排空且各仅保留 1 MiB、15 秒超时后 kill/wait 直接子进程并报错；新增超时终止测试。不承诺终止 Git 派生后代进程，不改变 Git 目标事务与冲突语义。
 
-> **W03 锁文件私有化与输入上限校验（2026-12-30，待 CI）**：`.config.json5.lock` 与 `toolchain/.operations.lock` 改由共享私有锁原语 `state_file::open_private_lock` 创建（Unix 从创建起 0600、Windows 受保护 DACL），并补 Unix 0600 测试；不再先以默认权限打开再补权限。工具链目标配置写前临时文件在 Unix 从创建起 0600，新建目标为 0600，已有目标替换前恢复原权限（不修改 ACL）。`Config::validate` 新增 `server.max_header_bytes`（256..=1048576）、`server.max_request_body_bytes`（1..=268435456）与 `server.default_timeout_ms` 上限（≤86400000）范围校验，拒绝 0、过小或超出上限的配置。锁文件仍为空文件、只用于跨进程串行。
+> **W03 锁文件私有化与输入上限校验（2026-12-30，PR #126，CI run 52691097546 通过）**：`.config.json5.lock` 与 `toolchain/.operations.lock` 改由共享私有锁原语 `state_file::open_private_lock` 创建（Unix 从创建起 0600、Windows 受保护 DACL），并补 Unix 0600 测试；不再先以默认权限打开再补权限。工具链目标配置写前临时文件在 Unix 从创建起 0600，新建目标为 0600，已有目标替换前恢复原权限（不修改 ACL）。`Config::validate` 新增 `server.max_header_bytes`（256..=1048576）、`server.max_request_body_bytes`（1..=268435456）与 `server.default_timeout_ms` 上限（≤86400000）范围校验，拒绝 0、过小或超出上限的配置。锁文件仍为空文件、只用于跨进程串行。
 
 ## 1. 结论与执行顺序
 
@@ -201,7 +201,7 @@
 - **先做低风险：** npm/pip 的 POSIX shell 临时片段，沿用 HTTPS/无凭据/无查询与字符白名单，正确单引号转义，只复制当前 shell、不写环境。
 - **再做明确适配：** Yarn（区分 Classic 与 Berry 配置格式，不能套用 npm 文件规则）、更多经核验的 HTTPS npm/pip 预设、Git 按 URL 的主机/域级 no-proxy；每个工具独立快照/冲突测试，共用快照不互相回退。
 - **不迁：** `trusted-host`/关闭 TLS 校验/自动写工具信任库；npm/pip 持久环境变量写入继续按 RFC 5.4 冻结，Git no-proxy 也不等于允许写全局代理环境。
-- **实施状态（2026-12-26）：** POSIX shell 包源片段由 PR #76 完成；Yarn 1.x Classic 用户级代理配置（`~/.yarnrc` 的 `proxy`/`https-proxy`，独立 Classic 语法，复用现有快照/意图/跨进程锁/冲突/崩溃恢复）由 PR #90 完成（run `51934157921` Windows 291 / Ubuntu 293 passed，新增 3 项）；Yarn Berry 用户主目录 `~/.yarnrc.yml` 顶层 `httpProxy`/`httpsProxy` 适配由 PR #91 完成（独立顶层 YAML 行编辑，保留嵌套设置/注释/其他键，run `51936326267` Windows 294 / Ubuntu 296 passed，新增 3 项）。Yarn 包源与脱敏观察由 PR #93 补齐（run `51940829348` Windows 298 / Ubuntu 300 passed，新增 3 项）；Yarn 环境变量片段由 2026-12-29 修改补齐（Classic `npm_config_registry`、Berry `YARN_NPM_REGISTRY_SERVER`，待 CI/实机验证），Berry 不修改项目级 rc，项目/更近层 `.yarnrc.yml` 可能覆盖用户级设置。更多经核验的 npm/pip 预设已由 PR #92 扩展并集中到 core（npm 官方/npmmirror/腾讯云/华为云，pip 官方/清华/阿里云/腾讯云/华为云；run `51938627886` Windows 295 / Ubuntu 297 passed，新增 1 项；静态 URL 校验与镜像当前可用性/完整性背书不同）；Git 按 URL 的主机/域级 no-proxy 已由 PR #94 提供显式 `toolchain.git_no_proxy`（run `51947073527` Windows 302 / Ubuntu 304 passed，新增配置与 Git 行为/恢复/篡改 4 项测试；真实远程 Git 网络与 GUI 未实机验证）；真实 Yarn 1.x/Berry CLI、项目 rc 覆盖、镜像下载与 GPUI 交互未实机验证。
+- **实施状态（2026-12-26）：** POSIX shell 包源片段由 PR #76 完成；Yarn 1.x Classic 用户级代理配置（`~/.yarnrc` 的 `proxy`/`https-proxy`，独立 Classic 语法，复用现有快照/意图/跨进程锁/冲突/崩溃恢复）由 PR #90 完成（run `51934157921` Windows 291 / Ubuntu 293 passed，新增 3 项）；Yarn Berry 用户主目录 `~/.yarnrc.yml` 顶层 `httpProxy`/`httpsProxy` 适配由 PR #91 完成（独立顶层 YAML 行编辑，保留嵌套设置/注释/其他键，run `51936326267` Windows 294 / Ubuntu 296 passed，新增 3 项）。Yarn 包源与脱敏观察由 PR #93 补齐（run `51940829348` Windows 298 / Ubuntu 300 passed，新增 3 项）；Yarn 环境变量片段由 2026-12-29 修改补齐（Classic `npm_config_registry`、Berry `YARN_NPM_REGISTRY_SERVER`，CI run 52691097546 通过，实机验证待做），Berry 不修改项目级 rc，项目/更近层 `.yarnrc.yml` 可能覆盖用户级设置。更多经核验的 npm/pip 预设已由 PR #92 扩展并集中到 core（npm 官方/npmmirror/腾讯云/华为云，pip 官方/清华/阿里云/腾讯云/华为云；run `51938627886` Windows 295 / Ubuntu 297 passed，新增 1 项；静态 URL 校验与镜像当前可用性/完整性背书不同）；Git 按 URL 的主机/域级 no-proxy 已由 PR #94 提供显式 `toolchain.git_no_proxy`（run `51947073527` Windows 302 / Ubuntu 304 passed，新增配置与 Git 行为/恢复/篡改 4 项测试；真实远程 Git 网络与 GUI 未实机验证）；真实 Yarn 1.x/Berry CLI、项目 rc 覆盖、镜像下载与 GPUI 交互未实机验证。
 
 ### W12 规则包限额与一致性（FUP-17 剩余；S）
 
