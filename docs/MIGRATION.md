@@ -36,26 +36,26 @@
 | GitHub Release / archive / raw 镜像重定向 | ✅ 已实现 | 使用可替换的 `ghfast.top` 前缀 |
 | Google Fonts / AJAX / reCAPTCHA 改写 | ✅ 已实现 | 三个独立的 `rewrite_host` 规则 |
 | 阻断 / Mock / 直连放行 | ✅ 已实现 | `block` / `mock` / `pass` |
-| 本地 CA 与叶证书 | ✅ 已实现 | 只对命中规则的主机签发；CA PEM 与提交意图读取有 1 MiB/256 KiB 有界上限；GPUI 启动 CA 准备与“重新生成根证书”已后台化（单在途、过期结果丢弃），Windows 安装/移除流程中的 `ensure` 也已移入后台线程（非 Windows 安装提示分支仍同步） |
+| 本地 CA 与叶证书 | ✅ 已实现 | 只对命中规则的主机签发；CA PEM 与提交意图读取有 1 MiB/256 KiB 有界上限；GPUI 启动 CA 准备与“重新生成根证书”已后台化（单在途、过期结果丢弃），Windows 安装/移除流程中的 `ensure` 也已移入后台线程；非 Windows 安装提示分支的 `ensure` 同样后台执行（线程创建失败回退同步） |
 | HTTPS MITM | ✅ 已实现（按需） | 与上游默认“广泛拦截”不同 |
 | HTTP/HTTPS 单端口代理 | ✅ 已实现 | 默认 `127.0.0.1:31181`；GPUI 启动代理在后台线程 `ds-proxy-start` 执行（启动期间提示/等待，线程启动失败报错且不启动） |
 | 规则热更新 | ✅ 已实现 | 切换开关时原子替换规则表；保存/热更新失败回滚内存并尝试恢复旧运行表，热表回滚失败时同时报告两个错误并提示重启代理 |
 | 流量统计 / 最近请求 / JSONL 日志 | ✅ 已实现；可靠性待补 | 查询串与请求头不落盘；默认 16 MiB/保留 4 份轮转、私有权限、跨进程 OS 文件锁与写失败健康告警（W08）已实现；真实磁盘满/只读挂载/ACL 拒绝与多进程长跑仍待实机验证 |
 | 原生桌面 UI | ✅ 已实现 | 八个页面；无 Vue/WebView |
 | 只读当前生效概览 | ✅ 已实现（只读，未实机验证） | 关于页展示配置来源（现有文件/首次生成/失败回退默认）、已保存与运行中实际监听、当前内存行为配置、规则启用数、工具链 Applied/Modified/Invalid 计数、系统代理能力/读取状态/归属标记及未验证边界；不编辑 JSON5、不写配置。首批 `ds-gpui` 纯逻辑测试覆盖来源与监听/健康摘要，不测渲染细节 |
-| Windows 当前用户系统代理 | ✅ 已实现（老版本可恢复性仍有边界） | 启动自动/手动设置，停止/退出恢复；启用/恢复先写 `ProxyServer`/`ProxyOverride` 最后写 `ProxyEnable`；可在注册表字段写入前取消，若完整快照恢复中途取消则尝试保留补偿记录供重试；原值快照/恢复仅 fake 与静态核对，真实注册表重启仍待用户实机；状态读取/解析失败已改为可观察错误，不再伪装未开启，完整事务见新方案 W04；Windows 快照按字段限长（`ProxyServer` 8 KiB、`ProxyOverride` 原值与 `applied` 256 KiB），`system_proxy.bypass` 在配置加载/保存时即按共享规则校验 |
-| Git / npm / pip / Yarn Classic / Yarn Berry 本地代理配置 | ✅ 已实现（工具链迁移增量） | 显式应用、状态检查与快照恢复；代理动作只写用户级代理键，不关闭 TLS 校验、不写环境变量（包源有独立显式预设，Yarn 不生成片段）；Yarn Classic 支持 `~/.yarnrc` 的 `proxy`/`https-proxy`/`registry`，Yarn Berry 支持用户主目录 `~/.yarnrc.yml` 顶层 `httpProxy`/`httpsProxy`/`npmRegistryServer`（不改项目级 rc，可能被更近层配置覆盖），两者复用快照与脱敏展示；Git 可按 `toolchain.git_no_proxy` 写入精确主机/单标签 `*` 的 URL 级空代理覆盖并随快照清理旧覆盖；应用私有快照用原子私有写入，目标配置/快照/意图读取有 4 MiB/64 MiB 有界上限，Windows ACL 已实现但真实工具配置/崩溃恢复仍见新方案 W10；GPUI 应用代理/切换包源/恢复动作已后台化（单在途、过期结果丢弃，线程启动失败报错）；启动时的工具链恢复/状态检查也已后台化（`ds-toolchain-startup`，线程启动失败回退同步） |
+| Windows 当前用户系统代理 | ✅ 已实现（老版本可恢复性仍有边界） | 启动自动/手动设置，停止/退出恢复；启用/恢复先写 `ProxyServer`/`ProxyOverride` 最后写 `ProxyEnable`；可在注册表字段写入前取消，完整快照恢复开始前先保存补偿记录、成功后清理，取消时更新原因；原值快照/恢复仅 fake 与静态核对，真实注册表重启仍待用户实机；状态读取/解析失败已改为可观察错误，不再伪装未开启，完整事务见新方案 W04；Windows 快照按字段限长（`ProxyServer` 8 KiB、`ProxyOverride` 原值与 `applied` 256 KiB），`system_proxy.bypass` 在配置加载/保存时即按共享规则校验 |
+| Git / npm / pip / Yarn Classic / Yarn Berry 本地代理配置 | ✅ 已实现（工具链迁移增量） | 显式应用、状态检查与快照恢复；代理动作只写用户级代理键，不关闭 TLS 校验、不写环境变量（包源有独立显式预设，Yarn Classic 使用 `npm_config_registry`、Yarn Berry 使用 `YARN_NPM_REGISTRY_SERVER` 生成当前 shell 临时片段）；Yarn Classic 支持 `~/.yarnrc` 的 `proxy`/`https-proxy`/`registry`，Yarn Berry 支持用户主目录 `~/.yarnrc.yml` 顶层 `httpProxy`/`httpsProxy`/`npmRegistryServer`（不改项目级 rc，可能被更近层配置覆盖），两者复用快照与脱敏展示；Git 可按 `toolchain.git_no_proxy` 写入精确主机/单标签 `*` 的 URL 级空代理覆盖并随快照清理旧覆盖；应用私有快照用原子私有写入，目标配置/快照/意图读取有 4 MiB/64 MiB 有界上限，Windows ACL 已实现但真实工具配置/崩溃恢复仍见新方案 W10；GPUI 应用代理/切换包源/恢复动作已后台化（单在途、过期结果丢弃，线程启动失败报错）；启动时的工具链恢复/状态检查也已后台化（`ds-toolchain-startup`，线程启动失败回退同步） |
 | npm / pip / Yarn HTTPS 包源预设切换 | ✅ 已实现（工具链迁移增量） | npm 官方/npmmirror/腾讯云/华为云（registry）、pip 官方/清华/阿里云/腾讯云/华为云（[global] index-url）；Yarn Classic 复用 npm 预设写 `registry`，Yarn Berry 写顶层 `npmRegistryServer`；预设表由 core `package_source_presets` 统一提供并测试校验；显式按钮、HTTPS-only、与代理共用原文快照；仅管理 `registry`/`[global] index-url`，不清理其他范围或 extra 源；代理停止/退出只清除代理，显式包源持久保留至手动整体恢复；开发工具卡片只读脱敏展示当前文件实际源（区别于已应用快照） |
 | DoH 解析、候选 IP 延迟测速、GitHub 分层诊断 | ✅ 已实现（只读诊断） | 固定 `github.com:443`，手动触发；系统 DNS + DoH A 记录（AliDNS / DNSPod / 360 地区优先，Google / Cloudflare 国际回退）+ 最多 4 个候选 TCP 延迟 + TLS + HTTP；结果仅存内存 |
 | GitHub Actions 格式化/检查/测试/构建 | ✅ 已实现 | Windows fmt/clippy/test/build；另有 Ubuntu `ds-core` portable clippy/test（仅 fake/回环）；macOS 因托管 runner 排队不列当前必需门禁，本地不安装 Rust |
 | 自动 DNS 优选与上游路由切换 | ✅ 已实现（opt-in，默认关闭） | 固定 7 个 GitHub 白名单目标；系统 DNS + DoH 候选、逐候选 TCP + 可信 TLS + 最小 HTTP `HEAD /` 响应校验、30 分钟内存缓存；显式“应用最快 IP”后仅用于未被 `rewrite_host` 改写的原始目标，保留 Host/SNI 与证书校验；失败淘汰并回退一次系统 DNS；自动刷新仅在显式开启且代理运行时生效；不改系统 DNS/hosts |
 | 远程配置拉取与合并 | ❌ 未迁移 | 不自动信任远程规则 |
 | Tampermonkey / 响应脚本注入 | ❌ 未迁移 | 不做 JS 执行 |
-| npm 镜像环境变量自动化与 xget / free-eye 等插件 | 🟡 部分已迁移 | npm/pip 的 PowerShell/cmd 临时包源环境片段安全导出已完成（仅复制，不落盘不执行），Xget GitHub Release/archive 静态规则模板已完成（默认停用）；持久环境变量自动化、free-eye、远程插件/脚本与 Node 运行时未实现 |
+| npm 镜像环境变量自动化与 xget / free-eye 等插件 | 🟡 部分已迁移 | npm/pip/Yarn 的 PowerShell/cmd/POSIX 临时包源环境片段安全导出已完成（仅复制，不落盘不执行），Xget GitHub Release/archive 静态规则模板已完成（默认停用）；持久环境变量自动化、free-eye、远程插件/脚本与 Node 运行时未实现 |
 | P2P / 共享节点 | ❌ 未迁移（当前不立项） | 上游已有受解锁门控的完整子系统；本地缺少鉴权、密钥库、滥用治理与合规评估 |
 | ECH / Cloudflare 优选路由 | ❌ 未迁移 | 依赖较新的 TLS 扩展与网络探测；DNS 扩展边界见新方案 W18 |
 | 增强/Overwall 模式、PAC | 🚧 部分迁移 | 静态 PAC host 级只读预览/复制，可从剪贴板或显式选择的本地 UTF-8 文件导入明文/base64 GFWList 或 ABP 简单域名行（`||域名^`/无尾 `||域名` 与裸域名；仅内存、固定语法、1 MiB 有界读取、限额与计数，非完整引擎）；非正则精确/通配主机模式与规则匹配共用尾点归一化；不自动读取/下载/更新、不写系统设置、不驱动 Overwall |
-| macOS / Linux 自动系统代理 | 🚧 部分迁移（未实机验证） | 已有 networksetup/GNOME gsettings 命令后端与 fake runner 测试；状态读取/解析失败返回错误并显示为未知，不回落关闭；GNOME 保存/恢复六字段并比对完整受管字段，非 manual 时仍返回完整六字段观察但按禁用投影；macOS 保存/恢复每个启用服务的 HTTP/HTTPS 启用状态、端点与 bypass，启用/恢复先写全部启用服务的端点与绕过列表再统一切换状态，服务列表变化时拒绝恢复，禁用服务不触碰；已加入私有 `system_proxy/compensation.json` 持久补偿进度（归属/补偿记录读取为普通文件 + 1 MiB 有界读取）与按受管字段核验、外部冲突拒绝与可重试恢复，GPUI 的设为系统代理/恢复直连与状态读取已后台化并丢弃过期结果；停止/退出/重试恢复与启动对账也已后台化；portable 多命令操作已有 60 秒共享总预算（每条命令 `min(15 秒, 剩余)`）；系统页的设置和恢复支持在命令之间取消，已运行的命令不会被打断；仍缺平台级单步原子回滚与目标平台实机验证，其他桌面未支持。 |
+| macOS / Linux 自动系统代理 | 🚧 部分迁移（未实机验证） | 已有 networksetup/GNOME gsettings 命令后端与 fake runner 测试；状态读取/解析失败返回错误并显示为未知，不回落关闭；GNOME 保存/恢复六字段并比对完整受管字段，非 manual 时仍返回完整六字段观察但按禁用投影；macOS 保存/恢复每个启用服务的 HTTP/HTTPS 启用状态、端点与 bypass，启用/恢复先写全部启用服务的端点与绕过列表再统一切换状态，服务列表变化时拒绝恢复，禁用服务不触碰；已加入私有 `system_proxy/compensation.json` 持久补偿进度（归属/补偿记录读取为普通文件 + 1 MiB 有界读取）与按受管字段核验、外部冲突拒绝与可重试恢复，GPUI 的设为系统代理/恢复原配置与状态读取已后台化并丢弃过期结果；停止/退出/重试恢复与启动对账也已后台化；portable 多命令操作已有 60 秒共享总预算（每条命令 `min(15 秒, 剩余)`）；系统页的设置和恢复支持在命令之间取消，已运行的命令不会被打断；仍缺平台级单步原子回滚与目标平台实机验证；非 GNOME 桌面按运行时会话识别为不支持。 |
 | 开机自启 | ✅ 已实现（Windows 用户级，未实机验证） | 只管理 HKCU Run 的 `DevSidecarGPUI` 显式开关；非 Windows、托盘与登录后自动启代理未实现 |
 | 托盘、自动更新、安装包签名 | ❌ 未迁移 | 当前产物为单个未签名 `.exe`；Windows 用户级开机自启见上一行 |
 | HTTP/2、HTTP/3 | ❌ 未实现（RFC 4.5 预研完成，暂缓实现） | CONNECT 不透明 TCP 隧道可承载客户端到目标的 h2（不解析）；h3 为 QUIC/UDP，不能由当前 TCP CONNECT 承载。MITM 内层只解析 HTTP/1.1；未引入 h2/hyper/quinn，未广告 ALPN h2/h3。详见 `docs/RFC-4.5-HTTP2-HTTP3.md` |

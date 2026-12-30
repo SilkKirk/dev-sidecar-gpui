@@ -58,10 +58,18 @@
 
 > **W04 系统代理操作协作取消（2026-12-29）**：PR #125（[CI 52439405424](https://github.com/SilkKirk/dev-sidecar-gpui/actions/runs/52439405424)，Windows 核心 346 / 界面 19、Ubuntu 核心 348，通过）支持在命令或字段写入前取消。启用失败仍尝试补偿，完整快照恢复中途取消可保留重试记录；外部冲突拒绝覆盖。运行中的命令不强制中断，目标平台实机未测。
 
+> **W04 恢复失败补偿、Linux GNOME 检测与备份上限（2026-12-29，待 CI）**：完整快照恢复开始前先保存 `reason = "restore_failed"` 的私有补偿记录，成功后清理；恢复中取消时更新为 `restore_cancelled`，重试继续按逐字段冲突检查；Linux 按桌面会话环境变量识别 GNOME，非 GNOME 返回不支持且不执行 `gsettings`；系统代理界面文案改为“恢复原配置”；规则包与完整配置备份上限提升到 16 MiB（`MAX_CONFIG_FILE_BYTES * 2`），导出与导入统一校验。仍需目标平台实机验证与 CI 结果。
+
+> **W11 Yarn 包源环境片段（2026-12-29，待 CI）**：`package_source_environment_snippet` 增加 Yarn Classic `npm_config_registry`（Yarn 1 的 npm 配置兼容环境变量）与 Yarn Berry `YARN_NPM_REGISTRY_SERVER`，复用同一 HTTPS/无凭据/无查询/ASCII 白名单与三种 shell 格式；UI 工具链导出源允许 Yarn，三种 shell 均可生成。真实 Yarn CLI 与目标平台仍待实机验证。
+
+> **W06 非 Windows 安装指引后台化（2026-12-29，待 CI）**：非 Windows 点击“安装证书”时 `CertificateAuthority::ensure` 改由后台线程 `ds-ca-guide` 执行，经 `CaCompletion::InstallGuide` 由 UI tick 显示手动信任指引/错误；线程创建失败回退同步；准备期间沿用 `cert_install_running` 拒绝并发证书操作。GPUI 非 Windows 平台仍未构建验证，真实平台指引需实机确认。
+
+> **W03 锁文件私有化（2026-12-29，待 CI）**：`.config.json5.lock` 与 `toolchain/.operations.lock` 改由共享私有锁原语 `state_file::open_private_lock` 创建（Unix 从创建起 0600、Windows 受保护 DACL），并补 Unix 0600 测试；不再先以默认权限打开再补权限。工具链目标配置写前临时文件在 Unix 从创建起 0600，新建目标为 0600，已有目标替换前恢复原权限（不修改 ACL）。锁文件仍为空文件、只用于跨进程串行。
+
 ## 1. 结论与执行顺序
 
 1. **项目不是“主要功能还没写”。** `v0.7.1` 已累积发布 `v0.7.0` 之后合并的可靠性修复：系统代理归属与 Windows/GNOME 原值恢复、状态读取失败可见与未知值失败关闭、证书安装核验和 Windows 当前用户 Root 移除、配置备份/规则包应用、连接与请求速率上限、流式传输总时限、日志轮转与健康告警、跨进程日志文件锁、工具链跨进程锁/私有快照/崩溃事务等。不能重新计作待迁移，也不能直接拿旧版 `v0.7.0` 的二进制验证这些修复；仍应按本文保留可选隧道期限默认关闭与真实长连接待实机验证、统一剩余总预算、macOS 逐服务原值恢复的实机验证、CA 真实断电/系统 store 原子性边界与真实实机项等边界。
-2. **最先要补的是“可信基线”，不是扩充插件。** PR #18 的跨平台测试修复仍未合入；系统代理归属文件、CA 私钥和工具链快照存在本机敏感数据/崩溃一致性缺口；请求体读取、部分响应头/握手与收尾 I/O 还有一个超时旁路或原始头值入错误日志的问题。
+2. **最先要补的是“可信基线”，不是扩充插件。** 跨平台测试修复与 Ubuntu `ds-core` 门禁已落地（macOS 托管 runner 仍为外部阻塞）；系统代理归属文件、CA 私钥和工具链快照的本机敏感数据/崩溃一致性缺口已由 W03/W10 与后续 PR 补齐；请求体读取、响应头/握手与收尾 I/O 的超时旁路及原始头值入错误日志问题已由 W07 修复；恢复失败补偿已改为恢复前持久化。
 3. **第二批是完整事务和可恢复性。** 系统代理已有 Windows/GNOME/macOS 原值快照、状态未知失败关闭、完整受管字段归属比对与失败后的私有补偿进度（`system_proxy/compensation.json`：按字段核验、外部冲突拒绝、可重试恢复），portable 多命令操作已有 60 秒共享总预算；仍缺平台级单步原子回滚与强制中断正在运行的子进程/写入（已支持命令/字段间协作取消）；工具链目标/快照崩溃恢复已完成，CA 两文件进程中断恢复已由 PR #84 补齐，仍不等同真实断电/系统 store 原子性；Unix 系统代理的手动操作、状态读取、停止/退出/重试恢复与启动对账均已后台化。
 4. **高级能力按价值与设计门推进，不把它们混入可靠性修复。** 自定 TLS 根/系统根/mTLS、镜像 failover、工具链扩展、系统 PAC 各有独立威胁模型；父代理、代理环境变量/CA bundle、HTTP/2/3、ECH、Overwall、远程脚本、P2P 等不能因“剩余功能”一词被解释为已承诺实现。
 5. **建议顺序：** `W01–W03`（可信合并与危险写入）→ `W04–W10`（事务、超时、隐私、日志、验收）→ 按产品选择 `W11–W19` → `W20` 交付工程。每个工作包独立提交、独立回滚，不以一个大版本一次性推进。
@@ -73,8 +81,8 @@
 | 项目 | 本轮核实 |
 |---|---|
 | 最新发布 | `v0.8.0`（2026-12-27）的 Windows x64 未签名单文件 exe；保留 `v0.7.1` 的可靠性修复，并包含默认目录隔离、系统代理完整字段观察、`certutil`/CA 恢复与锁、每目标配额/可选隧道寿命、日志跨进程锁、Yarn/包源/Git no-proxy、只读生效概览、PAC 本地域名源导入与保存回滚等增量；主 CI run `51973228916`、Release ID `498609391`；仍不含系统 PAC 自动写入、持久环境变量自动化、统一剩余总预算与目标平台实机验证。 |
-| 源码 | 本地 HEAD 是已合并 PR 内容的等价文档分支；GitHub `main` 最新已合并到 PR #66。 |
-| 跨平台门禁 | CI 仍只有 Windows 的 fmt/clippy/test/build。PR #18（测试断言修复、Unix `ds-core` 检查矩阵）仍为 open，不能视为已合入。 |
+| 源码 | 当前分支 `feat/system-proxy-cancel` 基于本地 `main`（PR #120 基线），包含 #121–#125 与 2026-12-29 本分支未提交修改；未合入/未发布，实际完成度以源码、CI 与用户实机记录为准。 |
+| 跨平台门禁 | Windows 运行 fmt/clippy/test/build；Ubuntu `core-portability` 运行 `ds-core` clippy/test。macOS 托管 runner 仍因排队/启动问题未列入必需 matrix，不能视为已实机验证。 |
 | 验证边界 | CI 与源码只能证明构造和核心测试通过；真实注册表、`networksetup`、`gsettings`、`certutil`、剪贴板、文件对话框和代理生效均需用户实机确认。 |
 
 ### 2.2 已合并、无需重新立项
@@ -151,7 +159,7 @@
 - **本轮修改：** W03 的事务/权限与 reset 修复；为证书安装/移除及 hash/list 辅助命令统一有界等待、超时回收与可见状态，避免旧根被删却新根未成；界面在运行中重复点击只产生一个操作结果。Windows store 核验继续只声称“当前用户 Root 列表成员”，不声称系统策略/浏览器信任。
 - **保留边界：** 保留当前指纹两步移除、未知/旧根不静默清理；重置后的旧根仍由用户按指纹处理。非 Windows 自动安装/移除、链构建/浏览器信任验证是独立平台门，不在本工作包中偷偷加入。
 - **验收：** reset 故障注入保留旧根；命令超时/非零/部分匹配与重复点击均有结果；真实 Windows certutil 与 store 交互由用户确认，不在 CI 修改系统证书。
-- **实施状态（2026-12-26）：** certutil 有界执行/Root 列表核验与显式移除由 PR #81 补齐；两文件提交的私有意图与进程中断恢复由 PR #84 补齐（run `51911851778` Windows 275 / Ubuntu 276 passed，新增 5 项测试），仍不等同于真实断电/硬件损坏绝对持久性或系统证书 store 原子性。PR #87 新增公共 `ensure/reset` 的私有 `ca/.operations.lock` 独占 OS 锁（5 秒有界等待，覆盖恢复/读取/生成/提交；run `51926340189` Windows 283 / Ubuntu 285 passed，新增 2 项测试），协作本应用实例不再并发生成/重置 CA；锁不防外部工具绕过或删改锁/CA 文件，PR #111（run `52093784430` Windows `ds-core` 325 / `ds-gpui` 13、Ubuntu portable core 327 passed，新增 1 项 UI 纯逻辑测试）把 GPUI 启动 CA 准备与“重新生成根证书”移到后台线程（`ds-ca-init`/`ds-ca-reset`），UI tick 应用结果，单在途与过期结果丢弃、线程启动失败报错；Windows 安装/移除流程的 `ensure` 后续由 PR #112 移入后台线程（非 Windows 安装提示分支仍同步）。仍缺非 Windows 自动安装/完整信任验证及真实多进程压力/断电实机确认。
+- **实施状态（2026-12-26）：** certutil 有界执行/Root 列表核验与显式移除由 PR #81 补齐；两文件提交的私有意图与进程中断恢复由 PR #84 补齐（run `51911851778` Windows 275 / Ubuntu 276 passed，新增 5 项测试），仍不等同于真实断电/硬件损坏绝对持久性或系统证书 store 原子性。PR #87 新增公共 `ensure/reset` 的私有 `ca/.operations.lock` 独占 OS 锁（5 秒有界等待，覆盖恢复/读取/生成/提交；run `51926340189` Windows 283 / Ubuntu 285 passed，新增 2 项测试），协作本应用实例不再并发生成/重置 CA；锁不防外部工具绕过或删改锁/CA 文件，PR #111（run `52093784430` Windows `ds-core` 325 / `ds-gpui` 13、Ubuntu portable core 327 passed，新增 1 项 UI 纯逻辑测试）把 GPUI 启动 CA 准备与“重新生成根证书”移到后台线程（`ds-ca-init`/`ds-ca-reset`），UI tick 应用结果，单在途与过期结果丢弃、线程启动失败报错；Windows 安装/移除流程的 `ensure` 后续由 PR #112 移入后台线程；2026-12-29 修改将非 Windows 安装提示分支的 `ensure` 也移入后台线程 `ds-ca-guide`（线程创建失败回退同步，经 `CaCompletion::InstallGuide` 由 UI tick 显示手动信任指引）。仍缺非 Windows 自动安装/完整信任验证及真实多进程压力/断电实机确认。
 
 ### W07 传输时限、取消与剩余资源边界（FUP-21/36；L）
 
@@ -191,11 +199,11 @@
 - **先做低风险：** npm/pip 的 POSIX shell 临时片段，沿用 HTTPS/无凭据/无查询与字符白名单，正确单引号转义，只复制当前 shell、不写环境。
 - **再做明确适配：** Yarn（区分 Classic 与 Berry 配置格式，不能套用 npm 文件规则）、更多经核验的 HTTPS npm/pip 预设、Git 按 URL 的主机/域级 no-proxy；每个工具独立快照/冲突测试，共用快照不互相回退。
 - **不迁：** `trusted-host`/关闭 TLS 校验/自动写工具信任库；npm/pip 持久环境变量写入继续按 RFC 5.4 冻结，Git no-proxy 也不等于允许写全局代理环境。
-- **实施状态（2026-12-26）：** POSIX shell 包源片段由 PR #76 完成；Yarn 1.x Classic 用户级代理配置（`~/.yarnrc` 的 `proxy`/`https-proxy`，独立 Classic 语法，复用现有快照/意图/跨进程锁/冲突/崩溃恢复）由 PR #90 完成（run `51934157921` Windows 291 / Ubuntu 293 passed，新增 3 项）；Yarn Berry 用户主目录 `~/.yarnrc.yml` 顶层 `httpProxy`/`httpsProxy` 适配由 PR #91 完成（独立顶层 YAML 行编辑，保留嵌套设置/注释/其他键，run `51936326267` Windows 294 / Ubuntu 296 passed，新增 3 项）。Yarn 包源与脱敏观察由 PR #93 补齐（run `51940829348` Windows 298 / Ubuntu 300 passed，新增 3 项）；Yarn 环境变量片段仍拒绝，Berry 不修改项目级 rc，项目/更近层 `.yarnrc.yml` 可能覆盖用户级设置。更多经核验的 npm/pip 预设已由 PR #92 扩展并集中到 core（npm 官方/npmmirror/腾讯云/华为云，pip 官方/清华/阿里云/腾讯云/华为云；run `51938627886` Windows 295 / Ubuntu 297 passed，新增 1 项；静态 URL 校验与镜像当前可用性/完整性背书不同）；Git 按 URL 的主机/域级 no-proxy 已由 PR #94 提供显式 `toolchain.git_no_proxy`（run `51947073527` Windows 302 / Ubuntu 304 passed，新增配置与 Git 行为/恢复/篡改 4 项测试；真实远程 Git 网络与 GUI 未实机验证）；真实 Yarn 1.x/Berry CLI、项目 rc 覆盖、镜像下载与 GPUI 交互未实机验证。
+- **实施状态（2026-12-26）：** POSIX shell 包源片段由 PR #76 完成；Yarn 1.x Classic 用户级代理配置（`~/.yarnrc` 的 `proxy`/`https-proxy`，独立 Classic 语法，复用现有快照/意图/跨进程锁/冲突/崩溃恢复）由 PR #90 完成（run `51934157921` Windows 291 / Ubuntu 293 passed，新增 3 项）；Yarn Berry 用户主目录 `~/.yarnrc.yml` 顶层 `httpProxy`/`httpsProxy` 适配由 PR #91 完成（独立顶层 YAML 行编辑，保留嵌套设置/注释/其他键，run `51936326267` Windows 294 / Ubuntu 296 passed，新增 3 项）。Yarn 包源与脱敏观察由 PR #93 补齐（run `51940829348` Windows 298 / Ubuntu 300 passed，新增 3 项）；Yarn 环境变量片段由 2026-12-29 修改补齐（Classic `npm_config_registry`、Berry `YARN_NPM_REGISTRY_SERVER`，待 CI/实机验证），Berry 不修改项目级 rc，项目/更近层 `.yarnrc.yml` 可能覆盖用户级设置。更多经核验的 npm/pip 预设已由 PR #92 扩展并集中到 core（npm 官方/npmmirror/腾讯云/华为云，pip 官方/清华/阿里云/腾讯云/华为云；run `51938627886` Windows 295 / Ubuntu 297 passed，新增 1 项；静态 URL 校验与镜像当前可用性/完整性背书不同）；Git 按 URL 的主机/域级 no-proxy 已由 PR #94 提供显式 `toolchain.git_no_proxy`（run `51947073527` Windows 302 / Ubuntu 304 passed，新增配置与 Git 行为/恢复/篡改 4 项测试；真实远程 Git 网络与 GUI 未实机验证）；真实 Yarn 1.x/Berry CLI、项目 rc 覆盖、镜像下载与 GPUI 交互未实机验证。
 
 ### W12 规则包限额与一致性（FUP-17 剩余；S）
 
-- 对齐规则包与配置上限（支持完整 1024 条合法配置的导出/回读）并校准 4 MiB/字节限制；保留 v1 格式兼容。明确新 ID 默认停用、同 ID 替换、替换模式移除包外规则的既有语义；在最大规模、空/重复/同义、大小边界及回滚上补测试。此包不改规则匹配语义、不做远程规则信任。
+- 对齐规则包与配置上限（支持完整 1024 条合法配置的导出/回读）并校准 16 MiB/字节限制（覆盖 8 MiB 配置加载上限与 JSON 元数据/格式化开销）；保留 v1 格式兼容。明确新 ID 默认停用、同 ID 替换、替换模式移除包外规则的既有语义；在最大规模、空/重复/同义、大小边界及回滚上补测试。此包不改规则匹配语义、不做远程规则信任。
 
 ### W13 出站 TLS 信任配置（FUP-30；L，先设计门）
 
