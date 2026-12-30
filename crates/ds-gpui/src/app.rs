@@ -179,6 +179,13 @@ type CertRemovalSlot = Arc<Mutex<Option<Result<CertRemovalOutcome, String>>>>;
 
 /// Outcome of background CA material work polled by the UI tick.
 #[derive(Debug, Clone)]
+#[cfg(not(windows))]
+struct CaInstallGuide {
+    fingerprint: String,
+    cert_path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
 enum CaCompletion {
     Startup {
         result: Result<String, String>,
@@ -189,6 +196,12 @@ enum CaCompletion {
     },
     Fingerprint {
         fingerprint: String,
+    },
+    /// Non-Windows install path: `ensure` runs in the background and the UI
+    /// then shows the manual platform guide instead of blocking the caller.
+    #[cfg(not(windows))]
+    InstallGuide {
+        result: Result<CaInstallGuide, String>,
     },
 }
 
@@ -3073,6 +3086,23 @@ impl DevSidecarApp {
                 self.ca_fingerprint = Some(fingerprint);
                 self.ca_error = None;
             }
+            #[cfg(not(windows))]
+            CaCompletion::InstallGuide { result } => {
+                self.cert_install_running = false;
+                match result {
+                    Ok(guide) => {
+                        self.notice = Some(Notice::info(format!(
+                            "当前平台不会自动安装证书。请按系统指引手动信任 {}（证书中心提供路径与说明）",
+                            guide.cert_path.display()
+                        )));
+                        self.ca_fingerprint = Some(guide.fingerprint);
+                        self.ca_error = None;
+                    }
+                    Err(error) => {
+                        self.notice = Some(Notice::error(format!("无法准备根证书：{error}")));
+                    }
+                }
+            }
         }
     }
 
@@ -3091,21 +3121,48 @@ impl DevSidecarApp {
         }
         #[cfg(not(windows))]
         {
-            let ca = match CertificateAuthority::ensure(&self.home) {
-                Ok(ca) => ca,
-                Err(error) => {
-                    self.notice = Some(Notice::error(format!("无法准备根证书：{error:#}")));
-                    cx.notify();
-                    return;
+            // `ensure` may recover a pending CA intent or generate a new root;
+            // run it on a worker thread so the window does not block.
+            let home = self.home.clone();
+            let slot = self.ca_slot.clone();
+            let spawned = std::thread::Builder::new()
+                .name("ds-ca-guide".to_string())
+                .spawn(move || {
+                    let result = CertificateAuthority::ensure(&home)
+                        .map(|ca| CaInstallGuide {
+                            fingerprint: ca.fingerprint(),
+                            cert_path: ca.paths().cert.clone(),
+                        })
+                        .map_err(|error| format!("{error:#}"));
+                    let mut queue = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    queue.push(CaCompletion::InstallGuide { result });
+                });
+            match spawned {
+                Ok(_) => {
+                    self.cert_install_running = true;
+                    self.notice = Some(Notice::info("正在后台准备根证书并生成系统信任指引…"));
                 }
-            };
-            let cert_path = ca.paths().cert.clone();
-            self.notice = Some(Notice::info(format!(
-                "当前平台不会自动安装证书。请按系统指引手动信任 {}（证书中心提供路径与说明）",
-                cert_path.display()
-            )));
-            self.ca_fingerprint = Some(ca.fingerprint());
-            self.ca_error = None;
+                Err(_) => {
+                    // Fallback so the manual guide is still shown when a
+                    // worker thread cannot be started.
+                    match CertificateAuthority::ensure(&self.home) {
+                        Ok(ca) => {
+                            let cert_path = ca.paths().cert.clone();
+                            self.notice = Some(Notice::info(format!(
+                                "当前平台不会自动安装证书。请按系统指引手动信任 {}（证书中心提供路径与说明）",
+                                cert_path.display()
+                            )));
+                            self.ca_fingerprint = Some(ca.fingerprint());
+                            self.ca_error = None;
+                        }
+                        Err(ensure_error) => {
+                            self.notice = Some(Notice::error(format!(
+                                "无法准备根证书：{ensure_error:#}"
+                            )));
+                        }
+                    }
+                }
+            }
             cx.notify();
         }
         #[cfg(windows)]
@@ -5292,11 +5349,11 @@ impl DevSidecarApp {
         let addr = self.config.server.client_address();
         let backend_help = if system_proxy::is_supported() {
             if cfg!(windows) {
-                "Windows 通过 HKCU Internet Settings 写入并通知 WinINet 刷新；停止代理或退出应用时会尝试恢复直连。"
+                "Windows 通过 HKCU Internet Settings 写入并通知 WinINet 刷新；停止代理或退出应用时会尝试恢复应用前的系统代理设置。"
             } else if cfg!(target_os = "macos") {
-                "macOS 通过 networksetup 对已启用的网络服务设置 HTTP/HTTPS 代理；停止或退出时尝试关闭代理开关。该后端尚未在 macOS 实机验证，失败时请按提示检查或手动配置。"
+                "macOS 通过 networksetup 对已启用的网络服务设置 HTTP/HTTPS 代理；停止或退出时尝试恢复应用前各启用服务的代理状态与绕过列表。该后端尚未在 macOS 实机验证，失败时请按提示检查或手动配置。"
             } else if cfg!(target_os = "linux") {
-                "Linux 通过 GNOME gsettings 设置当前用户 HTTP/HTTPS 手动代理；停止或退出时切回直连。需系统提供 gsettings 与代理 schema，尚未在 Linux 实机验证；非 GNOME 桌面请手动配置。"
+                "Linux 通过 GNOME gsettings 设置当前用户 HTTP/HTTPS 手动代理；停止或退出时尝试恢复应用前的 GNOME 代理设置。需系统提供 GNOME 会话、gsettings 与代理 schema，尚未在 Linux 实机验证；非 GNOME 桌面不会自动设置。"
             } else {
                 "当前平台暂不支持自动设置系统代理，请手动将 HTTP 与 HTTPS 代理指向本应用地址。"
             }
@@ -5373,7 +5430,7 @@ impl DevSidecarApp {
                     .on_click(cx.listener(|this, _, _, cx| this.enable_system_proxy(cx))),
             )
             .child(
-                button("恢复直连", ButtonKind::Secondary)
+                button("恢复原配置", ButtonKind::Secondary)
                     .id("system-disable")
                     .hover(|style| style.bg(rgb(PANEL_HOVER)))
                     .on_click(cx.listener(|this, _, _, cx| this.disable_system_proxy(cx))),
@@ -6072,7 +6129,10 @@ impl DevSidecarApp {
                 }
             }
             card = card.child(snippets);
-        } else if matches!(status.tool, Tool::Npm | Tool::Pip)
+        } else if matches!(
+            status.tool,
+            Tool::Npm | Tool::Pip | Tool::YarnClassic | Tool::YarnBerry
+        )
             && matches!(status.state, ToolchainState::NotApplied)
             && status.observed_source.is_some()
         {
@@ -6988,7 +7048,7 @@ impl DevSidecarApp {
             ),
             (
                 "系统代理与恢复保护",
-                "Windows 当前用户系统代理；macOS networksetup 与 Linux GNOME 命令后端尚未实机验证。退出/停止时尝试恢复并阻止静默失败。",
+                "Windows 当前用户系统代理；macOS networksetup 与 Linux GNOME 命令后端尚未实机验证。退出/停止时尝试恢复应用前系统代理设置并阻止静默失败。",
             ),
             (
                 "Windows 用户级开机自启",
@@ -6996,7 +7056,7 @@ impl DevSidecarApp {
             ),
             (
                 "开发工具配置",
-                "Git、npm、pip 用户级代理的显式应用与快照恢复，npm/pip HTTPS 包源预设，包源临时环境片段复制。",
+                "Git、npm、pip、Yarn Classic、Yarn Berry 用户级代理的显式应用与快照恢复，npm/pip/Yarn HTTPS 包源预设，Git no-proxy 主机覆盖，npm/pip/Yarn 包源临时环境片段复制（仅当前 shell）。",
             ),
             (
                 "网络诊断",
@@ -7014,7 +7074,7 @@ impl DevSidecarApp {
             ),
             (
                 "跨平台系统代理与证书信任",
-                "macOS/Linux 尚无目标平台实机验证，不还原应用前原生代理设置；证书信任安装/移除仅 Windows 有限支持。",
+                "macOS 与 Linux GNOME 尚无目标平台实机验证；已实现应用前代理原值快照与恢复，仍缺平台级单步原子回滚与真实平台实机记录；证书信任安装/移除仅 Windows 有限支持。",
             ),
             (
                 "PAC、增强模式与工具链自动化",
@@ -7259,7 +7319,7 @@ fn system_proxy_startup_result(
         Ok(Some(endpoint)) => {
             owned = true;
             Some(format!(
-                "检测到上次运行遗留的系统代理设置 {endpoint}，当前仍指向本应用。请到“系统与设置”页点击“恢复直连”，或正常退出以尝试恢复。"
+                "检测到上次运行遗留的系统代理设置 {endpoint}，当前仍指向本应用。请到“系统与设置”页点击“恢复原配置”，或正常退出以尝试恢复。"
             ))
         }
         Ok(None) => None,
@@ -7611,18 +7671,49 @@ fn tool_display_name(tool: Tool) -> &'static str {
     }
 }
 
+fn official_package_source_url(tool: Tool) -> Option<&'static str> {
+    match tool {
+        Tool::Npm => Some("https://registry.npmjs.org/"),
+        Tool::Pip => Some("https://pypi.org/simple/"),
+        Tool::YarnClassic | Tool::YarnBerry => Some("https://registry.yarnpkg.com/"),
+        Tool::Git => None,
+    }
+}
+
 fn toolchain_export_source(status: &ToolchainStatus) -> Option<(String, &'static str)> {
-    if !matches!(status.tool, Tool::Npm | Tool::Pip) {
+    if !matches!(
+        status.tool,
+        Tool::Npm | Tool::Pip | Tool::YarnClassic | Tool::YarnBerry
+    ) {
         return None;
     }
     let presets = package_source_presets(status.tool);
+    let official_url = official_package_source_url(status.tool);
     let official = || {
-        presets.first().map(|(_, url, _)| {
+        official_url.map(|url| {
             (
-                (*url).to_string(),
+                url.to_string(),
                 "当前未应用自定义包源，使用官方默认源片段",
             )
         })
+    };
+    let recognized = |observed: &str| {
+        if official_url.is_some_and(|url| url == observed) {
+            Some((
+                observed.to_string(),
+                "使用当前配置文件中识别到的官方默认源",
+            ))
+        } else {
+            presets
+                .iter()
+                .find(|(_, url, _)| *url == observed)
+                .map(|(_, url, _)| {
+                    (
+                        (*url).to_string(),
+                        "使用当前配置文件中识别到的内置包源",
+                    )
+                })
+        }
     };
     match &status.state {
         ToolchainState::Applied => match status.applied_source.as_ref() {
@@ -7633,18 +7724,12 @@ fn toolchain_export_source(status: &ToolchainStatus) -> Option<(String, &'static
             // redacted observed value.
             None => match status.observed_source.as_deref() {
                 None => official(),
-                Some(observed) => presets
-                    .iter()
-                    .find(|(_, url, _)| *url == observed)
-                    .map(|(_, url, _)| ((*url).to_string(), "使用当前配置文件中识别到的内置包源")),
+                Some(observed) => recognized(observed),
             },
         },
         ToolchainState::NotApplied => match status.observed_source.as_deref() {
             None => official(),
-            Some(observed) => presets
-                .iter()
-                .find(|(_, url, _)| *url == observed)
-                .map(|(_, url, _)| ((*url).to_string(), "使用当前配置文件中识别到的内置包源")),
+            Some(observed) => recognized(observed),
         },
         ToolchainState::Modified | ToolchainState::Invalid(_) => None,
     }
@@ -8097,6 +8182,76 @@ mod tests {
                 modified: 0,
                 invalid: 0,
             }
+        );
+    }
+
+    #[test]
+    fn toolchain_export_source_uses_tool_official_defaults_and_yarn_presets() {
+        let status = |tool: Tool,
+                      state: ToolchainState,
+                      applied_source: Option<&str>,
+                      observed_source: Option<&str>| {
+            ToolchainStatus {
+                tool,
+                config_path: PathBuf::from("test-config"),
+                state,
+                applied_proxy: None,
+                applied_source: applied_source.map(|value| value.to_string()),
+                observed_source: observed_source.map(|value| value.to_string()),
+                config_exists: false,
+            }
+        };
+
+        for (tool, official) in [
+            (Tool::Npm, "https://registry.npmjs.org/"),
+            (Tool::Pip, "https://pypi.org/simple/"),
+            (Tool::YarnClassic, "https://registry.yarnpkg.com/"),
+            (Tool::YarnBerry, "https://registry.yarnpkg.com/"),
+        ] {
+            let result = toolchain_export_source(&status(
+                tool,
+                ToolchainState::NotApplied,
+                None,
+                None,
+            ))
+            .unwrap();
+            assert_eq!(result.0.as_str(), official);
+            let observed = toolchain_export_source(&status(
+                tool,
+                ToolchainState::NotApplied,
+                None,
+                Some(official),
+            ))
+            .unwrap();
+            assert_eq!(observed.0.as_str(), official);
+        }
+
+        let yarn_preset = toolchain_export_source(&status(
+            Tool::YarnBerry,
+            ToolchainState::NotApplied,
+            None,
+            Some("https://registry.npmmirror.com/"),
+        ))
+        .unwrap();
+        assert_eq!(yarn_preset.0.as_str(), "https://registry.npmmirror.com/");
+
+        assert!(
+            toolchain_export_source(&status(
+                Tool::YarnClassic,
+                ToolchainState::NotApplied,
+                None,
+                Some("https://custom.example/"),
+            ))
+            .is_none()
+        );
+        assert!(
+            toolchain_export_source(&status(
+                Tool::Git,
+                ToolchainState::NotApplied,
+                None,
+                None,
+            ))
+            .is_none()
         );
     }
 
