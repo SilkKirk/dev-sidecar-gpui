@@ -1605,7 +1605,7 @@ fn write_git_setting(path: &Path, key: &str, value: &str) -> Result<()> {
 /// Run `git config` with a bounded wall-clock wait, draining stdout/stderr on
 /// helper threads so a child cannot deadlock on a full pipe. Only short
 /// diagnostic prefixes are retained; errors are surfaced as stable messages.
-fn run_git_config_bounded(mut command: Command) -> Result<std::process::Output> {
+fn run_git_config_bounded(command: Command) -> Result<std::process::Output> {
     run_git_config_bounded_with_timeout(command, GIT_CONFIG_TIMEOUT)
 }
 
