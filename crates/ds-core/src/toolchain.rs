@@ -16,7 +16,8 @@ use std::{
         Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -27,6 +28,11 @@ use url::Url;
 const STATE_VERSION: u32 = 2;
 const LEGACY_STATE_VERSION: u32 = 1;
 const INTENT_VERSION: u32 = 1;
+/// Bound for one `git config` helper invocation. A stuck git process (for
+/// example waiting on a lock file or credential helper) must not block the
+/// toolchain worker or hold the operation lock forever.
+const GIT_CONFIG_TIMEOUT: Duration = Duration::from_secs(15);
+const GIT_CONFIG_OUTPUT_LIMIT: u64 = 1024 * 1024;
 /// Maximum size accepted for a managed user-level tool configuration file.
 /// Larger files are rejected instead of being read into memory unbounded.
 const MAX_TOOL_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
@@ -1539,13 +1545,7 @@ fn unset_git_setting(path: &Path, key: &str) -> Result<()> {
         .arg(key)
         .stdin(Stdio::null());
     hide_console(&mut command);
-    let output = command.output().map_err(|error| {
-        if error.kind() == ErrorKind::NotFound {
-            anyhow!("未检测到 git 命令，请先安装 Git 并加入 PATH，配置尚未修改")
-        } else {
-            anyhow!(error).context("无法启动 git config")
-        }
-    })?;
+    let output = run_git_config_bounded(command)?;
     if output.status.success() || output.status.code() == Some(5) {
         return Ok(());
     }
@@ -1582,13 +1582,7 @@ fn write_git_setting(path: &Path, key: &str, value: &str) -> Result<()> {
         .arg(value)
         .stdin(Stdio::null());
     hide_console(&mut command);
-    let output = command.output().map_err(|error| {
-        if error.kind() == ErrorKind::NotFound {
-            anyhow!("未检测到 git 命令，请先安装 Git 并加入 PATH，配置尚未修改")
-        } else {
-            anyhow!(error).context("无法启动 git config")
-        }
-    })?;
+    let output = run_git_config_bounded(command)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();
@@ -1606,6 +1600,79 @@ fn write_git_setting(path: &Path, key: &str, value: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Run `git config` with a bounded wall-clock wait, draining stdout/stderr on
+/// helper threads so a child cannot deadlock on a full pipe. Only short
+/// diagnostic prefixes are retained; errors are surfaced as stable messages.
+fn run_git_config_bounded(mut command: Command) -> Result<std::process::Output> {
+    run_git_config_bounded_with_timeout(command, GIT_CONFIG_TIMEOUT)
+}
+
+fn run_git_config_bounded_with_timeout(
+    mut command: Command,
+    timeout: Duration,
+) -> Result<std::process::Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| {
+        if error.kind() == ErrorKind::NotFound {
+            anyhow!("未检测到 git 命令，请先安装 Git 并加入 PATH，配置尚未修改")
+        } else {
+            anyhow!(error).context("无法启动 git config")
+        }
+    })?;
+    let stdout = child.stdout.take().context("git config 标准输出管道未创建")?;
+    let stderr = child.stderr.take().context("git config 标准错误管道未创建")?;
+    let stdout_reader = thread::spawn(move || read_git_config_output(stdout));
+    let stderr_reader = thread::spawn(move || read_git_config_output(stderr));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!(
+                    "git config 在 {} ms 内未完成，已终止；请检查 Git 配置锁或凭证助手",
+                    timeout.as_millis()
+                );
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error).context("无法等待 git config 完成");
+            }
+        }
+    };
+    let stdout = stdout_reader
+        .join()
+        .map_err(|_| anyhow!("读取 git config 标准输出的线程异常退出"))??;
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| anyhow!("读取 git config 标准错误的线程异常退出"))??;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn read_git_config_output(mut reader: impl std::io::Read) -> Result<Vec<u8>> {
+    let mut retained = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read = reader.read(&mut chunk).context("读取 git config 输出失败")?;
+        if read == 0 {
+            break;
+        }
+        let remaining = GIT_CONFIG_OUTPUT_LIMIT.saturating_sub(retained.len() as u64) as usize;
+        retained.extend_from_slice(&chunk[..read.min(remaining)]);
+    }
+    Ok(retained)
 }
 
 fn hide_console(command: &mut Command) {
@@ -1963,6 +2030,35 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .filter(|name| name.contains(".ds-tmp-"))
             .collect()
+    }
+
+    #[test]
+    fn git_config_bounded_runner_terminates_stuck_commands() {
+        let root = temp_root();
+        let script = root.join(if cfg!(windows) { "hang.cmd" } else { "hang.sh" });
+        if cfg!(windows) {
+            fs::write(&script, "@ping -n 30 127.0.0.1 > nul\r\n").unwrap();
+        } else {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let command = if cfg!(windows) {
+            let mut command = Command::new("cmd");
+            command.arg("/C").arg(&script);
+            command
+        } else {
+            Command::new(&script)
+        };
+        let started = Instant::now();
+        let error = run_git_config_bounded_with_timeout(command, Duration::from_millis(150))
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "bounded git config must not wait for the stuck child"
+        );
+        assert!(format!("{error:#}").contains("未完成，已终止"));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
