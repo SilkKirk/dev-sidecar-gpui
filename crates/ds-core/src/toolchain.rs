@@ -2033,23 +2033,33 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn git_config_bounded_runner_terminates_stuck_commands() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root();
+        let script = root.join("hang.sh");
+        fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let command = Command::new(&script);
+        let started = Instant::now();
+        let error = run_git_config_bounded_with_timeout(command, Duration::from_millis(150))
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "bounded git config must not wait for the stuck child"
+        );
+        assert!(format!("{error:#}").contains("未完成，已终止"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn git_config_bounded_runner_terminates_stuck_commands() {
         let root = temp_root();
-        let script = root.join(if cfg!(windows) { "hang.cmd" } else { "hang.sh" });
-        if cfg!(windows) {
-            fs::write(&script, "@ping -n 30 127.0.0.1 > nul\r\n").unwrap();
-        } else {
-            use std::os::unix::fs::PermissionsExt;
-            fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
-            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let command = if cfg!(windows) {
-            let mut command = Command::new("cmd");
-            command.arg("/C").arg(&script);
-            command
-        } else {
-            Command::new(&script)
-        };
+        let script = root.join("hang.cmd");
+        fs::write(&script, "@ping -n 30 127.0.0.1 > nul\r\n").unwrap();
+        let mut command = Command::new("cmd");
+        command.arg("/C").arg(&script);
         let started = Instant::now();
         let error = run_git_config_bounded_with_timeout(command, Duration::from_millis(150))
             .unwrap_err();
