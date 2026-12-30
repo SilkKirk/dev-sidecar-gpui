@@ -3156,9 +3156,8 @@ impl DevSidecarApp {
                             self.ca_error = None;
                         }
                         Err(ensure_error) => {
-                            self.notice = Some(Notice::error(format!(
-                                "无法准备根证书：{ensure_error:#}"
-                            )));
+                            self.notice =
+                                Some(Notice::error(format!("无法准备根证书：{ensure_error:#}")));
                         }
                     }
                 }
@@ -6132,8 +6131,7 @@ impl DevSidecarApp {
         } else if matches!(
             status.tool,
             Tool::Npm | Tool::Pip | Tool::YarnClassic | Tool::YarnBerry
-        )
-            && matches!(status.state, ToolchainState::NotApplied)
+        ) && matches!(status.state, ToolchainState::NotApplied)
             && status.observed_source.is_some()
         {
             card = card.child(
@@ -7689,30 +7687,16 @@ fn toolchain_export_source(status: &ToolchainStatus) -> Option<(String, &'static
     }
     let presets = package_source_presets(status.tool);
     let official_url = official_package_source_url(status.tool);
-    let official = || {
-        official_url.map(|url| {
-            (
-                url.to_string(),
-                "当前未应用自定义包源，使用官方默认源片段",
-            )
-        })
-    };
+    let official =
+        || official_url.map(|url| (url.to_string(), "当前未应用自定义包源，使用官方默认源片段"));
     let recognized = |observed: &str| {
         if official_url.is_some_and(|url| url == observed) {
-            Some((
-                observed.to_string(),
-                "使用当前配置文件中识别到的官方默认源",
-            ))
+            Some((observed.to_string(), "使用当前配置文件中识别到的官方默认源"))
         } else {
             presets
                 .iter()
                 .find(|(_, url, _)| *url == observed)
-                .map(|(_, url, _)| {
-                    (
-                        (*url).to_string(),
-                        "使用当前配置文件中识别到的内置包源",
-                    )
-                })
+                .map(|(_, url, _)| ((*url).to_string(), "使用当前配置文件中识别到的内置包源"))
         }
     };
     match &status.state {
@@ -8208,13 +8192,9 @@ mod tests {
             (Tool::YarnClassic, "https://registry.yarnpkg.com/"),
             (Tool::YarnBerry, "https://registry.yarnpkg.com/"),
         ] {
-            let result = toolchain_export_source(&status(
-                tool,
-                ToolchainState::NotApplied,
-                None,
-                None,
-            ))
-            .unwrap();
+            let result =
+                toolchain_export_source(&status(tool, ToolchainState::NotApplied, None, None))
+                    .unwrap();
             assert_eq!(result.0.as_str(), official);
             let observed = toolchain_export_source(&status(
                 tool,
@@ -8245,13 +8225,8 @@ mod tests {
             .is_none()
         );
         assert!(
-            toolchain_export_source(&status(
-                Tool::Git,
-                ToolchainState::NotApplied,
-                None,
-                None,
-            ))
-            .is_none()
+            toolchain_export_source(&status(Tool::Git, ToolchainState::NotApplied, None, None,))
+                .is_none()
         );
     }
 

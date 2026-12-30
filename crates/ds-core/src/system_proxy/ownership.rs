@@ -2049,12 +2049,9 @@ mod tests {
             ..Default::default()
         };
         let applied = windows_observed(Some(1), address, Some("localhost"));
-        let record = SystemProxyOwnership::with_observation(
-            address,
-            Some(original),
-            Some(applied.clone()),
-        )
-        .unwrap();
+        let record =
+            SystemProxyOwnership::with_observation(address, Some(original), Some(applied.clone()))
+                .unwrap();
         save_record(&home, &record).unwrap();
         disable_with_backend(
             &home,

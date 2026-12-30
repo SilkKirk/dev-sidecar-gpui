@@ -1624,8 +1624,14 @@ fn run_git_config_bounded_with_timeout(
             anyhow!(error).context("无法启动 git config")
         }
     })?;
-    let stdout = child.stdout.take().context("git config 标准输出管道未创建")?;
-    let stderr = child.stderr.take().context("git config 标准错误管道未创建")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("git config 标准输出管道未创建")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("git config 标准错误管道未创建")?;
     let stdout_reader = thread::spawn(move || read_git_config_output(stdout));
     let stderr_reader = thread::spawn(move || read_git_config_output(stderr));
     let deadline = Instant::now() + timeout;
@@ -1665,7 +1671,9 @@ fn read_git_config_output(mut reader: impl std::io::Read) -> Result<Vec<u8>> {
     let mut retained = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
-        let read = reader.read(&mut chunk).context("读取 git config 输出失败")?;
+        let read = reader
+            .read(&mut chunk)
+            .context("读取 git config 输出失败")?;
         if read == 0 {
             break;
         }
@@ -2042,8 +2050,8 @@ mod tests {
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
         let command = Command::new(&script);
         let started = Instant::now();
-        let error = run_git_config_bounded_with_timeout(command, Duration::from_millis(150))
-            .unwrap_err();
+        let error =
+            run_git_config_bounded_with_timeout(command, Duration::from_millis(150)).unwrap_err();
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "bounded git config must not wait for the stuck child"
@@ -2061,8 +2069,8 @@ mod tests {
         let mut command = Command::new("cmd");
         command.arg("/C").arg(&script);
         let started = Instant::now();
-        let error = run_git_config_bounded_with_timeout(command, Duration::from_millis(150))
-            .unwrap_err();
+        let error =
+            run_git_config_bounded_with_timeout(command, Duration::from_millis(150)).unwrap_err();
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "bounded git config must not wait for the stuck child"
@@ -2919,9 +2927,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let root = temp_root();
         let manager = manager_for(&root);
-        manager
-            .apply(Tool::Npm, "http://127.0.0.1:45731")
-            .unwrap();
+        manager.apply(Tool::Npm, "http://127.0.0.1:45731").unwrap();
         let mode = fs::metadata(
             root.join("app-home")
                 .join("toolchain")
@@ -2942,16 +2948,12 @@ mod tests {
         let root = temp_root();
         let manager = manager_for(&root);
         let path = manager.config_path(Tool::Npm).to_path_buf();
-        manager
-            .apply(Tool::Npm, "http://127.0.0.1:45732")
-            .unwrap();
+        manager.apply(Tool::Npm, "http://127.0.0.1:45732").unwrap();
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "新建目标配置不应以默认宽权限落盘");
 
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-        manager
-            .apply(Tool::Npm, "http://127.0.0.1:45733")
-            .unwrap();
+        manager.apply(Tool::Npm, "http://127.0.0.1:45733").unwrap();
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o640, "已有目标配置权限必须保持不变");
         let _ = fs::remove_dir_all(root);

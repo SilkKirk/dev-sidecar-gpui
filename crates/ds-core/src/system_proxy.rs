@@ -359,11 +359,8 @@ fn gnome_desktop_available() -> bool {
     let session = std::env::var("XDG_SESSION_DESKTOP").ok();
     let desktop = std::env::var("DESKTOP_SESSION").ok();
     let gnome_session = std::env::var("GNOME_DESKTOP_SESSION_ID").ok();
-    desktop_tokens_indicate_gnome(&[
-        current.as_deref(),
-        session.as_deref(),
-        desktop.as_deref(),
-    ]) || gnome_session.is_some_and(|value| !value.trim().is_empty())
+    desktop_tokens_indicate_gnome(&[current.as_deref(), session.as_deref(), desktop.as_deref()])
+        || gnome_session.is_some_and(|value| !value.trim().is_empty())
 }
 
 #[cfg(target_os = "linux")]
@@ -661,9 +658,7 @@ mod platform {
     #[cfg(target_os = "linux")]
     pub(super) fn restore_original(original: &OriginalSystemProxy) -> Result<()> {
         if !super::is_supported() {
-            anyhow::bail!(
-                "当前桌面环境不是 GNOME，未写入系统代理原配置；请手动检查系统代理设置"
-            );
+            anyhow::bail!("当前桌面环境不是 GNOME，未写入系统代理原配置；请手动检查系统代理设置");
         }
         let Some(gnome) = &original.gnome else {
             anyhow::bail!("GNOME 原配置快照缺失或不完整，未恢复系统代理；请手动检查系统代理设置");
@@ -730,9 +725,7 @@ mod platform {
     #[cfg(target_os = "linux")]
     pub fn disable() -> Result<()> {
         if !super::is_supported() {
-            anyhow::bail!(
-                "当前桌面环境不是 GNOME，无法自动恢复系统代理；请手动检查系统代理设置"
-            );
+            anyhow::bail!("当前桌面环境不是 GNOME，无法自动恢复系统代理；请手动检查系统代理设置");
         }
         super::portable::native_disable()
     }
@@ -793,10 +786,7 @@ mod tests {
             None,
             Some("gnome-wayland")
         ]));
-        assert!(!desktop_tokens_indicate_gnome(&[
-            None,
-            Some("cinnamon")
-        ]));
+        assert!(!desktop_tokens_indicate_gnome(&[None, Some("cinnamon")]));
         assert!(!desktop_tokens_indicate_gnome(&[
             Some("KDE"),
             Some("plasma")
