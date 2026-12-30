@@ -127,6 +127,12 @@ impl Config {
         if self.server.default_timeout_ms < 100 {
             bail!("server.default_timeout_ms 不能小于 100");
         }
+        if !(256..=1_048_576).contains(&self.server.max_header_bytes) {
+            bail!("server.max_header_bytes 必须在 256..=1048576 之间");
+        }
+        if !(1..=268_435_456).contains(&self.server.max_request_body_bytes) {
+            bail!("server.max_request_body_bytes 必须在 1..=268435456 之间");
+        }
         if !(1..=4096).contains(&self.server.max_connections) {
             bail!("server.max_connections 必须在 1..=4096 之间");
         }
@@ -560,6 +566,50 @@ mod tests {
             let config = Config {
                 server: ServerConfig {
                     max_connections: valid,
+                    ..ServerConfig::default()
+                },
+                ..Config::default()
+            };
+            config.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn header_and_body_limits_are_bounded() {
+        for invalid in [255, 1_048_577] {
+            let config = Config {
+                server: ServerConfig {
+                    max_header_bytes: invalid,
+                    ..ServerConfig::default()
+                },
+                ..Config::default()
+            };
+            assert!(config.validate().is_err());
+        }
+        for valid in [256, 64 * 1024, 1_048_576] {
+            let config = Config {
+                server: ServerConfig {
+                    max_header_bytes: valid,
+                    ..ServerConfig::default()
+                },
+                ..Config::default()
+            };
+            config.validate().unwrap();
+        }
+        for invalid in [0usize, 268_435_457] {
+            let config = Config {
+                server: ServerConfig {
+                    max_request_body_bytes: invalid,
+                    ..ServerConfig::default()
+                },
+                ..Config::default()
+            };
+            assert!(config.validate().is_err());
+        }
+        for valid in [1, 32 * 1024 * 1024, 268_435_456] {
+            let config = Config {
+                server: ServerConfig {
+                    max_request_body_bytes: valid,
                     ..ServerConfig::default()
                 },
                 ..Config::default()

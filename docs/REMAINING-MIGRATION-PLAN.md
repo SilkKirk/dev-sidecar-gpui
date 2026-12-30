@@ -64,7 +64,7 @@
 
 > **W06 非 Windows 安装指引后台化（2026-12-29，待 CI）**：非 Windows 点击“安装证书”时 `CertificateAuthority::ensure` 改由后台线程 `ds-ca-guide` 执行，经 `CaCompletion::InstallGuide` 由 UI tick 显示手动信任指引/错误；线程创建失败回退同步；准备期间沿用 `cert_install_running` 拒绝并发证书操作。GPUI 非 Windows 平台仍未构建验证，真实平台指引需实机确认。
 
-> **W03 锁文件私有化（2026-12-29，待 CI）**：`.config.json5.lock` 与 `toolchain/.operations.lock` 改由共享私有锁原语 `state_file::open_private_lock` 创建（Unix 从创建起 0600、Windows 受保护 DACL），并补 Unix 0600 测试；不再先以默认权限打开再补权限。工具链目标配置写前临时文件在 Unix 从创建起 0600，新建目标为 0600，已有目标替换前恢复原权限（不修改 ACL）。锁文件仍为空文件、只用于跨进程串行。
+> **W03 锁文件私有化与输入上限校验（2026-12-30，待 CI）**：`.config.json5.lock` 与 `toolchain/.operations.lock` 改由共享私有锁原语 `state_file::open_private_lock` 创建（Unix 从创建起 0600、Windows 受保护 DACL），并补 Unix 0600 测试；不再先以默认权限打开再补权限。工具链目标配置写前临时文件在 Unix 从创建起 0600，新建目标为 0600，已有目标替换前恢复原权限（不修改 ACL）。`Config::validate` 新增 `server.max_header_bytes`（256..=1048576）与 `server.max_request_body_bytes`（1..=268435456）范围校验，拒绝 0、过小或超出上限的配置。锁文件仍为空文件、只用于跨进程串行。
 
 ## 1. 结论与执行顺序
 
