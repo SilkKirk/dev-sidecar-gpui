@@ -127,6 +127,9 @@ impl Config {
         if self.server.default_timeout_ms < 100 {
             bail!("server.default_timeout_ms 不能小于 100");
         }
+        if self.server.default_timeout_ms > 86_400_000 {
+            bail!("server.default_timeout_ms 不能大于 86400000");
+        }
         if !(256..=1_048_576).contains(&self.server.max_header_bytes) {
             bail!("server.max_header_bytes 必须在 256..=1048576 之间");
         }
@@ -566,6 +569,30 @@ mod tests {
             let config = Config {
                 server: ServerConfig {
                     max_connections: valid,
+                    ..ServerConfig::default()
+                },
+                ..Config::default()
+            };
+            config.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn default_timeout_is_bounded() {
+        for invalid in [0, 99, 86_400_001] {
+            let config = Config {
+                server: ServerConfig {
+                    default_timeout_ms: invalid,
+                    ..ServerConfig::default()
+                },
+                ..Config::default()
+            };
+            assert!(config.validate().is_err());
+        }
+        for valid in [100, 20_000, 86_400_000] {
+            let config = Config {
+                server: ServerConfig {
+                    default_timeout_ms: valid,
                     ..ServerConfig::default()
                 },
                 ..Config::default()
