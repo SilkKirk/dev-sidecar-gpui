@@ -662,9 +662,7 @@ fn expected_applied_observation_with_protocols(
                     port: Some(port),
                 }
             } else {
-                let mut web = service.web.clone();
-                web.enabled = false;
-                web
+                MacOsProxyEndpoint::default()
             };
             services.push(MacOsServiceProxy {
                 service: service.service.clone(),
@@ -1880,16 +1878,17 @@ mod tests {
         let ObservedSystemProxy::Macos(macos) = applied else {
             panic!("expected macOS applied snapshot");
         };
-        assert!(!macos.services[0].web.enabled);
-        assert_eq!(macos.services[0].web.server.as_deref(), Some("proxy.corp"));
-        assert_eq!(macos.services[0].web.port, Some(8080));
+        assert_eq!(macos.services[0].web, MacOsProxyEndpoint::default());
         assert!(macos.services[0].secure.enabled);
         assert_eq!(
             macos.services[0].secure.server.as_deref(),
             Some("127.0.0.1")
         );
         assert_eq!(macos.services[0].secure.port, Some(31181));
-        assert_eq!(macos.services[0].bypass_domains, ["intranet.local"]);
+        assert_eq!(
+            macos.services[0].bypass_domains,
+            vec!["intranet.local".to_string()]
+        );
     }
 
     #[test]

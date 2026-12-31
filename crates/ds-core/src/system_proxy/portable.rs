@@ -1536,7 +1536,11 @@ mod tests {
 
     #[test]
     fn macos_https_only_disables_web_proxy_and_keeps_secure_proxy_on() {
-        let runner = FakeRunner::with(vec![ok(""); 9]);
+        let mut outputs = vec![ok(
+            "An asterisk (*) denotes that a network service is disabled.\nWi-Fi\nUSB LAN\n",
+        )];
+        outputs.extend((0..8).map(|_| ok("")));
+        let runner = FakeRunner::with(outputs);
         let proxy = macos::MacOsProxy::new(runner);
         proxy
             .enable(
