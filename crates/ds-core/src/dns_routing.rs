@@ -550,7 +550,7 @@ struct RouterState {
     fallback_events: VecDeque<RouteFallback>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct AutoRefreshPlan {
     timeout: Duration,
     max_concurrent: usize,
