@@ -225,6 +225,7 @@
 
 - 在 W04 的全字段事务稳定后，评估/实现显式协议模式（例如默认 HTTP+HTTPS，可显式只覆盖 HTTPS），同时调整 Windows 的每协议地址写法、macOS 各服务开关和 GNOME 各协议字段及原值快照。配置默认保持现行为，切换必须有迁移、冲突拒绝和完整恢复测试。
 - **单独立门：** 代理环境变量与系统 CA bundle 不属于本包，也不能援引 RFC 5.4；它们要列出变量清单、原值快照、广播/新进程生效、系统根合并与回滚后再议。国内域名 bypass 不后台自动更新。
+- **实施状态（2026-12-30，PR #126，待 CI）：** 新增 `system_proxy.protocols`（默认 `http_and_https`，可选 `https_only`）及系统页开关。Windows 仅 HTTPS 写 `ProxyServer=https=endpoint` 并在状态展示时归一化端点；macOS 仅 HTTPS 不改 web 端点、只写 secure 端点并关闭 web 状态；GNOME 仅 HTTPS 清空 HTTP host/port 并写 HTTPS 字段。归属记录继续保存 endpoint 与完整 `applied` 观察，按后端分别预测协议字段并保持冲突拒绝/完整恢复；新增 Windows 每协议写法、GNOME/macOS 启用命令、HTTPS-only 状态与 `applied` 归属测试。默认配置、旧配置缺省与文档已同步；目标平台实机验证仍待做。
 
 ### W16 GUI 可用性：帮助、当前生效值与受控配置编辑（FUP-39；M）
 

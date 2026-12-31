@@ -20,7 +20,9 @@ use super::{
     MacOsOriginalProxy, MacOsProxyEndpoint, MacOsServiceProxy, format_macos_endpoint,
     validate_macos_original,
 };
-use super::{ObservedSystemProxy, SystemProxyStatus, proxy_host_port, validate_bypass};
+use super::{
+    ObservedSystemProxy, SystemProxyProtocols, SystemProxyStatus, proxy_host_port, validate_bypass,
+};
 
 #[derive(Debug, Clone)]
 pub(super) struct CommandOutput {
@@ -216,8 +218,8 @@ mod gnome {
 
     use super::{
         CommandOutput, CommandRunner, GnomeOriginalProxy, ObservedSystemProxy, OperationBudget,
-        SystemProxyStatus, current_operation_budget, display_server, proxy_host_port, run_ok,
-        validate_bypass,
+        SystemProxyProtocols, SystemProxyStatus, current_operation_budget, display_server,
+        proxy_host_port, run_ok, validate_bypass,
     };
 
     const PROXY_SCHEMA: &str = "org.gnome.system.proxy";
@@ -281,10 +283,14 @@ mod gnome {
             };
             validate_gnome_original(&observed)?;
             let manual = observed.mode == "manual";
-            let server = if !manual || observed.http_host.is_empty() {
+            let server = if !manual {
                 None
-            } else {
+            } else if !observed.http_host.is_empty() {
                 Some(display_server(&observed.http_host, observed.http_port))
+            } else if !observed.https_host.is_empty() {
+                Some(display_server(&observed.https_host, observed.https_port))
+            } else {
+                None
             };
             Ok(SystemProxyStatus {
                 supported: true,
@@ -299,7 +305,12 @@ mod gnome {
             self.read_status()
         }
 
-        pub(super) fn enable(&self, address: &str, bypass: &[String]) -> Result<()> {
+        pub(super) fn enable(
+            &self,
+            address: &str,
+            bypass: &[String],
+            protocols: SystemProxyProtocols,
+        ) -> Result<()> {
             let (host, port) = proxy_host_port(address)?;
             let bypass = validate_bypass(bypass)?;
             if !bypass.is_empty() {
@@ -308,10 +319,19 @@ mod gnome {
             }
             let host_value = gvariant_string(&host)?;
             let port_value = port.to_string();
-            for schema in [HTTP_SCHEMA, HTTPS_SCHEMA] {
-                self.set(schema, "host", &host_value)?;
-                self.set(schema, "port", &port_value)?;
+            if protocols.includes_http() {
+                self.set(HTTP_SCHEMA, "host", &host_value)?;
+                self.set(HTTP_SCHEMA, "port", &port_value)?;
+            } else {
+                // GNOME keeps HTTP active in manual mode whenever its host is
+                // non-empty. Clear the HTTP endpoint so HTTPS-only does not
+                // silently keep routing HTTP through an old proxy.
+                let empty = gvariant_string("")?;
+                self.set(HTTP_SCHEMA, "host", &empty)?;
+                self.set(HTTP_SCHEMA, "port", "0")?;
             }
+            self.set(HTTPS_SCHEMA, "host", &host_value)?;
+            self.set(HTTPS_SCHEMA, "port", &port_value)?;
             // Set manual mode last so an earlier command failure does not
             // activate a partially written proxy endpoint.
             self.set(PROXY_SCHEMA, "mode", "'manual'")?;
@@ -497,8 +517,9 @@ mod macos {
 
     use super::{
         CommandOutput, CommandRunner, MacOsOriginalProxy, MacOsProxyEndpoint, MacOsServiceProxy,
-        ObservedSystemProxy, OperationBudget, SystemProxyStatus, current_operation_budget,
-        format_macos_endpoint, proxy_host_port, run_ok, validate_bypass, validate_macos_original,
+        ObservedSystemProxy, OperationBudget, SystemProxyProtocols, SystemProxyStatus,
+        current_operation_budget, format_macos_endpoint, proxy_host_port, run_ok, validate_bypass,
+        validate_macos_original,
     };
 
     const NETWORKSETUP: &str = "networksetup";
@@ -612,7 +633,12 @@ mod macos {
             self.read_status()
         }
 
-        pub(super) fn enable(&self, address: &str, bypass: &[String]) -> Result<()> {
+        pub(super) fn enable(
+            &self,
+            address: &str,
+            bypass: &[String],
+            protocols: SystemProxyProtocols,
+        ) -> Result<()> {
             let (host, port) = proxy_host_port(address)?;
             let bypass = validate_bypass(bypass)?;
             let services = self.services()?;
@@ -621,7 +647,9 @@ mod macos {
             // enabling any state before all endpoint writes succeed would
             // activate a partially updated proxy.
             for service in &services {
-                self.run(&["-setwebproxy", service, &host, &port])?;
+                if protocols.includes_http() {
+                    self.run(&["-setwebproxy", service, &host, &port])?;
+                }
                 self.run(&["-setsecurewebproxy", service, &host, &port])?;
                 if !bypass.is_empty() {
                     let mut args = vec!["-setproxybypassdomains", service.as_str()];
@@ -630,7 +658,15 @@ mod macos {
                 }
             }
             for service in &services {
-                self.run(&["-setwebproxystate", service, "on"])?;
+                self.run(&[
+                    "-setwebproxystate",
+                    service,
+                    if protocols.includes_http() {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                ])?;
                 self.run(&["-setsecurewebproxystate", service, "on"])?;
             }
             Ok(())
@@ -856,8 +892,12 @@ pub(super) fn native_status() -> Result<SystemProxyStatus> {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn native_enable(address: &str, bypass: &[String]) -> Result<()> {
-    macos::MacOsProxy::new(SystemCommandRunner).enable(address, bypass)
+    pub(super) fn native_enable(
+        address: &str,
+        bypass: &[String],
+        protocols: SystemProxyProtocols,
+    ) -> Result<()> {
+        macos::MacOsProxy::new(SystemCommandRunner).enable(address, bypass, protocols)
 }
 
 #[cfg(target_os = "macos")]
@@ -881,8 +921,12 @@ pub(super) fn native_status() -> Result<SystemProxyStatus> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn native_enable(address: &str, bypass: &[String]) -> Result<()> {
-    gnome::GnomeProxy::new(SystemCommandRunner).enable(address, bypass)
+    pub(super) fn native_enable(
+        address: &str,
+        bypass: &[String],
+        protocols: SystemProxyProtocols,
+    ) -> Result<()> {
+        gnome::GnomeProxy::new(SystemCommandRunner).enable(address, bypass, protocols)
 }
 
 #[cfg(target_os = "linux")]
@@ -1009,6 +1053,7 @@ mod tests {
             .enable(
                 "127.0.0.1:31181",
                 &["localhost".into(), "127.*".into(), "it's\\local".into()],
+                SystemProxyProtocols::HttpAndHttps,
             )
             .unwrap();
         let calls = proxy.runner.calls();
@@ -1053,6 +1098,67 @@ mod tests {
             )
         );
         assert!(calls.iter().all(|(program, _)| program == "gsettings"));
+    }
+
+    #[test]
+    fn gnome_https_only_clears_http_and_keeps_mode_last() {
+        let runner = FakeRunner::with(vec![ok(""); 6]);
+        let proxy = gnome::GnomeProxy::new(runner);
+        proxy
+            .enable(
+                "127.0.0.1:31181",
+                &["localhost".into()],
+                SystemProxyProtocols::HttpsOnly,
+            )
+            .unwrap();
+        let calls = proxy.runner.calls();
+        assert_eq!(
+            calls[0],
+            call(
+                "gsettings",
+                &[
+                    "set",
+                    "org.gnome.system.proxy",
+                    "ignore-hosts",
+                    "['localhost']"
+                ]
+            )
+        );
+        assert_eq!(
+            calls[1],
+            call(
+                "gsettings",
+                &["set", "org.gnome.system.proxy.http", "host", "''"]
+            )
+        );
+        assert_eq!(
+            calls[2],
+            call(
+                "gsettings",
+                &["set", "org.gnome.system.proxy.http", "port", "0"]
+            )
+        );
+        assert_eq!(
+            calls[3],
+            call(
+                "gsettings",
+                &["set", "org.gnome.system.proxy.https", "host", "'127.0.0.1'"]
+            )
+        );
+        assert_eq!(
+            calls[4],
+            call(
+                "gsettings",
+                &["set", "org.gnome.system.proxy.https", "port", "31181"]
+            )
+        );
+        assert_eq!(
+            calls[5],
+            call(
+                "gsettings",
+                &["set", "org.gnome.system.proxy", "mode", "'manual'"]
+            )
+        );
     }
 
     #[test]
@@ -1111,6 +1217,22 @@ mod tests {
                 &["set", "org.gnome.system.proxy", "mode", "'none'"]
             )]
         );
+    }
+
+    #[test]
+    fn gnome_https_only_status_reports_the_https_endpoint() {
+        let runner = FakeRunner::with(vec![
+            ok("'manual'\n"),
+            ok("''\n"),
+            ok("uint32 0\n"),
+            ok("'127.0.0.1'\n"),
+            ok("uint32 31181\n"),
+            ok("@as []\n"),
+        ]);
+        let proxy = gnome::GnomeProxy::new(runner);
+        let status = proxy.read_status().unwrap();
+        assert!(status.supported && status.enabled);
+        assert_eq!(status.server.as_deref(), Some("127.0.0.1:31181"));
     }
 
     #[test]
@@ -1173,7 +1295,13 @@ mod tests {
     fn gnome_failure_does_not_enable_partial_proxy_and_reports_stderr() {
         let runner = FakeRunner::with(vec![ok(""), ok(""), fail("dconf is read-only")]);
         let proxy = gnome::GnomeProxy::new(runner);
-        let error = proxy.enable("127.0.0.1:31181", &[]).unwrap_err();
+        let error = proxy
+            .enable(
+                "127.0.0.1:31181",
+                &[],
+                SystemProxyProtocols::HttpAndHttps,
+            )
+            .unwrap_err();
         assert!(format!("{error:#}").contains("dconf is read-only"));
         assert!(
             proxy
@@ -1329,7 +1457,11 @@ mod tests {
         ]);
         let proxy = macos::MacOsProxy::new(runner);
         proxy
-            .enable("127.0.0.1:31181", &["localhost".into(), "*.local".into()])
+            .enable(
+                "127.0.0.1:31181",
+                &["localhost".into(), "*.local".into()],
+                SystemProxyProtocols::HttpAndHttps,
+            )
             .unwrap();
         let calls = proxy.runner.calls();
         assert_eq!(calls[0], call("networksetup", &["-listallnetworkservices"]));
@@ -1399,6 +1531,76 @@ mod tests {
             calls
                 .iter()
                 .any(|(_, args)| args.iter().any(|arg| arg == "USB LAN"))
+        );
+    }
+
+    #[test]
+    fn macos_https_only_disables_web_proxy_and_keeps_secure_proxy_on() {
+        let runner = FakeRunner::with(vec![ok(""); 9]);
+        let proxy = macos::MacOsProxy::new(runner);
+        proxy
+            .enable(
+                "127.0.0.1:31181",
+                &["localhost".into(), "*.local".into()],
+                SystemProxyProtocols::HttpsOnly,
+            )
+            .unwrap();
+        let calls = proxy.runner.calls();
+        assert_eq!(calls[0], call("networksetup", &["-listallnetworkservices"]));
+        assert_eq!(
+            calls[1],
+            call(
+                "networksetup",
+                &["-setsecurewebproxy", "Wi-Fi", "127.0.0.1", "31181"]
+            )
+        );
+        assert_eq!(
+            calls[2],
+            call(
+                "networksetup",
+                &["-setproxybypassdomains", "Wi-Fi", "localhost", "*.local"]
+            )
+        );
+        assert_eq!(
+            calls[3],
+            call(
+                "networksetup",
+                &["-setsecurewebproxy", "USB LAN", "127.0.0.1", "31181"]
+            )
+        );
+        assert_eq!(
+            calls[4],
+            call(
+                "networksetup",
+                &["-setproxybypassdomains", "USB LAN", "localhost", "*.local"]
+            )
+        );
+        assert_eq!(
+            calls[5],
+            call("networksetup", &["-setwebproxystate", "Wi-Fi", "off"])
+        );
+        assert_eq!(
+            calls[6],
+            call(
+                "networksetup",
+                &["-setsecurewebproxystate", "Wi-Fi", "on"]
+            )
+        );
+        assert_eq!(
+            calls[7],
+            call("networksetup", &["-setwebproxystate", "USB LAN", "off"])
+        );
+        assert_eq!(
+            calls[8],
+            call(
+                "networksetup",
+                &["-setsecurewebproxystate", "USB LAN", "on"]
+            )
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|(_, args)| !args.iter().any(|arg| arg == "-setwebproxy"))
         );
     }
 
@@ -1604,7 +1806,11 @@ mod tests {
         ]);
         let proxy = macos::MacOsProxy::new(runner);
         let error = proxy
-            .enable("127.0.0.1:31181", &["localhost".into()])
+            .enable(
+                "127.0.0.1:31181",
+                &["localhost".into()],
+                SystemProxyProtocols::HttpAndHttps,
+            )
             .unwrap_err();
         assert!(format!("{error:#}").contains("USB LAN endpoint write denied"));
         let calls = proxy.runner.calls();
@@ -1831,7 +2037,13 @@ mod tests {
             let control = SystemProxyOperationControl::new();
             let _guard = begin_operation_control(&control);
             let proxy = gnome::GnomeProxy::new(CancelOnFirstCall { control, fail });
-            let error = proxy.enable("127.0.0.1:31181", &[]).unwrap_err();
+            let error = proxy
+                .enable(
+                    "127.0.0.1:31181",
+                    &[],
+                    SystemProxyProtocols::HttpAndHttps,
+                )
+                .unwrap_err();
             assert_eq!(error.is::<OperationCancelled>(), !fail);
             assert_eq!(format!("{error:#}").contains("拒绝访问"), fail);
         }

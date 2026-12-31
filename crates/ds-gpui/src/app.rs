@@ -1900,6 +1900,7 @@ impl DevSidecarApp {
         };
         let address = self.config.server.client_address();
         let bypass = self.config.system_proxy.bypass.clone();
+        let protocols = self.config.system_proxy.protocols;
         let home = self.home.clone();
         let slot = self.system_proxy_slot.clone();
         let spawned = std::thread::Builder::new()
@@ -1907,7 +1908,7 @@ impl DevSidecarApp {
             .spawn(move || {
                 let result = {
                     let _cancel_scope = system_proxy::begin_operation_control(&control);
-                    system_proxy::enable_owned(&home, &address, &bypass)
+                    system_proxy::enable_owned(&home, &address, &bypass, protocols)
                 };
                 let cancelled = result
                     .as_ref()
@@ -2899,6 +2900,37 @@ impl DevSidecarApp {
                 Ok(()) => Notice::ok(format!(
                     "启动后自动设置系统代理已{}，下次启动生效",
                     if enabled { "开启" } else { "关闭" }
+                )),
+                Err(error) => Notice::error(format!("保存设置失败，已回滚内存开关：{error:#}")),
+            },
+        );
+        cx.notify();
+    }
+
+    fn toggle_system_proxy_https_only(&mut self, cx: &mut Context<Self>) {
+        let previous = self.config.system_proxy.protocols;
+        self.config.system_proxy.protocols = match previous {
+            system_proxy::SystemProxyProtocols::HttpAndHttps => {
+                system_proxy::SystemProxyProtocols::HttpsOnly
+            }
+            system_proxy::SystemProxyProtocols::HttpsOnly => {
+                system_proxy::SystemProxyProtocols::HttpAndHttps
+            }
+        };
+        let next = self.config.system_proxy.protocols;
+        let save_result = self.store.save(&self.config);
+        self.notice = Some(
+            match rollback_on_save_error(
+                &mut self.config.system_proxy.protocols,
+                previous,
+                save_result,
+            ) {
+                Ok(()) => Notice::ok(format!(
+                    "系统代理协议已切换为“{}”，下次设为系统代理或自动设置时生效；已写入的代理需重新应用",
+                    match next {
+                        system_proxy::SystemProxyProtocols::HttpAndHttps => "HTTP + HTTPS",
+                        system_proxy::SystemProxyProtocols::HttpsOnly => "仅 HTTPS",
+                    }
                 )),
                 Err(error) => Notice::error(format!("保存设置失败，已回滚内存开关：{error:#}")),
             },
@@ -5344,11 +5376,11 @@ impl DevSidecarApp {
         let addr = self.config.server.client_address();
         let backend_help = if system_proxy::is_supported() {
             if cfg!(windows) {
-                "Windows 通过 HKCU Internet Settings 写入并通知 WinINet 刷新；停止代理或退出应用时会尝试恢复应用前的系统代理设置。"
+                "Windows 通过 HKCU Internet Settings 写入并通知 WinINet 刷新；默认覆盖 HTTP 与 HTTPS，也可只覆盖 HTTPS；停止代理或退出应用时会尝试恢复应用前的系统代理设置。"
             } else if cfg!(target_os = "macos") {
-                "macOS 通过 networksetup 对已启用的网络服务设置 HTTP/HTTPS 代理；停止或退出时尝试恢复应用前各启用服务的代理状态与绕过列表。该后端尚未在 macOS 实机验证，失败时请按提示检查或手动配置。"
+                "macOS 通过 networksetup 对已启用的网络服务设置 HTTP/HTTPS 代理，默认两者都覆盖，也可只覆盖 HTTPS；停止或退出时尝试恢复应用前各启用服务的代理状态与绕过列表。该后端尚未在 macOS 实机验证，失败时请按提示检查或手动配置。"
             } else if cfg!(target_os = "linux") {
-                "Linux 通过 GNOME gsettings 设置当前用户 HTTP/HTTPS 手动代理；停止或退出时尝试恢复应用前的 GNOME 代理设置。需系统提供 GNOME 会话、gsettings 与代理 schema，尚未在 Linux 实机验证；非 GNOME 桌面不会自动设置。"
+                "Linux 通过 GNOME gsettings 设置当前用户 HTTP/HTTPS 手动代理，默认两者都覆盖，也可只覆盖 HTTPS；停止或退出时尝试恢复应用前的 GNOME 代理设置。需系统提供 GNOME 会话、gsettings 与代理 schema，尚未在 Linux 实机验证；非 GNOME 桌面不会自动设置。"
             } else {
                 "当前平台暂不支持自动设置系统代理，请手动将 HTTP 与 HTTPS 代理指向本应用地址。"
             }
@@ -5389,8 +5421,12 @@ impl DevSidecarApp {
                     if status.enabled { WARN } else { MUTED },
                     if status.enabled { WARN_SOFT } else { PANEL_ALT },
                     format!(
-                        "当前系统代理服务器：{}。本应用目标地址：{addr}。",
-                        status.server.as_deref().unwrap_or("未设置")
+                        "当前系统代理服务器：{}。本应用目标地址：{addr}。下次应用协议范围：{}。",
+                        status.server.as_deref().unwrap_or("未设置"),
+                        match self.config.system_proxy.protocols {
+                            system_proxy::SystemProxyProtocols::HttpAndHttps => "HTTP + HTTPS",
+                            system_proxy::SystemProxyProtocols::HttpsOnly => "仅 HTTPS",
+                        }
                     ),
                     backend_help.to_string(),
                 ),
@@ -5581,6 +5617,15 @@ impl DevSidecarApp {
                 false,
                 "toggle-auto-system-proxy",
                 cx.listener(|this, _, _, cx| this.toggle_auto_system_proxy(cx)),
+            ))
+            .child(setting_toggle_row(
+                "系统代理仅覆盖 HTTPS",
+                "默认关闭：HTTP 与 HTTPS 都走本应用。开启后只覆盖 HTTPS，HTTP 保持直连；下次设为系统代理或自动设置时生效，已写入的代理需重新应用。",
+                self.config.system_proxy.protocols
+                    == system_proxy::SystemProxyProtocols::HttpsOnly,
+                false,
+                "toggle-system-proxy-https-only",
+                cx.listener(|this, _, _, cx| this.toggle_system_proxy_https_only(cx)),
             ))
             .child(setting_toggle_row(
                 "开机自启",
@@ -7042,7 +7087,7 @@ impl DevSidecarApp {
             ),
             (
                 "系统代理与恢复保护",
-                "Windows 当前用户系统代理；macOS networksetup 与 Linux GNOME 命令后端尚未实机验证。退出/停止时尝试恢复应用前系统代理设置并阻止静默失败。",
+                "Windows 当前用户系统代理；macOS networksetup 与 Linux GNOME 命令后端尚未实机验证。支持默认覆盖 HTTP+HTTPS 或显式仅覆盖 HTTPS；退出/停止时尝试恢复应用前系统代理设置并阻止静默失败。",
             ),
             (
                 "Windows 用户级开机自启",

@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::rules::{Rule, RuleSet};
+use crate::system_proxy::SystemProxyProtocols;
 
 pub const APP_DIR_NAME: &str = ".dev-sidecar-gpui";
 pub const CONFIG_VERSION: u32 = 1;
@@ -288,6 +289,10 @@ impl ServerConfig {
 pub struct SystemProxyConfig {
     pub auto_enable: bool,
     pub bypass: Vec<String>,
+    /// Browser protocols routed through the local proxy. Defaults to the
+    /// historical HTTP+HTTPS mode so existing configuration files are
+    /// behavior-compatible.
+    pub protocols: SystemProxyProtocols,
 }
 
 /// Explicit toolchain preferences that are not owned by a tool snapshot.
@@ -312,6 +317,7 @@ impl Default for SystemProxyConfig {
                 "192.168.*".into(),
                 "<local>".into(),
             ],
+            protocols: SystemProxyProtocols::HttpAndHttps,
         }
     }
 }
@@ -1204,9 +1210,25 @@ mod tests {
         let default = Config::default();
         default.validate().unwrap();
         assert_eq!(default.system_proxy.bypass.len(), 6);
+        assert_eq!(
+            default.system_proxy.protocols,
+            SystemProxyProtocols::HttpAndHttps
+        );
         let legacy =
             parse_config_text(r#"{"version":1,"server":{"port":31201},"rules":[]}"#).unwrap();
         assert_eq!(legacy.system_proxy.bypass, default.system_proxy.bypass);
+        assert_eq!(
+            legacy.system_proxy.protocols,
+            SystemProxyProtocols::HttpAndHttps
+        );
+        let https_only = parse_config_text(
+            r#"{"version":1,"system_proxy":{"protocols":"https_only"},"rules":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            https_only.system_proxy.protocols,
+            SystemProxyProtocols::HttpsOnly
+        );
 
         let too_many = Config {
             system_proxy: SystemProxyConfig {

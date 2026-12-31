@@ -17,8 +17,9 @@ use std::{
 
 use super::{
     GnomeOriginalProxy, MacOsOriginalProxy, MacOsProxyEndpoint, MacOsServiceProxy,
-    ObservedSystemProxy, OriginalSystemProxy, SystemProxyStatus, WindowsObservedProxy, disable,
-    enable, proxy_host_port, status, validate_bypass, validate_macos_original,
+    ObservedSystemProxy, OriginalSystemProxy, SystemProxyProtocols, SystemProxyStatus,
+    WindowsObservedProxy, disable, enable, proxy_host_port, status, validate_bypass,
+    validate_macos_original,
 };
 
 const OWNERSHIP_VERSION: u32 = 3;
@@ -553,7 +554,12 @@ fn recoverable_ownership_with(
 /// Record ownership before applying the system proxy. If enabling fails, the
 /// marker is removed only when the live state no longer matches our endpoint;
 /// a partially written exact endpoint stays recoverable.
-pub fn enable_owned(home: &Path, address: &str, bypass: &[String]) -> Result<()> {
+pub fn enable_owned(
+    home: &Path,
+    address: &str,
+    bypass: &[String],
+    protocols: SystemProxyProtocols,
+) -> Result<()> {
     super::ensure_operation_not_cancelled()?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let _budget = super::portable::begin_operation_budget();
@@ -563,15 +569,20 @@ pub fn enable_owned(home: &Path, address: &str, bypass: &[String]) -> Result<()>
     let original = original_for_enable(existing, &current, || {
         super::platform::capture_original().context("无法读取系统代理原配置，未修改系统代理")
     })?;
-    let applied = expected_applied_observation(address, bypass, original.as_ref())
-        .context("无法计算系统代理应用后的受管字段，未修改系统代理")?;
+    let applied = expected_applied_observation_with_protocols(
+        address,
+        bypass,
+        protocols,
+        original.as_ref(),
+    )
+    .context("无法计算系统代理应用后的受管字段，未修改系统代理")?;
     enable_with_applied_backend(
         home,
         address,
         bypass,
         original,
         applied,
-        enable,
+        |address, bypass| enable(address, bypass, protocols),
         super::platform::restore_original,
         status,
     )
@@ -588,9 +599,24 @@ fn original_for_enable(
     }
 }
 
+#[cfg(test)]
 fn expected_applied_observation(
     address: &str,
     bypass: &[String],
+    original: Option<&OriginalSystemProxy>,
+) -> Result<Option<ObservedSystemProxy>> {
+    expected_applied_observation_with_protocols(
+        address,
+        bypass,
+        SystemProxyProtocols::HttpAndHttps,
+        original,
+    )
+}
+
+fn expected_applied_observation_with_protocols(
+    address: &str,
+    bypass: &[String],
+    protocols: SystemProxyProtocols,
     original: Option<&OriginalSystemProxy>,
 ) -> Result<Option<ObservedSystemProxy>> {
     let Some(original) = original else {
@@ -604,10 +630,15 @@ fn expected_applied_observation(
         } else {
             bypass
         };
+        let (http_host, http_port) = if protocols.includes_http() {
+            (host.clone(), port)
+        } else {
+            (String::new(), 0)
+        };
         return Ok(Some(ObservedSystemProxy::Gnome(GnomeOriginalProxy {
             mode: "manual".into(),
-            http_host: host.clone(),
-            http_port: port,
+            http_host,
+            http_port,
             https_host: host,
             https_port: port,
             ignore_hosts,
@@ -624,13 +655,20 @@ fn expected_applied_observation(
             } else {
                 bypass.clone()
             };
-            services.push(MacOsServiceProxy {
-                service: service.service.clone(),
-                web: MacOsProxyEndpoint {
+            let web = if protocols.includes_http() {
+                MacOsProxyEndpoint {
                     enabled: true,
                     server: Some(host.clone()),
                     port: Some(port),
-                },
+                }
+            } else {
+                let mut web = service.web.clone();
+                web.enabled = false;
+                web
+            };
+            services.push(MacOsServiceProxy {
+                service: service.service.clone(),
+                web,
                 secure: MacOsProxyEndpoint {
                     enabled: true,
                     server: Some(host.clone()),
@@ -644,9 +682,13 @@ fn expected_applied_observation(
         return Ok(Some(ObservedSystemProxy::Macos(applied)));
     }
     let bypass = validate_bypass(bypass)?;
+    let proxy_server = match protocols {
+        SystemProxyProtocols::HttpAndHttps => address.to_string(),
+        SystemProxyProtocols::HttpsOnly => format!("https={address}"),
+    };
     Ok(Some(ObservedSystemProxy::Windows(WindowsObservedProxy {
         proxy_enable: Some(1),
-        proxy_server: Some(address.to_string()),
+        proxy_server: Some(proxy_server),
         proxy_override: (!bypass.is_empty()).then(|| bypass.join(";")),
     })))
 }
@@ -1749,6 +1791,105 @@ mod tests {
             expected_applied_observation("::1:31181", &[], Some(&gnome_original)).is_err(),
             "GNOME field prediction must validate the endpoint"
         );
+    }
+
+    #[test]
+    fn https_only_prediction_matches_each_backend_and_preserves_disabled_http_state() {
+        let endpoint = "127.0.0.1:31181";
+        let windows = expected_applied_observation_with_protocols(
+            endpoint,
+            &[],
+            SystemProxyProtocols::HttpsOnly,
+            Some(&OriginalSystemProxy::default()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            windows,
+            windows_observed(Some(1), "https=127.0.0.1:31181", None)
+        );
+        let record =
+            SystemProxyOwnership::with_observation(endpoint, None, Some(windows.clone())).unwrap();
+        let status = SystemProxyStatus {
+            supported: true,
+            enabled: true,
+            server: Some(endpoint.into()),
+            observed: Some(windows),
+        };
+        assert!(
+            ownership_matches(&status, &record),
+            "normalized Windows endpoint plus exact applied fields proves ownership"
+        );
+
+        let gnome_original = OriginalSystemProxy {
+            gnome: Some(GnomeOriginalProxy {
+                mode: "auto".into(),
+                http_host: "proxy.corp".into(),
+                http_port: 8080,
+                https_host: "secure.corp".into(),
+                https_port: 8443,
+                ignore_hosts: vec!["intranet.local".into()],
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            expected_applied_observation_with_protocols(
+                endpoint,
+                &[],
+                SystemProxyProtocols::HttpsOnly,
+                Some(&gnome_original),
+            )
+            .unwrap(),
+            Some(ObservedSystemProxy::Gnome(GnomeOriginalProxy {
+                mode: "manual".into(),
+                http_host: String::new(),
+                http_port: 0,
+                https_host: "127.0.0.1".into(),
+                https_port: 31181,
+                ignore_hosts: vec!["intranet.local".into()],
+            }))
+        );
+
+        let macos_original = OriginalSystemProxy {
+            macos: Some(MacOsOriginalProxy {
+                services: vec![MacOsServiceProxy {
+                    service: "Wi-Fi".into(),
+                    web: MacOsProxyEndpoint {
+                        enabled: true,
+                        server: Some("proxy.corp".into()),
+                        port: Some(8080),
+                    },
+                    secure: MacOsProxyEndpoint {
+                        enabled: false,
+                        server: None,
+                        port: None,
+                    },
+                    bypass_domains: vec!["intranet.local".into()],
+                }],
+            }),
+            ..Default::default()
+        };
+        let applied = expected_applied_observation_with_protocols(
+            endpoint,
+            &[],
+            SystemProxyProtocols::HttpsOnly,
+            Some(&macos_original),
+        )
+        .unwrap()
+        .unwrap();
+        let ObservedSystemProxy::Macos(macos) = applied else {
+            panic!("expected macOS applied snapshot");
+        };
+        assert!(!macos.services[0].web.enabled);
+        assert_eq!(macos.services[0].web.server.as_deref(), Some("proxy.corp"));
+        assert_eq!(macos.services[0].web.port, Some(8080));
+        assert!(macos.services[0].secure.enabled);
+        assert_eq!(
+            macos.services[0].secure.server.as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(macos.services[0].secure.port, Some(31181));
+        assert_eq!(macos.services[0].bypass_domains, ["intranet.local"]);
     }
 
     #[test]

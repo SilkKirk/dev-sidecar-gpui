@@ -21,6 +21,7 @@
   },
   "system_proxy": {
     "auto_enable": true,
+    "protocols": "http_and_https",
     "bypass": ["localhost", "127.*", "10.*", "172.16.*", "192.168.*", "<local>"]
   },
   "toolchain": {
