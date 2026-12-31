@@ -824,11 +824,7 @@ pub fn status() -> Result<SystemProxyStatus> {
 /// Point the selected current-user browser protocols at `address` (for example
 /// `127.0.0.1:31181`). The default covers HTTP and HTTPS; HTTPS-only keeps HTTP
 /// direct.
-pub fn enable(
-    address: &str,
-    bypass: &[String],
-    protocols: SystemProxyProtocols,
-) -> Result<()> {
+pub fn enable(address: &str, bypass: &[String], protocols: SystemProxyProtocols) -> Result<()> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let _budget = portable::begin_operation_budget();
     platform::enable(address, bypass, protocols)

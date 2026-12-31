@@ -569,13 +569,9 @@ pub fn enable_owned(
     let original = original_for_enable(existing, &current, || {
         super::platform::capture_original().context("无法读取系统代理原配置，未修改系统代理")
     })?;
-    let applied = expected_applied_observation_with_protocols(
-        address,
-        bypass,
-        protocols,
-        original.as_ref(),
-    )
-    .context("无法计算系统代理应用后的受管字段，未修改系统代理")?;
+    let applied =
+        expected_applied_observation_with_protocols(address, bypass, protocols, original.as_ref())
+            .context("无法计算系统代理应用后的受管字段，未修改系统代理")?;
     enable_with_applied_backend(
         home,
         address,

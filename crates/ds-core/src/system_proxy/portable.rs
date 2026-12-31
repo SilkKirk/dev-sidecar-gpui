@@ -892,12 +892,12 @@ pub(super) fn native_status() -> Result<SystemProxyStatus> {
 }
 
 #[cfg(target_os = "macos")]
-    pub(super) fn native_enable(
-        address: &str,
-        bypass: &[String],
-        protocols: SystemProxyProtocols,
-    ) -> Result<()> {
-        macos::MacOsProxy::new(SystemCommandRunner).enable(address, bypass, protocols)
+pub(super) fn native_enable(
+    address: &str,
+    bypass: &[String],
+    protocols: SystemProxyProtocols,
+) -> Result<()> {
+    macos::MacOsProxy::new(SystemCommandRunner).enable(address, bypass, protocols)
 }
 
 #[cfg(target_os = "macos")]
@@ -921,12 +921,12 @@ pub(super) fn native_status() -> Result<SystemProxyStatus> {
 }
 
 #[cfg(target_os = "linux")]
-    pub(super) fn native_enable(
-        address: &str,
-        bypass: &[String],
-        protocols: SystemProxyProtocols,
-    ) -> Result<()> {
-        gnome::GnomeProxy::new(SystemCommandRunner).enable(address, bypass, protocols)
+pub(super) fn native_enable(
+    address: &str,
+    bypass: &[String],
+    protocols: SystemProxyProtocols,
+) -> Result<()> {
+    gnome::GnomeProxy::new(SystemCommandRunner).enable(address, bypass, protocols)
 }
 
 #[cfg(target_os = "linux")]
@@ -1296,11 +1296,7 @@ mod tests {
         let runner = FakeRunner::with(vec![ok(""), ok(""), fail("dconf is read-only")]);
         let proxy = gnome::GnomeProxy::new(runner);
         let error = proxy
-            .enable(
-                "127.0.0.1:31181",
-                &[],
-                SystemProxyProtocols::HttpAndHttps,
-            )
+            .enable("127.0.0.1:31181", &[], SystemProxyProtocols::HttpAndHttps)
             .unwrap_err();
         assert!(format!("{error:#}").contains("dconf is read-only"));
         assert!(
@@ -1585,10 +1581,7 @@ mod tests {
         );
         assert_eq!(
             calls[6],
-            call(
-                "networksetup",
-                &["-setsecurewebproxystate", "Wi-Fi", "on"]
-            )
+            call("networksetup", &["-setsecurewebproxystate", "Wi-Fi", "on"])
         );
         assert_eq!(
             calls[7],
@@ -2042,11 +2035,7 @@ mod tests {
             let _guard = begin_operation_control(&control);
             let proxy = gnome::GnomeProxy::new(CancelOnFirstCall { control, fail });
             let error = proxy
-                .enable(
-                    "127.0.0.1:31181",
-                    &[],
-                    SystemProxyProtocols::HttpAndHttps,
-                )
+                .enable("127.0.0.1:31181", &[], SystemProxyProtocols::HttpAndHttps)
                 .unwrap_err();
             assert_eq!(error.is::<OperationCancelled>(), !fail);
             assert_eq!(format!("{error:#}").contains("拒绝访问"), fail);
