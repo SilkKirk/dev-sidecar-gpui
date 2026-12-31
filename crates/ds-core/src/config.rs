@@ -17,6 +17,7 @@ pub const APP_DIR_NAME: &str = ".dev-sidecar-gpui";
 pub const CONFIG_VERSION: u32 = 1;
 pub const MAX_CONFIG_RULES: usize = 1024;
 pub const MAX_CONFIG_FILE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_DNS_ROUTING_TARGETS: usize = 16;
 pub const DEFAULT_CONFIG_SOURCE: &str = include_str!("../resources/default-config.json");
 
 /// Root configuration persisted as JSON5 in the DevSidecar GPUI home directory.
@@ -358,6 +359,10 @@ pub struct DnsRoutingConfig {
     pub probe_timeout_ms: u64,
     /// Maximum number of whitelist targets probed at the same time.
     pub max_concurrent_targets: usize,
+    /// Public DNS names that may be probed and routed. Defaults to the
+    /// historical GitHub whitelist; user-configured entries are validated as
+    /// public hostnames and never include IP literals or local names.
+    pub targets: Vec<String>,
 }
 
 impl Default for DnsRoutingConfig {
@@ -368,6 +373,10 @@ impl Default for DnsRoutingConfig {
             refresh_interval_secs: 900,
             probe_timeout_ms: 3_000,
             max_concurrent_targets: 2,
+            targets: crate::dns_routing::ROUTING_TARGETS
+                .iter()
+                .map(|target| (*target).to_string())
+                .collect(),
         }
     }
 }
@@ -383,7 +392,33 @@ impl DnsRoutingConfig {
         if !(1..=4).contains(&self.max_concurrent_targets) {
             bail!("dns_routing.max_concurrent_targets 必须在 1..=4 之间");
         }
+        self.normalized_targets()?;
         Ok(())
+    }
+
+    /// Validate and normalize the configured probe targets. IP literals,
+    /// single-label names, local/reserved suffixes, duplicates and oversized
+    /// lists are rejected so the whitelist cannot become a LAN scanner.
+    pub fn normalized_targets(&self) -> Result<Vec<String>> {
+        if self.targets.is_empty() {
+            bail!("dns_routing.targets 不能为空");
+        }
+        if self.targets.len() > MAX_DNS_ROUTING_TARGETS {
+            bail!(
+                "dns_routing.targets 最多允许 {MAX_DNS_ROUTING_TARGETS} 个目标"
+            );
+        }
+        let mut normalized = Vec::with_capacity(self.targets.len());
+        let mut seen = std::collections::HashSet::new();
+        for target in &self.targets {
+            let target = crate::dns_routing::normalize_routing_target(target)
+                .with_context(|| format!("dns_routing.targets 中的目标无效: {target}"))?;
+            if !seen.insert(target.clone()) {
+                bail!("dns_routing.targets 不能包含重复目标: {target}");
+            }
+            normalized.push(target);
+        }
+        Ok(normalized)
     }
 }
 
@@ -968,6 +1003,67 @@ mod tests {
             ..DnsRoutingConfig::default()
         };
         assert!(routing.validate().is_err());
+    }
+
+    #[test]
+    fn dns_routing_targets_are_public_hostnames_with_bounded_unique_list() {
+        let defaults = DnsRoutingConfig::default();
+        assert_eq!(defaults.targets.len(), 7);
+        defaults.validate().unwrap();
+
+        let normalized = DnsRoutingConfig {
+            targets: vec![" Example.COM. ".into()],
+            ..DnsRoutingConfig::default()
+        }
+        .normalized_targets()
+        .unwrap();
+        assert_eq!(normalized, vec!["example.com".to_string()]);
+
+        for target in [
+            "127.0.0.1",
+            "::1",
+            "localhost",
+            "example",
+            "example.local",
+            "example.internal",
+            "example.lan",
+            "example.home.arpa",
+            "example.test",
+            "example.example",
+            "-bad.example.com",
+            "bad-.example.com",
+            "bad..example.com",
+            "bad_domain.example.com",
+        ] {
+            let config = DnsRoutingConfig {
+                targets: vec![target.into()],
+                ..DnsRoutingConfig::default()
+            };
+            assert!(
+                config.normalized_targets().is_err(),
+                "target should be rejected: {target}"
+            );
+        }
+
+        let duplicate = DnsRoutingConfig {
+            targets: vec!["example.com".into(), "EXAMPLE.COM.".into()],
+            ..DnsRoutingConfig::default()
+        };
+        assert!(duplicate.normalized_targets().is_err());
+
+        let empty = DnsRoutingConfig {
+            targets: Vec::new(),
+            ..DnsRoutingConfig::default()
+        };
+        assert!(empty.normalized_targets().is_err());
+
+        let too_many = DnsRoutingConfig {
+            targets: (0..=MAX_DNS_ROUTING_TARGETS)
+                .map(|index| format!("host{index}.example.com"))
+                .collect(),
+            ..DnsRoutingConfig::default()
+        };
+        assert!(too_many.normalized_targets().is_err());
     }
 
     #[test]

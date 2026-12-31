@@ -32,7 +32,16 @@
     "auto_refresh": false,
     "refresh_interval_secs": 900,
     "probe_timeout_ms": 3000,
-    "max_concurrent_targets": 2
+    "max_concurrent_targets": 2,
+    "targets": [
+      "github.com",
+      "api.github.com",
+      "github.githubassets.com",
+      "avatars.githubusercontent.com",
+      "raw.githubusercontent.com",
+      "objects.githubusercontent.com",
+      "codeload.github.com"
+    ]
   },
   "logs": {
     "max_file_bytes": 16777216,

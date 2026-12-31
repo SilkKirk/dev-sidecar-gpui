@@ -15,7 +15,7 @@ use ds_core::{
     ConfigStore, DIAGNOSTIC_PORT, DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage,
     DiagnosticStageKind, DiagnosticsOptions, DnsRouter, ExitDecision, ExitGuardState,
     ImportFindingKind, ImportOutcome, MAX_IMPORT_BYTES, Outcome, OwnedResource,
-    PAC_IMPORT_MAX_BYTES, PacDomainImport, ROUTING_TARGETS, RecoveryOutcome, RepairPlan, Rule,
+    PAC_IMPORT_MAX_BYTES, PacDomainImport, RecoveryOutcome, RepairPlan, Rule,
     RuleAuditKind, RuleBundleMode, RuleBundlePreview, RuleSet, RunningProxy, ShellFlavor, Stats,
     StatsSnapshot, TargetProbeReport, Tool, ToolchainManager, ToolchainState, ToolchainStatus,
     apply_autostart, apply_decision, apply_plan, autostart_registry, autostart_supported,
@@ -1689,17 +1689,18 @@ impl DevSidecarApp {
         let slot = self.dns_probe_slot.clone();
         let timeout = Duration::from_millis(self.config.dns_routing.probe_timeout_ms);
         let concurrency = self.config.dns_routing.max_concurrent_targets;
+        let targets = self.config.dns_routing.targets.clone();
         let spawned = std::thread::Builder::new()
             .name("ds-dns-probe".to_string())
             .spawn(move || {
-                let result = run_routing_probes_blocking(timeout, concurrency)
+                let result = run_routing_probes_blocking(&targets, timeout, concurrency)
                     .map_err(|error| format!("{error:#}"));
                 if let Ok(mut slot) = slot.lock() {
                     *slot = Some(result);
                 }
             });
         self.notice = Some(match spawned {
-            Ok(_) => Notice::ok("正在测速固定 GitHub 白名单目标，请稍候…"),
+            Ok(_) => Notice::ok("正在测速已配置的 DNS 路由目标，请稍候…"),
             Err(error) => {
                 self.dns_probe_running = false;
                 Notice::error(format!("无法启动 DNS 测速线程：{error}"))
@@ -6464,7 +6465,7 @@ impl DevSidecarApp {
                 .gap_1()
                 .text_xs()
                 .text_color(rgb(WARN))
-                .child("网络与隐私：分层诊断直接探测 github.com:443；DNS 优选测速会对固定 GitHub 白名单目标与内置 DoH 端点 dns.alidns.com、doh.pub、doh.360.cn、dns.google、cloudflare-dns.com 发起 HTTPS/TCP 请求，不携带 Cookie、规则、查询串或流量内容；TLS 使用内置可信根证书校验。DoH 服务会看到对这些固定域名的解析请求。")
+                .child("网络与隐私：分层诊断直接探测 github.com:443；DNS 优选测速会对已配置的 DNS 路由目标与内置 DoH 端点 dns.alidns.com、doh.pub、doh.360.cn、dns.google、cloudflare-dns.com 发起 HTTPS/TCP 请求，不携带 Cookie、规则、查询串或流量内容；TLS 使用内置可信根证书校验。DoH 服务会看到对这些固定域名的解析请求。")
                 .child("用户态路由只修改本进程代理连接的目标 IP，不修改系统 DNS、hosts、注册表或系统代理；测速缓存仅在内存保留 30 分钟。诊断通过或应用 IP 都不代表 GitHub 服务等级承诺，也不保证绕过整条直连路径的封锁。"),
         );
         root.into_any_element()
@@ -6547,8 +6548,8 @@ impl DevSidecarApp {
                     ),
             )
             .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                "固定白名单 {} 个目标 · 测速缓存仅内存保留 30 分钟 · 单步超时 {} ms · 并发 {} · 自动刷新间隔 {} 秒",
-                ROUTING_TARGETS.len(),
+                "已配置白名单 {} 个目标 · 测速缓存仅内存保留 30 分钟 · 单步超时 {} ms · 并发 {} · 自动刷新间隔 {} 秒",
+                snapshot.targets.len(),
                 snapshot.probe_timeout_ms,
                 snapshot.max_concurrent_targets,
                 snapshot.refresh_interval_secs
@@ -6635,15 +6636,15 @@ impl DevSidecarApp {
 
         let now = Instant::now();
         let mut rows = div().flex().flex_col().gap_2();
-        for target in ROUTING_TARGETS {
+        for target in &snapshot.targets {
             let report = snapshot
                 .reports
                 .iter()
-                .find(|report| report.target.as_str() == *target);
+                .find(|report| report.target.as_str() == target.as_str());
             let route = snapshot
                 .routes
                 .iter()
-                .find(|route| route.target.as_str() == *target);
+                .find(|route| route.target.as_str() == target.as_str());
             let pending_restore = self.dns_router.pending_auto_restore(target);
             let mut row = div()
                 .flex()
@@ -6675,7 +6676,7 @@ impl DevSidecarApp {
                         } else if snapshot
                             .last_fallback
                             .as_ref()
-                            .is_some_and(|fallback| fallback.target.as_str() == *target)
+                            .is_some_and(|fallback| fallback.target.as_str() == target.as_str())
                         {
                             pill(
                                 if pending_restore {
@@ -7099,7 +7100,7 @@ impl DevSidecarApp {
             ),
             (
                 "网络诊断",
-                "手动只读的 GitHub DNS/DoH/TCP/TLS/HTTP 分层检查；另有默认关闭的固定 7 个 GitHub 白名单 DNS 优选与进程内上游路由。",
+                "手动只读的 GitHub DNS/DoH/TCP/TLS/HTTP 分层检查；另有默认关闭的 DNS 优选与进程内上游路由，默认 7 个 GitHub 目标，可在配置中扩展公开域名白名单。",
             ),
             (
                 "原生桌面界面",

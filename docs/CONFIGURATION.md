@@ -84,7 +84,7 @@
 
 ### `dns_routing`
 
-默认关闭的显式 opt-in 配置；只影响本进程代理自身对固定 GitHub 白名单目标的上游连接，不修改系统 DNS、hosts、注册表、浏览器设置或系统代理。旧配置缺少整个对象时使用下列默认值。
+默认关闭的显式 opt-in 配置；只影响本进程代理自身对配置的公开域名白名单目标的上游连接，不修改系统 DNS、hosts、注册表、浏览器设置或系统代理。旧配置缺少整个对象时使用下列默认值。
 
 | 字段 | 默认值 | 说明 |
 |---|---:|---|
@@ -93,8 +93,9 @@
 | `refresh_interval_secs` | `900` | 自动刷新间隔（秒），允许 60–86400。 |
 | `probe_timeout_ms` | `3000` | DNS/DoH/TCP/TLS 每一步的超时（毫秒），允许 500–10000。 |
 | `max_concurrent_targets` | `2` | 同时探测的白名单目标数，允许 1–4。 |
+| `targets` | 7 个 GitHub 目标（见下） | 允许探测和路由的公开 DNS 域名白名单，最多 16 项。默认 `github.com`、`api.github.com`、`github.githubassets.com`、`avatars.githubusercontent.com`、`raw.githubusercontent.com`、`objects.githubusercontent.com`、`codeload.github.com`。校验时去空白、转小写并去尾点；拒绝空列表、重复目标、IP 字面量、单标签域名、空/超长标签、非 ASCII/非法字符，以及 `.localhost`/`.local`/`.internal`/`.lan`/`.home.arpa`/`.arpa`/`.invalid`/`.test`/`.example` 等本地或保留后缀。 |
 
-固定白名单与端口：`github.com:443`、`api.github.com:443`、`github.githubassets.com:443`、`avatars.githubusercontent.com:443`、`raw.githubusercontent.com:443`、`objects.githubusercontent.com:443`、`codeload.github.com:443`。界面和配置不能追加任意主机、IP、端口或 URL。
+白名单与端口：所有目标固定使用 `443`，只接受公开 DNS 主机名；配置不能指定 IP、端口、URL、通配符或本地/保留域名。修改 `targets` 后需重新测速并显式“应用最快 IP”，旧目标的报告和路由不会自动迁移；当前配置的目标可在“网络诊断”页查看。默认仍是原 7 个 GitHub 目标，默认不探测。
 
 行为边界：
 
