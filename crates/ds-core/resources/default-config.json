@@ -21,6 +21,7 @@
   },
   "system_proxy": {
     "auto_enable": true,
+    "protocols": "http_and_https",
     "bypass": ["localhost", "127.*", "10.*", "172.16.*", "192.168.*", "<local>"]
   },
   "toolchain": {
@@ -31,7 +32,16 @@
     "auto_refresh": false,
     "refresh_interval_secs": 900,
     "probe_timeout_ms": 3000,
-    "max_concurrent_targets": 2
+    "max_concurrent_targets": 2,
+    "targets": [
+      "github.com",
+      "api.github.com",
+      "github.githubassets.com",
+      "avatars.githubusercontent.com",
+      "raw.githubusercontent.com",
+      "objects.githubusercontent.com",
+      "codeload.github.com"
+    ]
   },
   "logs": {
     "max_file_bytes": 16777216,

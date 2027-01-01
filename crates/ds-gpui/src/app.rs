@@ -15,17 +15,16 @@ use ds_core::{
     ConfigStore, DIAGNOSTIC_PORT, DIAGNOSTIC_TARGET, DiagnosticReport, DiagnosticStage,
     DiagnosticStageKind, DiagnosticsOptions, DnsRouter, ExitDecision, ExitGuardState,
     ImportFindingKind, ImportOutcome, MAX_IMPORT_BYTES, Outcome, OwnedResource,
-    PAC_IMPORT_MAX_BYTES, PacDomainImport, ROUTING_TARGETS, RecoveryOutcome, RepairPlan, Rule,
-    RuleAuditKind, RuleBundleMode, RuleBundlePreview, RuleSet, RunningProxy, ShellFlavor, Stats,
-    StatsSnapshot, TargetProbeReport, Tool, ToolchainManager, ToolchainState, ToolchainStatus,
-    apply_autostart, apply_decision, apply_plan, autostart_registry, autostart_supported,
-    block_after_failure, blocked_message, command_line, convert_rule_text, default_home,
-    evaluate_recovery, export_config_backup, export_rule_bundle,
-    generate_pac_preview_with_extra_patterns, package_source_environment_snippet,
-    package_source_presets, parse_config_backup, parse_pac_domain_import, parse_rule_bundle,
-    plan_autostart, plan_from_finding, plan_rule_bundle_apply, preview_config_backup,
-    preview_rule_bundle, rule_templates, run_github_diagnostics_blocking,
-    run_routing_probes_blocking, system_proxy, undo_plan,
+    PAC_IMPORT_MAX_BYTES, PacDomainImport, RecoveryOutcome, RepairPlan, Rule, RuleAuditKind,
+    RuleBundleMode, RuleBundlePreview, RuleSet, RunningProxy, ShellFlavor, Stats, StatsSnapshot,
+    TargetProbeReport, Tool, ToolchainManager, ToolchainState, ToolchainStatus, apply_autostart,
+    apply_decision, apply_plan, autostart_registry, autostart_supported, block_after_failure,
+    blocked_message, command_line, convert_rule_text, default_home, evaluate_recovery,
+    export_config_backup, export_rule_bundle, generate_pac_preview_with_extra_patterns,
+    package_source_environment_snippet, package_source_presets, parse_config_backup,
+    parse_pac_domain_import, parse_rule_bundle, plan_autostart, plan_from_finding,
+    plan_rule_bundle_apply, preview_config_backup, preview_rule_bundle, rule_templates,
+    run_github_diagnostics_blocking, run_routing_probes_blocking, system_proxy, undo_plan,
 };
 #[cfg(windows)]
 use ds_core::{
@@ -179,6 +178,13 @@ type CertRemovalSlot = Arc<Mutex<Option<Result<CertRemovalOutcome, String>>>>;
 
 /// Outcome of background CA material work polled by the UI tick.
 #[derive(Debug, Clone)]
+#[cfg(not(windows))]
+struct CaInstallGuide {
+    fingerprint: String,
+    cert_path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
 enum CaCompletion {
     Startup {
         result: Result<String, String>,
@@ -189,6 +195,12 @@ enum CaCompletion {
     },
     Fingerprint {
         fingerprint: String,
+    },
+    /// Non-Windows install path: `ensure` runs in the background and the UI
+    /// then shows the manual platform guide instead of blocking the caller.
+    #[cfg(not(windows))]
+    InstallGuide {
+        result: Result<CaInstallGuide, String>,
     },
 }
 
@@ -550,13 +562,9 @@ impl DevSidecarApp {
         let (config, mut notice, config_origin) = match store.load_or_init() {
             Ok(config) => (config, None, config_origin_for(config_path_existed, true)),
             Err(error) => {
-                let backup = home.join("config.invalid.json5");
-                let backup_note = if store.config_path().exists()
-                    && std::fs::copy(store.config_path(), &backup).is_ok()
-                {
-                    format!("，原文件已备份为 {}", backup.display())
-                } else {
-                    String::new()
+                let backup_note = match store.backup_invalid_config() {
+                    Ok(backup) => format!("，原文件已备份为 {}", backup.display()),
+                    Err(_) => String::new(),
                 };
                 (
                     Config::default(),
@@ -1680,17 +1688,18 @@ impl DevSidecarApp {
         let slot = self.dns_probe_slot.clone();
         let timeout = Duration::from_millis(self.config.dns_routing.probe_timeout_ms);
         let concurrency = self.config.dns_routing.max_concurrent_targets;
+        let targets = self.config.dns_routing.targets.clone();
         let spawned = std::thread::Builder::new()
             .name("ds-dns-probe".to_string())
             .spawn(move || {
-                let result = run_routing_probes_blocking(timeout, concurrency)
+                let result = run_routing_probes_blocking(&targets, timeout, concurrency)
                     .map_err(|error| format!("{error:#}"));
                 if let Ok(mut slot) = slot.lock() {
                     *slot = Some(result);
                 }
             });
         self.notice = Some(match spawned {
-            Ok(_) => Notice::ok("正在测速固定 GitHub 白名单目标，请稍候…"),
+            Ok(_) => Notice::ok("正在测速已配置的 DNS 路由目标，请稍候…"),
             Err(error) => {
                 self.dns_probe_running = false;
                 Notice::error(format!("无法启动 DNS 测速线程：{error}"))
@@ -1891,6 +1900,7 @@ impl DevSidecarApp {
         };
         let address = self.config.server.client_address();
         let bypass = self.config.system_proxy.bypass.clone();
+        let protocols = self.config.system_proxy.protocols;
         let home = self.home.clone();
         let slot = self.system_proxy_slot.clone();
         let spawned = std::thread::Builder::new()
@@ -1898,7 +1908,7 @@ impl DevSidecarApp {
             .spawn(move || {
                 let result = {
                     let _cancel_scope = system_proxy::begin_operation_control(&control);
-                    system_proxy::enable_owned(&home, &address, &bypass)
+                    system_proxy::enable_owned(&home, &address, &bypass, protocols)
                 };
                 let cancelled = result
                     .as_ref()
@@ -2897,6 +2907,37 @@ impl DevSidecarApp {
         cx.notify();
     }
 
+    fn toggle_system_proxy_https_only(&mut self, cx: &mut Context<Self>) {
+        let previous = self.config.system_proxy.protocols;
+        self.config.system_proxy.protocols = match previous {
+            system_proxy::SystemProxyProtocols::HttpAndHttps => {
+                system_proxy::SystemProxyProtocols::HttpsOnly
+            }
+            system_proxy::SystemProxyProtocols::HttpsOnly => {
+                system_proxy::SystemProxyProtocols::HttpAndHttps
+            }
+        };
+        let next = self.config.system_proxy.protocols;
+        let save_result = self.store.save(&self.config);
+        self.notice = Some(
+            match rollback_on_save_error(
+                &mut self.config.system_proxy.protocols,
+                previous,
+                save_result,
+            ) {
+                Ok(()) => Notice::ok(format!(
+                    "系统代理协议已切换为“{}”，下次设为系统代理或自动设置时生效；已写入的代理需重新应用",
+                    match next {
+                        system_proxy::SystemProxyProtocols::HttpAndHttps => "HTTP + HTTPS",
+                        system_proxy::SystemProxyProtocols::HttpsOnly => "仅 HTTPS",
+                    }
+                )),
+                Err(error) => Notice::error(format!("保存设置失败，已回滚内存开关：{error:#}")),
+            },
+        );
+        cx.notify();
+    }
+
     /// Toggle the per-user run-at-login entry. The registry write is explicit
     /// and only made after computing the desired command line; a mismatched
     /// existing entry is reported rather than silently overwritten.
@@ -3073,6 +3114,23 @@ impl DevSidecarApp {
                 self.ca_fingerprint = Some(fingerprint);
                 self.ca_error = None;
             }
+            #[cfg(not(windows))]
+            CaCompletion::InstallGuide { result } => {
+                self.cert_install_running = false;
+                match result {
+                    Ok(guide) => {
+                        self.notice = Some(Notice::info(format!(
+                            "当前平台不会自动安装证书。请按系统指引手动信任 {}（证书中心提供路径与说明）",
+                            guide.cert_path.display()
+                        )));
+                        self.ca_fingerprint = Some(guide.fingerprint);
+                        self.ca_error = None;
+                    }
+                    Err(error) => {
+                        self.notice = Some(Notice::error(format!("无法准备根证书：{error}")));
+                    }
+                }
+            }
         }
     }
 
@@ -3091,21 +3149,47 @@ impl DevSidecarApp {
         }
         #[cfg(not(windows))]
         {
-            let ca = match CertificateAuthority::ensure(&self.home) {
-                Ok(ca) => ca,
-                Err(error) => {
-                    self.notice = Some(Notice::error(format!("无法准备根证书：{error:#}")));
-                    cx.notify();
-                    return;
+            // `ensure` may recover a pending CA intent or generate a new root;
+            // run it on a worker thread so the window does not block.
+            let home = self.home.clone();
+            let slot = self.ca_slot.clone();
+            let spawned = std::thread::Builder::new()
+                .name("ds-ca-guide".to_string())
+                .spawn(move || {
+                    let result = CertificateAuthority::ensure(&home)
+                        .map(|ca| CaInstallGuide {
+                            fingerprint: ca.fingerprint(),
+                            cert_path: ca.paths().cert.clone(),
+                        })
+                        .map_err(|error| format!("{error:#}"));
+                    let mut queue = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    queue.push(CaCompletion::InstallGuide { result });
+                });
+            match spawned {
+                Ok(_) => {
+                    self.cert_install_running = true;
+                    self.notice = Some(Notice::info("正在后台准备根证书并生成系统信任指引…"));
                 }
-            };
-            let cert_path = ca.paths().cert.clone();
-            self.notice = Some(Notice::info(format!(
-                "当前平台不会自动安装证书。请按系统指引手动信任 {}（证书中心提供路径与说明）",
-                cert_path.display()
-            )));
-            self.ca_fingerprint = Some(ca.fingerprint());
-            self.ca_error = None;
+                Err(_) => {
+                    // Fallback so the manual guide is still shown when a
+                    // worker thread cannot be started.
+                    match CertificateAuthority::ensure(&self.home) {
+                        Ok(ca) => {
+                            let cert_path = ca.paths().cert.clone();
+                            self.notice = Some(Notice::info(format!(
+                                "当前平台不会自动安装证书。请按系统指引手动信任 {}（证书中心提供路径与说明）",
+                                cert_path.display()
+                            )));
+                            self.ca_fingerprint = Some(ca.fingerprint());
+                            self.ca_error = None;
+                        }
+                        Err(ensure_error) => {
+                            self.notice =
+                                Some(Notice::error(format!("无法准备根证书：{ensure_error:#}")));
+                        }
+                    }
+                }
+            }
             cx.notify();
         }
         #[cfg(windows)]
@@ -4168,7 +4252,7 @@ impl DevSidecarApp {
                 div()
                     .text_xs()
                     .text_color(rgb(MUTED))
-                    .child("将当前全部规则导出为严格 JSON 规则包并写入剪贴板；包内保留完整静态配置，可能包含自定义敏感请求头、私有镜像或带令牌 URL，请仅在可信环境使用。从剪贴板读取规则包时先做格式/编译校验与差异预览：列出完全相同、同 ID 不同、新 ID、包中不存在的当前 ID，以及新 ID 中与已有规则 host/path/动作 相同的条目。最多 1024 条、4 MiB（与配置规则上限对齐），未知字段/版本、重复或空 ID、非法正则/动作均拒绝。预览不会修改规则；只有用户显式选择“合并”或“替换”并再次确认后才应用：新增规则一律停用，替换会移除包中不存在的规则；应用前自动备份 config.json5.bak，编译/热更新/保存失败回滚。不访问网络。"),
+                    .child("将当前全部规则导出为严格 JSON 规则包并写入剪贴板；包内保留完整静态配置，可能包含自定义敏感请求头、私有镜像或带令牌 URL，请仅在可信环境使用。从剪贴板读取规则包时先做格式/编译校验与差异预览：列出完全相同、同 ID 不同、新 ID、包中不存在的当前 ID，以及新 ID 中与已有规则 host/path/动作 相同的条目。最多 1024 条、16 MiB（与配置加载上限匹配），未知字段/版本、重复或空 ID、非法正则/动作均拒绝。预览不会修改规则；只有用户显式选择“合并”或“替换”并再次确认后才应用：新增规则一律停用，替换会移除包中不存在的规则；应用前自动备份 config.json5.bak，编译/热更新/保存失败回滚。不访问网络。"),
             )
             .child(
                 div()
@@ -5292,11 +5376,11 @@ impl DevSidecarApp {
         let addr = self.config.server.client_address();
         let backend_help = if system_proxy::is_supported() {
             if cfg!(windows) {
-                "Windows 通过 HKCU Internet Settings 写入并通知 WinINet 刷新；停止代理或退出应用时会尝试恢复直连。"
+                "Windows 通过 HKCU Internet Settings 写入并通知 WinINet 刷新；默认覆盖 HTTP 与 HTTPS，也可只覆盖 HTTPS；停止代理或退出应用时会尝试恢复应用前的系统代理设置。"
             } else if cfg!(target_os = "macos") {
-                "macOS 通过 networksetup 对已启用的网络服务设置 HTTP/HTTPS 代理；停止或退出时尝试关闭代理开关。该后端尚未在 macOS 实机验证，失败时请按提示检查或手动配置。"
+                "macOS 通过 networksetup 对已启用的网络服务设置 HTTP/HTTPS 代理，默认两者都覆盖，也可只覆盖 HTTPS；停止或退出时尝试恢复应用前各启用服务的代理状态与绕过列表。该后端尚未在 macOS 实机验证，失败时请按提示检查或手动配置。"
             } else if cfg!(target_os = "linux") {
-                "Linux 通过 GNOME gsettings 设置当前用户 HTTP/HTTPS 手动代理；停止或退出时切回直连。需系统提供 gsettings 与代理 schema，尚未在 Linux 实机验证；非 GNOME 桌面请手动配置。"
+                "Linux 通过 GNOME gsettings 设置当前用户 HTTP/HTTPS 手动代理，默认两者都覆盖，也可只覆盖 HTTPS；停止或退出时尝试恢复应用前的 GNOME 代理设置。需系统提供 GNOME 会话、gsettings 与代理 schema，尚未在 Linux 实机验证；非 GNOME 桌面不会自动设置。"
             } else {
                 "当前平台暂不支持自动设置系统代理，请手动将 HTTP 与 HTTPS 代理指向本应用地址。"
             }
@@ -5337,8 +5421,12 @@ impl DevSidecarApp {
                     if status.enabled { WARN } else { MUTED },
                     if status.enabled { WARN_SOFT } else { PANEL_ALT },
                     format!(
-                        "当前系统代理服务器：{}。本应用目标地址：{addr}。",
-                        status.server.as_deref().unwrap_or("未设置")
+                        "当前系统代理服务器：{}。本应用目标地址：{addr}。下次应用协议范围：{}。",
+                        status.server.as_deref().unwrap_or("未设置"),
+                        match self.config.system_proxy.protocols {
+                            system_proxy::SystemProxyProtocols::HttpAndHttps => "HTTP + HTTPS",
+                            system_proxy::SystemProxyProtocols::HttpsOnly => "仅 HTTPS",
+                        }
                     ),
                     backend_help.to_string(),
                 ),
@@ -5373,7 +5461,7 @@ impl DevSidecarApp {
                     .on_click(cx.listener(|this, _, _, cx| this.enable_system_proxy(cx))),
             )
             .child(
-                button("恢复直连", ButtonKind::Secondary)
+                button("恢复原配置", ButtonKind::Secondary)
                     .id("system-disable")
                     .hover(|style| style.bg(rgb(PANEL_HOVER)))
                     .on_click(cx.listener(|this, _, _, cx| this.disable_system_proxy(cx))),
@@ -5529,6 +5617,15 @@ impl DevSidecarApp {
                 false,
                 "toggle-auto-system-proxy",
                 cx.listener(|this, _, _, cx| this.toggle_auto_system_proxy(cx)),
+            ))
+            .child(setting_toggle_row(
+                "系统代理仅覆盖 HTTPS",
+                "默认关闭：HTTP 与 HTTPS 都走本应用。开启后只覆盖 HTTPS，HTTP 保持直连；下次设为系统代理或自动设置时生效，已写入的代理需重新应用。",
+                self.config.system_proxy.protocols
+                    == system_proxy::SystemProxyProtocols::HttpsOnly,
+                false,
+                "toggle-system-proxy-https-only",
+                cx.listener(|this, _, _, cx| this.toggle_system_proxy_https_only(cx)),
             ))
             .child(setting_toggle_row(
                 "开机自启",
@@ -6072,8 +6169,10 @@ impl DevSidecarApp {
                 }
             }
             card = card.child(snippets);
-        } else if matches!(status.tool, Tool::Npm | Tool::Pip)
-            && matches!(status.state, ToolchainState::NotApplied)
+        } else if matches!(
+            status.tool,
+            Tool::Npm | Tool::Pip | Tool::YarnClassic | Tool::YarnBerry
+        ) && matches!(status.state, ToolchainState::NotApplied)
             && status.observed_source.is_some()
         {
             card = card.child(
@@ -6365,7 +6464,7 @@ impl DevSidecarApp {
                 .gap_1()
                 .text_xs()
                 .text_color(rgb(WARN))
-                .child("网络与隐私：分层诊断直接探测 github.com:443；DNS 优选测速会对固定 GitHub 白名单目标与内置 DoH 端点 dns.alidns.com、doh.pub、doh.360.cn、dns.google、cloudflare-dns.com 发起 HTTPS/TCP 请求，不携带 Cookie、规则、查询串或流量内容；TLS 使用内置可信根证书校验。DoH 服务会看到对这些固定域名的解析请求。")
+                .child("网络与隐私：分层诊断直接探测 github.com:443；DNS 优选测速会对已配置的 DNS 路由目标与内置 DoH 端点 dns.alidns.com、doh.pub、doh.360.cn、dns.google、cloudflare-dns.com 发起 HTTPS/TCP 请求，不携带 Cookie、规则、查询串或流量内容；TLS 使用内置可信根证书校验。DoH 服务会看到对这些固定域名的解析请求。")
                 .child("用户态路由只修改本进程代理连接的目标 IP，不修改系统 DNS、hosts、注册表或系统代理；测速缓存仅在内存保留 30 分钟。诊断通过或应用 IP 都不代表 GitHub 服务等级承诺，也不保证绕过整条直连路径的封锁。"),
         );
         root.into_any_element()
@@ -6448,8 +6547,8 @@ impl DevSidecarApp {
                     ),
             )
             .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                "固定白名单 {} 个目标 · 测速缓存仅内存保留 30 分钟 · 单步超时 {} ms · 并发 {} · 自动刷新间隔 {} 秒",
-                ROUTING_TARGETS.len(),
+                "已配置白名单 {} 个目标 · 测速缓存仅内存保留 30 分钟 · 单步超时 {} ms · 并发 {} · 自动刷新间隔 {} 秒",
+                snapshot.targets.len(),
                 snapshot.probe_timeout_ms,
                 snapshot.max_concurrent_targets,
                 snapshot.refresh_interval_secs
@@ -6536,15 +6635,15 @@ impl DevSidecarApp {
 
         let now = Instant::now();
         let mut rows = div().flex().flex_col().gap_2();
-        for target in ROUTING_TARGETS {
+        for target in &snapshot.targets {
             let report = snapshot
                 .reports
                 .iter()
-                .find(|report| report.target.as_str() == *target);
+                .find(|report| report.target.as_str() == target.as_str());
             let route = snapshot
                 .routes
                 .iter()
-                .find(|route| route.target.as_str() == *target);
+                .find(|route| route.target.as_str() == target.as_str());
             let pending_restore = self.dns_router.pending_auto_restore(target);
             let mut row = div()
                 .flex()
@@ -6576,7 +6675,7 @@ impl DevSidecarApp {
                         } else if snapshot
                             .last_fallback
                             .as_ref()
-                            .is_some_and(|fallback| fallback.target.as_str() == *target)
+                            .is_some_and(|fallback| fallback.target.as_str() == target.as_str())
                         {
                             pill(
                                 if pending_restore {
@@ -6897,11 +6996,16 @@ impl DevSidecarApp {
             self.running.as_ref().map(RunningProxy::local_addr),
         );
         let behavior_body = format!(
-            "HTTPS 拦截：{}；上游 TLS 校验：{}；请求体流式转发：{}；DNS 优选路由：{}；启动后自动系统代理：{}；开机自启配置：{}。这些是当前内存配置值；服务级选项按界面提示需要重启代理，DNS 路由仅在显式开启或应用后生效。",
+            "HTTPS 拦截：{}；上游 TLS 校验：{}；请求体流式转发：{}；DNS 优选路由：{}（目标 {} 个）；系统代理协议范围：{}；启动后自动系统代理：{}；开机自启配置：{}。这些是当前内存配置值；服务级选项按界面提示需要重启代理，DNS 路由仅在显式开启或应用后生效。",
             toggle_text(self.config.server.intercept),
             toggle_text(self.config.server.verify_upstream_tls),
             toggle_text(self.config.server.stream_request_body),
             toggle_text(self.config.dns_routing.enabled),
+            self.config.dns_routing.targets.len(),
+            match self.config.system_proxy.protocols {
+                system_proxy::SystemProxyProtocols::HttpAndHttps => "HTTP + HTTPS",
+                system_proxy::SystemProxyProtocols::HttpsOnly => "仅 HTTPS",
+            },
             toggle_text(self.config.system_proxy.auto_enable),
             toggle_text(self.config.autostart),
         );
@@ -6988,7 +7092,7 @@ impl DevSidecarApp {
             ),
             (
                 "系统代理与恢复保护",
-                "Windows 当前用户系统代理；macOS networksetup 与 Linux GNOME 命令后端尚未实机验证。退出/停止时尝试恢复并阻止静默失败。",
+                "Windows 当前用户系统代理；macOS networksetup 与 Linux GNOME 命令后端尚未实机验证。支持默认覆盖 HTTP+HTTPS 或显式仅覆盖 HTTPS；退出/停止时尝试恢复应用前系统代理设置并阻止静默失败。",
             ),
             (
                 "Windows 用户级开机自启",
@@ -6996,11 +7100,11 @@ impl DevSidecarApp {
             ),
             (
                 "开发工具配置",
-                "Git、npm、pip 用户级代理的显式应用与快照恢复，npm/pip HTTPS 包源预设，包源临时环境片段复制。",
+                "Git、npm、pip、Yarn Classic、Yarn Berry 用户级代理的显式应用与快照恢复，npm/pip/Yarn HTTPS 包源预设，Git no-proxy 主机覆盖，npm/pip/Yarn 包源临时环境片段复制（仅当前 shell）。",
             ),
             (
                 "网络诊断",
-                "手动只读的 GitHub DNS/DoH/TCP/TLS/HTTP 分层检查；另有默认关闭的固定 7 个 GitHub 白名单 DNS 优选与进程内上游路由。",
+                "手动只读的 GitHub DNS/DoH/TCP/TLS/HTTP 分层检查；另有默认关闭的 DNS 优选与进程内上游路由，默认 7 个 GitHub 目标，可在配置中扩展公开域名白名单。",
             ),
             (
                 "原生桌面界面",
@@ -7014,7 +7118,7 @@ impl DevSidecarApp {
             ),
             (
                 "跨平台系统代理与证书信任",
-                "macOS/Linux 尚无目标平台实机验证，不还原应用前原生代理设置；证书信任安装/移除仅 Windows 有限支持。",
+                "macOS 与 Linux GNOME 尚无目标平台实机验证；已实现应用前代理原值快照与恢复，仍缺平台级单步原子回滚与真实平台实机记录；证书信任安装/移除仅 Windows 有限支持。",
             ),
             (
                 "PAC、增强模式与工具链自动化",
@@ -7259,7 +7363,7 @@ fn system_proxy_startup_result(
         Ok(Some(endpoint)) => {
             owned = true;
             Some(format!(
-                "检测到上次运行遗留的系统代理设置 {endpoint}，当前仍指向本应用。请到“系统与设置”页点击“恢复直连”，或正常退出以尝试恢复。"
+                "检测到上次运行遗留的系统代理设置 {endpoint}，当前仍指向本应用。请到“系统与设置”页点击“恢复原配置”，或正常退出以尝试恢复。"
             ))
         }
         Ok(None) => None,
@@ -7611,18 +7715,35 @@ fn tool_display_name(tool: Tool) -> &'static str {
     }
 }
 
+fn official_package_source_url(tool: Tool) -> Option<&'static str> {
+    match tool {
+        Tool::Npm => Some("https://registry.npmjs.org/"),
+        Tool::Pip => Some("https://pypi.org/simple/"),
+        Tool::YarnClassic | Tool::YarnBerry => Some("https://registry.yarnpkg.com/"),
+        Tool::Git => None,
+    }
+}
+
 fn toolchain_export_source(status: &ToolchainStatus) -> Option<(String, &'static str)> {
-    if !matches!(status.tool, Tool::Npm | Tool::Pip) {
+    if !matches!(
+        status.tool,
+        Tool::Npm | Tool::Pip | Tool::YarnClassic | Tool::YarnBerry
+    ) {
         return None;
     }
     let presets = package_source_presets(status.tool);
-    let official = || {
-        presets.first().map(|(_, url, _)| {
-            (
-                (*url).to_string(),
-                "当前未应用自定义包源，使用官方默认源片段",
-            )
-        })
+    let official_url = official_package_source_url(status.tool);
+    let official =
+        || official_url.map(|url| (url.to_string(), "当前未应用自定义包源，使用官方默认源片段"));
+    let recognized = |observed: &str| {
+        if official_url.is_some_and(|url| url == observed) {
+            Some((observed.to_string(), "使用当前配置文件中识别到的官方默认源"))
+        } else {
+            presets
+                .iter()
+                .find(|(_, url, _)| *url == observed)
+                .map(|(_, url, _)| ((*url).to_string(), "使用当前配置文件中识别到的内置包源"))
+        }
     };
     match &status.state {
         ToolchainState::Applied => match status.applied_source.as_ref() {
@@ -7633,18 +7754,12 @@ fn toolchain_export_source(status: &ToolchainStatus) -> Option<(String, &'static
             // redacted observed value.
             None => match status.observed_source.as_deref() {
                 None => official(),
-                Some(observed) => presets
-                    .iter()
-                    .find(|(_, url, _)| *url == observed)
-                    .map(|(_, url, _)| ((*url).to_string(), "使用当前配置文件中识别到的内置包源")),
+                Some(observed) => recognized(observed),
             },
         },
         ToolchainState::NotApplied => match status.observed_source.as_deref() {
             None => official(),
-            Some(observed) => presets
-                .iter()
-                .find(|(_, url, _)| *url == observed)
-                .map(|(_, url, _)| ((*url).to_string(), "使用当前配置文件中识别到的内置包源")),
+            Some(observed) => recognized(observed),
         },
         ToolchainState::Modified | ToolchainState::Invalid(_) => None,
     }
@@ -8097,6 +8212,67 @@ mod tests {
                 modified: 0,
                 invalid: 0,
             }
+        );
+    }
+
+    #[test]
+    fn toolchain_export_source_uses_tool_official_defaults_and_yarn_presets() {
+        let status = |tool: Tool,
+                      state: ToolchainState,
+                      applied_source: Option<&str>,
+                      observed_source: Option<&str>| {
+            ToolchainStatus {
+                tool,
+                config_path: PathBuf::from("test-config"),
+                state,
+                applied_proxy: None,
+                applied_source: applied_source.map(|value| value.to_string()),
+                observed_source: observed_source.map(|value| value.to_string()),
+                config_exists: false,
+            }
+        };
+
+        for (tool, official) in [
+            (Tool::Npm, "https://registry.npmjs.org/"),
+            (Tool::Pip, "https://pypi.org/simple/"),
+            (Tool::YarnClassic, "https://registry.yarnpkg.com/"),
+            (Tool::YarnBerry, "https://registry.yarnpkg.com/"),
+        ] {
+            let result =
+                toolchain_export_source(&status(tool, ToolchainState::NotApplied, None, None))
+                    .unwrap();
+            assert_eq!(result.0.as_str(), official);
+            let observed = toolchain_export_source(&status(
+                tool,
+                ToolchainState::NotApplied,
+                None,
+                Some(official),
+            ))
+            .unwrap();
+            assert_eq!(observed.0.as_str(), official);
+        }
+
+        let yarn_preset = toolchain_export_source(&status(
+            Tool::YarnBerry,
+            ToolchainState::NotApplied,
+            None,
+            Some("https://registry.npmmirror.com/"),
+        ))
+        .unwrap();
+        assert_eq!(yarn_preset.0.as_str(), "https://registry.npmmirror.com/");
+
+        assert!(
+            toolchain_export_source(&status(
+                Tool::YarnClassic,
+                ToolchainState::NotApplied,
+                None,
+                Some("https://custom.example/"),
+            ))
+            .is_none()
+        );
+        assert!(
+            toolchain_export_source(&status(Tool::Git, ToolchainState::NotApplied, None, None,))
+                .is_none()
         );
     }
 

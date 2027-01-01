@@ -16,7 +16,8 @@ use std::{
         Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -27,6 +28,11 @@ use url::Url;
 const STATE_VERSION: u32 = 2;
 const LEGACY_STATE_VERSION: u32 = 1;
 const INTENT_VERSION: u32 = 1;
+/// Bound for one `git config` helper invocation. A stuck git process (for
+/// example waiting on a lock file or credential helper) must not block the
+/// toolchain worker or hold the operation lock forever.
+const GIT_CONFIG_TIMEOUT: Duration = Duration::from_secs(15);
+const GIT_CONFIG_OUTPUT_LIMIT: u64 = 1024 * 1024;
 /// Maximum size accepted for a managed user-level tool configuration file.
 /// Larger files are rejected instead of being read into memory unbounded.
 const MAX_TOOL_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
@@ -335,16 +341,10 @@ impl ToolchainManager {
         fs::create_dir_all(&self.state_dir)
             .with_context(|| format!("无法创建工具配置快照目录 {}", self.state_dir.display()))?;
         let path = self.state_dir.join(".operations.lock");
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&path)
+        let file = crate::state_file::open_private_lock(&path)
             .with_context(|| format!("无法打开工具配置操作锁 {}", path.display()))?;
         file.lock()
             .with_context(|| format!("无法获取工具配置操作锁 {}", path.display()))?;
-        restrict_private_permissions(&path);
         Ok(OperationLock { _file: file })
     }
 
@@ -1107,7 +1107,8 @@ fn normalize_package_source_url(source_url: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-/// Build a copy-only, process-scoped environment snippet for npm/pip's package source.
+/// Build a copy-only, process-scoped environment snippet for npm/pip/Yarn's
+/// package source.
 ///
 /// This function only formats text: it never writes files, environment variables, or the
 /// registry, and it never executes a shell. The URL goes through the same HTTPS/no-credentials/
@@ -1134,8 +1135,14 @@ pub fn package_source_environment_snippet(
         Tool::Npm => "NPM_CONFIG_REGISTRY",
         Tool::Pip => "PIP_INDEX_URL",
         Tool::Git => bail!("Git 不使用包源环境变量片段"),
-        Tool::YarnClassic => bail!("Yarn Classic 当前不生成包源环境变量片段"),
-        Tool::YarnBerry => bail!("Yarn Berry 当前不生成包源环境变量片段"),
+        // Yarn Classic documents npm-compatible configuration through
+        // `npm_config_*` environment variables. Keep the documented lowercase
+        // key; Windows environment lookup is case-insensitive, POSIX Yarn
+        // expects this spelling.
+        Tool::YarnClassic => "npm_config_registry",
+        // Yarn Berry maps settings to YARN_* snake-case environment variables;
+        // `npmRegistryServer` therefore becomes YARN_NPM_REGISTRY_SERVER.
+        Tool::YarnBerry => "YARN_NPM_REGISTRY_SERVER",
     };
     Ok(match shell {
         ShellFlavor::PowerShell => format!("$env:{variable} = '{normalized}'"),
@@ -1385,7 +1392,17 @@ fn create_target_temp(path: &Path) -> Result<(PathBuf, fs::File)> {
             ".{file_name}.ds-tmp-{}-{nonce}-{sequence}",
             std::process::id()
         ));
-        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        // The temporary target file contains the user's existing config
+        // (possibly credentials) before the final permissions are restored,
+        // so create it privately on Unix instead of relying on umask.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temp) {
             Ok(file) => return Ok((temp, file)),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => collision = Some(error),
             Err(error) => {
@@ -1528,13 +1545,7 @@ fn unset_git_setting(path: &Path, key: &str) -> Result<()> {
         .arg(key)
         .stdin(Stdio::null());
     hide_console(&mut command);
-    let output = command.output().map_err(|error| {
-        if error.kind() == ErrorKind::NotFound {
-            anyhow!("未检测到 git 命令，请先安装 Git 并加入 PATH，配置尚未修改")
-        } else {
-            anyhow!(error).context("无法启动 git config")
-        }
-    })?;
+    let output = run_git_config_bounded(command)?;
     if output.status.success() || output.status.code() == Some(5) {
         return Ok(());
     }
@@ -1571,13 +1582,7 @@ fn write_git_setting(path: &Path, key: &str, value: &str) -> Result<()> {
         .arg(value)
         .stdin(Stdio::null());
     hide_console(&mut command);
-    let output = command.output().map_err(|error| {
-        if error.kind() == ErrorKind::NotFound {
-            anyhow!("未检测到 git 命令，请先安装 Git 并加入 PATH，配置尚未修改")
-        } else {
-            anyhow!(error).context("无法启动 git config")
-        }
-    })?;
+    let output = run_git_config_bounded(command)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();
@@ -1595,6 +1600,87 @@ fn write_git_setting(path: &Path, key: &str, value: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Run `git config` with a bounded wall-clock wait, draining stdout/stderr on
+/// helper threads so a child cannot deadlock on a full pipe. Only short
+/// diagnostic prefixes are retained; errors are surfaced as stable messages.
+fn run_git_config_bounded(command: Command) -> Result<std::process::Output> {
+    run_git_config_bounded_with_timeout(command, GIT_CONFIG_TIMEOUT)
+}
+
+fn run_git_config_bounded_with_timeout(
+    mut command: Command,
+    timeout: Duration,
+) -> Result<std::process::Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| {
+        if error.kind() == ErrorKind::NotFound {
+            anyhow!("未检测到 git 命令，请先安装 Git 并加入 PATH，配置尚未修改")
+        } else {
+            anyhow!(error).context("无法启动 git config")
+        }
+    })?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("git config 标准输出管道未创建")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("git config 标准错误管道未创建")?;
+    let stdout_reader = thread::spawn(move || read_git_config_output(stdout));
+    let stderr_reader = thread::spawn(move || read_git_config_output(stderr));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!(
+                    "git config 在 {} ms 内未完成，已终止；请检查 Git 配置锁或凭证助手",
+                    timeout.as_millis()
+                );
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error).context("无法等待 git config 完成");
+            }
+        }
+    };
+    let stdout = stdout_reader
+        .join()
+        .map_err(|_| anyhow!("读取 git config 标准输出的线程异常退出"))??;
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| anyhow!("读取 git config 标准错误的线程异常退出"))??;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn read_git_config_output(mut reader: impl std::io::Read) -> Result<Vec<u8>> {
+    let mut retained = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read = reader
+            .read(&mut chunk)
+            .context("读取 git config 输出失败")?;
+        if read == 0 {
+            break;
+        }
+        let remaining = GIT_CONFIG_OUTPUT_LIMIT.saturating_sub(retained.len() as u64) as usize;
+        retained.extend_from_slice(&chunk[..read.min(remaining)]);
+    }
+    Ok(retained)
 }
 
 fn hide_console(command: &mut Command) {
@@ -1900,15 +1986,6 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     crate::state_file::write_private_atomic(path, bytes).context("无法写入工具配置快照")
 }
 
-#[cfg(unix)]
-fn restrict_private_permissions(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-}
-
-#[cfg(not(unix))]
-fn restrict_private_permissions(_path: &Path) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1961,6 +2038,45 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .filter(|name| name.contains(".ds-tmp-"))
             .collect()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn git_config_bounded_runner_terminates_stuck_commands() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root();
+        let script = root.join("hang.sh");
+        fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let command = Command::new(&script);
+        let started = Instant::now();
+        let error =
+            run_git_config_bounded_with_timeout(command, Duration::from_millis(150)).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "bounded git config must not wait for the stuck child"
+        );
+        assert!(format!("{error:#}").contains("未完成，已终止"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn git_config_bounded_runner_terminates_stuck_commands() {
+        let root = temp_root();
+        let script = root.join("hang.cmd");
+        fs::write(&script, "@ping -n 30 127.0.0.1 > nul\r\n").unwrap();
+        let mut command = Command::new("cmd");
+        command.arg("/C").arg(&script);
+        let started = Instant::now();
+        let error =
+            run_git_config_bounded_with_timeout(command, Duration::from_millis(150)).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "bounded git config must not wait for the stuck child"
+        );
+        assert!(format!("{error:#}").contains("未完成，已终止"));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -2073,7 +2189,8 @@ mod tests {
                 "https://registry.yarnpkg.com/",
                 ShellFlavor::PowerShell
             )
-            .is_err()
+            .unwrap()
+            .contains("npm_config_registry")
         );
 
         let externally_modified = format!(
@@ -2125,7 +2242,8 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), sourced);
         assert!(
             package_source_environment_snippet(Tool::YarnClassic, source, ShellFlavor::Posix)
-                .is_err()
+                .unwrap()
+                .contains("npm_config_registry")
         );
 
         manager.apply(Tool::YarnClassic, proxy).unwrap();
@@ -2274,7 +2392,8 @@ mod tests {
                 "https://registry.yarnpkg.com/",
                 ShellFlavor::Posix
             )
-            .is_err()
+            .unwrap()
+            .contains("YARN_NPM_REGISTRY_SERVER")
         );
 
         let externally_modified = format!(
@@ -2320,7 +2439,9 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), sourced);
         assert!(
-            package_source_environment_snippet(Tool::YarnBerry, source, ShellFlavor::Cmd).is_err()
+            package_source_environment_snippet(Tool::YarnBerry, source, ShellFlavor::Cmd)
+                .unwrap()
+                .contains("YARN_NPM_REGISTRY_SERVER")
         );
 
         manager.apply(Tool::YarnBerry, proxy).unwrap();
@@ -2797,6 +2918,44 @@ mod tests {
             manager.inspect(Tool::Npm).state,
             ToolchainState::Invalid(_)
         ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn operation_lock_file_is_private_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root();
+        let manager = manager_for(&root);
+        manager.apply(Tool::Npm, "http://127.0.0.1:45731").unwrap();
+        let mode = fs::metadata(
+            root.join("app-home")
+                .join("toolchain")
+                .join(".operations.lock"),
+        )
+        .unwrap()
+        .permissions()
+        .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "工具配置操作锁文件必须仅当前用户可读写");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_tool_config_file_is_private_and_existing_permissions_are_preserved() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root();
+        let manager = manager_for(&root);
+        let path = manager.config_path(Tool::Npm).to_path_buf();
+        manager.apply(Tool::Npm, "http://127.0.0.1:45732").unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "新建目标配置不应以默认宽权限落盘");
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        manager.apply(Tool::Npm, "http://127.0.0.1:45733").unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640, "已有目标配置权限必须保持不变");
         let _ = fs::remove_dir_all(root);
     }
 
@@ -3411,6 +3570,42 @@ mod tests {
             .unwrap(),
             "export PIP_INDEX_URL='https://pypi.tuna.tsinghua.edu.cn/simple/'"
         );
+        assert_eq!(
+            package_source_environment_snippet(
+                Tool::YarnClassic,
+                "https://registry.npmmirror.com/",
+                ShellFlavor::PowerShell
+            )
+            .unwrap(),
+            "$env:npm_config_registry = 'https://registry.npmmirror.com/'"
+        );
+        assert_eq!(
+            package_source_environment_snippet(
+                Tool::YarnClassic,
+                "https://registry.npmmirror.com/",
+                ShellFlavor::Posix
+            )
+            .unwrap(),
+            "export npm_config_registry='https://registry.npmmirror.com/'"
+        );
+        assert_eq!(
+            package_source_environment_snippet(
+                Tool::YarnBerry,
+                "https://registry.npmmirror.com/",
+                ShellFlavor::Cmd
+            )
+            .unwrap(),
+            "set \"YARN_NPM_REGISTRY_SERVER=https://registry.npmmirror.com/\""
+        );
+        assert_eq!(
+            package_source_environment_snippet(
+                Tool::YarnBerry,
+                "https://registry.npmmirror.com/",
+                ShellFlavor::Posix
+            )
+            .unwrap(),
+            "export YARN_NPM_REGISTRY_SERVER='https://registry.npmmirror.com/'"
+        );
         assert!(
             package_source_environment_snippet(
                 Tool::Git,
@@ -3447,11 +3642,7 @@ mod tests {
                     ShellFlavor::Posix,
                 ] {
                     let snippet = package_source_environment_snippet(tool, url, shell);
-                    if matches!(tool, Tool::Npm | Tool::Pip) {
-                        assert!(snippet.unwrap().contains(url));
-                    } else {
-                        assert!(snippet.is_err());
-                    }
+                    assert!(snippet.unwrap().contains(url));
                 }
                 assert!(!slugs.contains(&slug));
                 assert!(!urls.contains(&url));

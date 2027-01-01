@@ -158,8 +158,8 @@ struct DohProvider {
 }
 
 impl DohProvider {
-    fn query_path(&self, target: &str) -> String {
-        format!("{}?name={target}&type=A", self.endpoint)
+    fn query_path_for_type(&self, target: &str, record_type: &str) -> String {
+        format!("{}?name={target}&type={record_type}", self.endpoint)
     }
 }
 
@@ -373,7 +373,7 @@ pub(crate) async fn probe_doh_provider(
         return Err(format!("DoH 解析器索引 {index} 不在内置列表中"));
     };
     let started = Instant::now();
-    match timeout(timeout_duration, fetch_doh(provider, target)).await {
+    match timeout(timeout_duration, fetch_doh_addresses(provider, target)).await {
         Ok(Ok(addresses)) => {
             let detail = format!(
                 "解析器：{}（{}） · {}",
@@ -388,7 +388,11 @@ pub(crate) async fn probe_doh_provider(
             Ok((
                 DiagnosticStage::passed(
                     DiagnosticStageKind::Doh,
-                    format!("{} 解析到 {} 个 A 记录", provider.name, addresses.len()),
+                    format!(
+                        "{} 解析到 {} 个 A/AAAA 地址",
+                        provider.name,
+                        addresses.len()
+                    ),
                     Some(detail),
                     elapsed_ms(started),
                 ),
@@ -431,7 +435,32 @@ pub(crate) async fn probe_doh_for(target: &str, timeout_duration: Duration) -> D
     }
 }
 
-async fn fetch_doh(provider: &DohProvider, target: &str) -> Result<Vec<IpAddr>> {
+async fn fetch_doh_addresses(provider: &DohProvider, target: &str) -> Result<Vec<IpAddr>> {
+    let (a, aaaa) = tokio::join!(
+        fetch_doh(provider, target, "A"),
+        fetch_doh(provider, target, "AAAA")
+    );
+    merge_doh_results(a, aaaa)
+}
+
+fn merge_doh_results(a: Result<Vec<IpAddr>>, aaaa: Result<Vec<IpAddr>>) -> Result<Vec<IpAddr>> {
+    match (a, aaaa) {
+        (Ok(mut addresses), Ok(mut aaaa)) => {
+            for address in aaaa.drain(..) {
+                if !addresses.contains(&address) {
+                    addresses.push(address);
+                }
+            }
+            sort_ipv4_first(&mut addresses);
+            Ok(addresses)
+        }
+        (Ok(addresses), Err(_)) => Ok(addresses),
+        (Err(_), Ok(aaaa)) => Ok(aaaa),
+        (Err(a), Err(aaaa)) => Err(a).context(format!("AAAA 查询也失败：{aaaa:#}")),
+    }
+}
+
+async fn fetch_doh(provider: &DohProvider, target: &str, record_type: &str) -> Result<Vec<IpAddr>> {
     let tcp = TcpStream::connect((provider.host, DIAGNOSTIC_PORT))
         .await
         .with_context(|| format!("无法连接 DoH 服务 {}", provider.host))?;
@@ -443,7 +472,7 @@ async fn fetch_doh(provider: &DohProvider, target: &str) -> Result<Vec<IpAddr>> 
         .with_context(|| format!("DoH TLS 握手失败：{}", provider.host))?;
     let request = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: application/dns-json\r\nUser-Agent: dev-sidecar-gpui-diagnostics\r\nConnection: close\r\n\r\n",
-        provider.query_path(target),
+        provider.query_path_for_type(target, record_type),
         provider.host
     );
     stream
@@ -1319,10 +1348,40 @@ mod tests {
         );
         for provider in &DOH_PROVIDERS {
             assert_eq!(
-                provider.query_path(DIAGNOSTIC_TARGET),
+                provider.query_path_for_type(DIAGNOSTIC_TARGET, "A"),
                 format!("{}?name=github.com&type=A", provider.endpoint)
+            );
+            assert_eq!(
+                provider.query_path_for_type(DIAGNOSTIC_TARGET, "AAAA"),
+                format!("{}?name=github.com&type=AAAA", provider.endpoint)
             );
             assert!(!provider.host.is_empty());
         }
+    }
+
+    #[test]
+    fn doh_merge_prefers_ipv4_and_ignores_failed_aaaa() {
+        let v4 = "140.82.112.4".parse::<IpAddr>().unwrap();
+        let v6 = "2606:50c0:8000::153".parse::<IpAddr>().unwrap();
+        let other_v6 = "2606:50c0:8001::153".parse::<IpAddr>().unwrap();
+        assert_eq!(
+            merge_doh_results(Ok(vec![v6, v4]), Ok(vec![v6, other_v6]),).unwrap(),
+            vec![v4, v6, other_v6]
+        );
+        assert_eq!(
+            merge_doh_results(Ok(vec![v4]), Err(anyhow::anyhow!("no AAAA"))).unwrap(),
+            vec![v4]
+        );
+        assert_eq!(
+            merge_doh_results(Err(anyhow::anyhow!("A failed")), Ok(vec![v6])).unwrap(),
+            vec![v6]
+        );
+        assert!(
+            merge_doh_results(
+                Err(anyhow::anyhow!("A failed")),
+                Err(anyhow::anyhow!("AAAA failed"))
+            )
+            .is_err()
+        );
     }
 }

@@ -2,7 +2,8 @@
 //!
 //! Windows uses HKCU Internet Settings. macOS uses `networksetup` for enabled
 //! network services; Linux uses GNOME `gsettings` manual HTTP/HTTPS proxy keys.
-//! Other Unix targets report unsupported and the UI explains manual setup.
+//! Other Unix targets and non-GNOME Linux sessions report unsupported and the
+//! UI explains manual setup.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -120,6 +121,25 @@ pub struct SystemProxyStatus {
     /// Raw managed fields observed by backends that can expose a complete
     /// snapshot (Windows and GNOME). Legacy/macOS callers may receive `None`.
     pub observed: Option<ObservedSystemProxy>,
+}
+
+/// Which browser protocols the system proxy should route through this app.
+///
+/// `HttpAndHttps` keeps the historical behavior. `HttpsOnly` leaves HTTP
+/// direct while still routing HTTPS through the local proxy. The default is
+/// the historical mode so existing configurations do not change behavior.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemProxyProtocols {
+    #[default]
+    HttpAndHttps,
+    HttpsOnly,
+}
+
+impl SystemProxyProtocols {
+    pub fn includes_http(self) -> bool {
+        matches!(self, Self::HttpAndHttps)
+    }
 }
 
 /// Raw Windows proxy fields read from the current user's Internet Settings.
@@ -343,8 +363,33 @@ pub(crate) fn format_macos_endpoint(server: &str, port: u16) -> String {
     }
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn desktop_tokens_indicate_gnome(values: &[Option<&str>]) -> bool {
+    values.iter().flatten().any(|value| {
+        value
+            .split(|character: char| !character.is_ascii_alphanumeric())
+            .any(|token| token.eq_ignore_ascii_case("gnome"))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn gnome_desktop_available() -> bool {
+    let current = std::env::var("XDG_CURRENT_DESKTOP").ok();
+    let session = std::env::var("XDG_SESSION_DESKTOP").ok();
+    let desktop = std::env::var("DESKTOP_SESSION").ok();
+    let gnome_session = std::env::var("GNOME_DESKTOP_SESSION_ID").ok();
+    desktop_tokens_indicate_gnome(&[current.as_deref(), session.as_deref(), desktop.as_deref()])
+        || gnome_session.is_some_and(|value| !value.trim().is_empty())
+}
+
+#[cfg(target_os = "linux")]
 pub fn is_supported() -> bool {
-    cfg!(windows) || cfg!(target_os = "macos") || cfg!(target_os = "linux")
+    gnome_desktop_available()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn is_supported() -> bool {
+    cfg!(any(windows, target_os = "macos"))
 }
 
 #[cfg(windows)]
@@ -397,7 +442,9 @@ mod platform {
                 return Err(error).context("无法读取系统代理 ProxyServer，状态未知");
             }
         };
-        let server = raw_server.clone().filter(|value| !value.trim().is_empty());
+        let server = raw_server
+            .as_deref()
+            .and_then(super::windows_display_endpoint);
         let proxy_override = match key.get_value::<String, _>("ProxyOverride") {
             Ok(value) => Some(value),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -417,7 +464,11 @@ mod platform {
         })
     }
 
-    pub fn enable(address: &str, bypass: &[String]) -> Result<()> {
+    pub fn enable(
+        address: &str,
+        bypass: &[String],
+        protocols: super::SystemProxyProtocols,
+    ) -> Result<()> {
         let bypass = validate_bypass(bypass)?;
         let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
             .create_subkey(INTERNET_SETTINGS)
@@ -425,6 +476,7 @@ mod platform {
         super::windows_enable_fields(
             address,
             &bypass,
+            protocols,
             |name, value| {
                 key.set_value(name, &value.to_string())
                     .with_context(|| format!("无法写入系统代理值 {name}"))
@@ -538,6 +590,38 @@ mod platform {
     }
 }
 
+/// Return the endpoint shown to the user from a raw Windows `ProxyServer`
+/// value. Per-protocol entries use `protocol=host:port`; prefer HTTPS so the
+/// HTTPS-only value normalizes to the same endpoint stored in ownership.
+#[cfg(any(windows, test))]
+fn windows_display_endpoint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains('=') {
+        return Some(trimmed.to_string());
+    }
+    // Windows per-protocol values use `protocol=host:port` entries separated
+    // by semicolons. Prefer HTTPS because the HTTPS-only mode writes only
+    // that entry; an externally configured pair still gets a stable display
+    // endpoint for ownership comparison.
+    for wanted in ["https", "http"] {
+        for entry in trimmed.split(';') {
+            let Some((protocol, value)) = entry.split_once('=') else {
+                continue;
+            };
+            if protocol.trim().eq_ignore_ascii_case(wanted) {
+                let value = value.trim();
+                if !value.is_empty() {
+                    return Some(value.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Write endpoint and bypass values before the activation flag. If an earlier
 /// registry write fails, the old activation state still applies instead of a
 /// partially updated endpoint becoming active. Deleting an absent value is a
@@ -546,12 +630,17 @@ mod platform {
 fn windows_enable_fields(
     address: &str,
     bypass: &[String],
+    protocols: SystemProxyProtocols,
     mut set_text: impl FnMut(&str, &str) -> Result<()>,
     mut delete_text: impl FnMut(&str) -> Result<()>,
     mut set_enable: impl FnMut(u32) -> Result<()>,
 ) -> Result<()> {
     ensure_operation_not_cancelled()?;
-    set_text("ProxyServer", address)?;
+    let proxy_server = match protocols {
+        SystemProxyProtocols::HttpAndHttps => address.to_string(),
+        SystemProxyProtocols::HttpsOnly => format!("https={address}"),
+    };
+    set_text("ProxyServer", &proxy_server)?;
     ensure_operation_not_cancelled()?;
     if bypass.is_empty() {
         delete_text("ProxyOverride")?;
@@ -603,6 +692,11 @@ mod platform {
 
     #[cfg(target_os = "linux")]
     pub(super) fn capture_original() -> Result<Option<OriginalSystemProxy>> {
+        if !super::is_supported() {
+            anyhow::bail!(
+                "当前桌面环境不是 GNOME，无法读取或保存系统代理原配置；请手动检查系统代理设置"
+            );
+        }
         let gnome = super::portable::native_capture_original()?;
         Ok(Some(OriginalSystemProxy {
             gnome: Some(gnome),
@@ -626,6 +720,9 @@ mod platform {
 
     #[cfg(target_os = "linux")]
     pub(super) fn restore_original(original: &OriginalSystemProxy) -> Result<()> {
+        if !super::is_supported() {
+            anyhow::bail!("当前桌面环境不是 GNOME，未写入系统代理原配置；请手动检查系统代理设置");
+        }
         let Some(gnome) = &original.gnome else {
             anyhow::bail!("GNOME 原配置快照缺失或不完整，未恢复系统代理；请手动检查系统代理设置");
         };
@@ -645,8 +742,16 @@ mod platform {
         anyhow::bail!("当前平台暂不支持恢复系统代理原配置，请手动检查系统代理设置")
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     pub fn status() -> Result<SystemProxyStatus> {
+        super::portable::native_status()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn status() -> Result<SystemProxyStatus> {
+        if !super::is_supported() {
+            return Ok(SystemProxyStatus::default());
+        }
         super::portable::native_status()
     }
 
@@ -655,18 +760,48 @@ mod platform {
         Ok(SystemProxyStatus::default())
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub fn enable(address: &str, bypass: &[String]) -> Result<()> {
-        super::portable::native_enable(address, bypass)
+    #[cfg(target_os = "macos")]
+    pub fn enable(
+        address: &str,
+        bypass: &[String],
+        protocols: super::SystemProxyProtocols,
+    ) -> Result<()> {
+        super::portable::native_enable(address, bypass, protocols)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn enable(
+        address: &str,
+        bypass: &[String],
+        protocols: super::SystemProxyProtocols,
+    ) -> Result<()> {
+        if !super::is_supported() {
+            anyhow::bail!(
+                "当前桌面环境不是 GNOME，无法自动设置系统代理；请手动把 HTTP 与 HTTPS 代理指向本应用地址"
+            );
+        }
+        super::portable::native_enable(address, bypass, protocols)
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    pub fn enable(_address: &str, _bypass: &[String]) -> Result<()> {
+    pub fn enable(
+        _address: &str,
+        _bypass: &[String],
+        _protocols: super::SystemProxyProtocols,
+    ) -> Result<()> {
         bail!("当前平台暂不支持自动设置系统代理，请手动把 HTTP 与 HTTPS 代理指向本应用地址")
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     pub fn disable() -> Result<()> {
+        super::portable::native_disable()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn disable() -> Result<()> {
+        if !super::is_supported() {
+            anyhow::bail!("当前桌面环境不是 GNOME，无法自动恢复系统代理；请手动检查系统代理设置");
+        }
         super::portable::native_disable()
     }
 
@@ -686,11 +821,13 @@ pub fn status() -> Result<SystemProxyStatus> {
     platform::status()
 }
 
-/// Point the current user's HTTP and HTTPS proxy at `address` (for example `127.0.0.1:31181`).
-pub fn enable(address: &str, bypass: &[String]) -> Result<()> {
+/// Point the selected current-user browser protocols at `address` (for example
+/// `127.0.0.1:31181`). The default covers HTTP and HTTPS; HTTPS-only keeps HTTP
+/// direct.
+pub fn enable(address: &str, bypass: &[String], protocols: SystemProxyProtocols) -> Result<()> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let _budget = portable::begin_operation_budget();
-    platform::enable(address, bypass)
+    platform::enable(address, bypass, protocols)
 }
 
 /// Restore direct access for the current user. Other proxy settings are left untouched.
@@ -706,11 +843,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn support_flag_matches_the_implemented_backends() {
-        assert_eq!(
-            is_supported(),
-            cfg!(any(windows, target_os = "macos", target_os = "linux"))
-        );
+    fn support_flag_matches_compiled_backends() {
+        #[cfg(any(windows, target_os = "macos"))]
+        assert!(is_supported());
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        assert!(!is_supported());
+        #[cfg(target_os = "linux")]
+        assert_eq!(is_supported(), gnome_desktop_available());
+    }
+
+    #[test]
+    fn gnome_desktop_tokens_are_detected_conservatively() {
+        assert!(desktop_tokens_indicate_gnome(&[Some("ubuntu:GNOME"), None]));
+        assert!(desktop_tokens_indicate_gnome(&[
+            Some("GNOME-Flashback:GNOME"),
+            None
+        ]));
+        assert!(desktop_tokens_indicate_gnome(&[
+            None,
+            Some("gnome-wayland")
+        ]));
+        assert!(!desktop_tokens_indicate_gnome(&[None, Some("cinnamon")]));
+        assert!(!desktop_tokens_indicate_gnome(&[
+            Some("KDE"),
+            Some("plasma")
+        ]));
+        assert!(!desktop_tokens_indicate_gnome(&[None, None]));
     }
 
     fn run_windows_enable(bypass: &[String]) -> Vec<String> {
@@ -718,6 +876,7 @@ mod tests {
         windows_enable_fields(
             "127.0.0.1:31181",
             bypass,
+            SystemProxyProtocols::HttpAndHttps,
             |name, value| {
                 log.borrow_mut().push(format!("set {name}={value}"));
                 Ok(())
@@ -760,11 +919,55 @@ mod tests {
     }
 
     #[test]
+    fn windows_https_only_writes_the_per_protocol_proxy_server_value() {
+        let log = std::cell::RefCell::new(Vec::new());
+        windows_enable_fields(
+            "127.0.0.1:31181",
+            &["localhost".into()],
+            SystemProxyProtocols::HttpsOnly,
+            |name, value| {
+                log.borrow_mut().push(format!("set {name}={value}"));
+                Ok(())
+            },
+            |name| {
+                log.borrow_mut().push(format!("delete {name}"));
+                Ok(())
+            },
+            |value| {
+                log.borrow_mut().push(format!("enable {value}"));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            log.into_inner(),
+            owned(&[
+                "set ProxyServer=https=127.0.0.1:31181",
+                "set ProxyOverride=localhost",
+                "enable 1",
+            ])
+        );
+        assert_eq!(
+            windows_display_endpoint("https=127.0.0.1:31181"),
+            Some("127.0.0.1:31181".into())
+        );
+        assert_eq!(
+            windows_display_endpoint("http=127.0.0.1:31181;https=127.0.0.1:31182"),
+            Some("127.0.0.1:31182".into())
+        );
+        assert_eq!(
+            windows_display_endpoint("127.0.0.1:31181"),
+            Some("127.0.0.1:31181".into())
+        );
+    }
+
+    #[test]
     fn windows_enable_does_not_activate_when_a_field_write_fails() {
         let log = std::cell::RefCell::new(Vec::new());
         let result = windows_enable_fields(
             "127.0.0.1:31181",
             &["localhost".into()],
+            SystemProxyProtocols::HttpAndHttps,
             |name, value| {
                 log.borrow_mut().push(format!("set {name}={value}"));
                 if name == "ProxyOverride" {
@@ -895,6 +1098,7 @@ mod tests {
         let result = windows_enable_fields(
             "127.0.0.1:31181",
             &["localhost".into()],
+            SystemProxyProtocols::HttpAndHttps,
             |name, value| {
                 log.borrow_mut().push(format!("set {name}={value}"));
                 if name == "ProxyServer" {

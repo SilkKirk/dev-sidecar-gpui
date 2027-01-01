@@ -26,7 +26,7 @@ use url::Url;
 use crate::{
     ca::{CertificateAuthority, crypto_provider},
     config::Config,
-    dns_routing::{DnsRouter, canonical_routing_target, run_auto_refresh_loop},
+    dns_routing::{DnsRouter, run_auto_refresh_loop},
     rules::{Action, RuleSet, normalize_host},
     stats::{Outcome, Stats, TrafficRecord},
 };
@@ -2082,7 +2082,7 @@ where
             rule.as_ref().map(|rule| &rule.action),
             Some(Action::RewriteHost { .. })
         ) {
-        canonical_routing_target(&target.host).map(str::to_string)
+        state.dns_router.canonical_target(&target.host)
     } else {
         None
     };

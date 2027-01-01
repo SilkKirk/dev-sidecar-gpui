@@ -321,7 +321,7 @@ pub fn rule_templates() -> Vec<RuleTemplate> {
                 description: "将 GitHub Release 附件请求 302 到 ghfast.top 前缀；第三方镜像不保证可用性，启用前请自行确认镜像。".into(),
                 enabled: false,
                 host: "github.com".into(),
-                path: r"^/[^/]+/[^/]+/releases/download/.+".into(),
+                path: r"^/[^/]+/[^/]+/releases/(?:latest/)?download/.+".into(),
                 action: redirect("https://ghfast.top/https://github.com"),
             },
         },
@@ -360,7 +360,7 @@ pub fn rule_templates() -> Vec<RuleTemplate> {
                 description: "示例：将 GitHub Release 附件请求 302 到公共 Xget 实例 https://xget.xi-xu.me/gh；第三方服务会看到仓库/文件请求与来源 IP，可用性与隐私不保证，启用前请确认。".into(),
                 enabled: false,
                 host: "github.com".into(),
-                path: r"^/[^/]+/[^/]+/releases/download/.+".into(),
+                path: r"^/[^/]+/[^/]+/releases/(?:latest/)?download/.+".into(),
                 action: redirect("https://xget.xi-xu.me/gh"),
             },
         },
@@ -1755,7 +1755,7 @@ mod tests {
         for (key, expected_path, matched_path) in [
             (
                 "xget-github-release-example",
-                r"^/[^/]+/[^/]+/releases/download/.+",
+                r"^/[^/]+/[^/]+/releases/(?:latest/)?download/.+",
                 "/owner/repo/releases/download/v1/asset.zip",
             ),
             (
@@ -1792,6 +1792,31 @@ mod tests {
             );
             assert!(
                 set.match_request("raw.githubusercontent.com", "/owner/repo/main/README.md")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn release_templates_also_cover_latest_download_paths() {
+        for key in ["github-release-mirror", "xget-github-release-example"] {
+            let template = rule_templates()
+                .into_iter()
+                .find(|template| template.key == key)
+                .unwrap_or_else(|| panic!("missing release template {key}"));
+            let mut rule = template.rule;
+            rule.enabled = true;
+            let set = RuleSet::compile(&[rule]).unwrap();
+            assert_eq!(
+                set.match_request(
+                    "github.com",
+                    "/owner/repo/releases/latest/download/asset.zip"
+                )
+                .map(|rule| rule.id.as_str()),
+                Some(key)
+            );
+            assert!(
+                set.match_request("github.com", "/owner/repo/releases/latest")
                     .is_none()
             );
         }

@@ -17,8 +17,9 @@ use std::{
 
 use super::{
     GnomeOriginalProxy, MacOsOriginalProxy, MacOsProxyEndpoint, MacOsServiceProxy,
-    ObservedSystemProxy, OriginalSystemProxy, SystemProxyStatus, WindowsObservedProxy, disable,
-    enable, proxy_host_port, status, validate_bypass, validate_macos_original,
+    ObservedSystemProxy, OriginalSystemProxy, SystemProxyProtocols, SystemProxyStatus,
+    WindowsObservedProxy, disable, enable, proxy_host_port, status, validate_bypass,
+    validate_macos_original,
 };
 
 const OWNERSHIP_VERSION: u32 = 3;
@@ -265,7 +266,8 @@ pub struct SystemProxyCompensation {
     /// Managed field labels currently verified equal to the original snapshot.
     #[serde(default)]
     pub restored_fields: Vec<String>,
-    /// Stable category that started compensation (`enable_failed` or `restore_cancelled`).
+    /// Stable category that started compensation (`enable_failed`,
+    /// `restore_cancelled`, or `restore_failed`).
     pub reason: String,
 }
 
@@ -552,7 +554,12 @@ fn recoverable_ownership_with(
 /// Record ownership before applying the system proxy. If enabling fails, the
 /// marker is removed only when the live state no longer matches our endpoint;
 /// a partially written exact endpoint stays recoverable.
-pub fn enable_owned(home: &Path, address: &str, bypass: &[String]) -> Result<()> {
+pub fn enable_owned(
+    home: &Path,
+    address: &str,
+    bypass: &[String],
+    protocols: SystemProxyProtocols,
+) -> Result<()> {
     super::ensure_operation_not_cancelled()?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let _budget = super::portable::begin_operation_budget();
@@ -562,15 +569,16 @@ pub fn enable_owned(home: &Path, address: &str, bypass: &[String]) -> Result<()>
     let original = original_for_enable(existing, &current, || {
         super::platform::capture_original().context("无法读取系统代理原配置，未修改系统代理")
     })?;
-    let applied = expected_applied_observation(address, bypass, original.as_ref())
-        .context("无法计算系统代理应用后的受管字段，未修改系统代理")?;
+    let applied =
+        expected_applied_observation_with_protocols(address, bypass, protocols, original.as_ref())
+            .context("无法计算系统代理应用后的受管字段，未修改系统代理")?;
     enable_with_applied_backend(
         home,
         address,
         bypass,
         original,
         applied,
-        enable,
+        |address, bypass| enable(address, bypass, protocols),
         super::platform::restore_original,
         status,
     )
@@ -587,9 +595,24 @@ fn original_for_enable(
     }
 }
 
+#[cfg(test)]
 fn expected_applied_observation(
     address: &str,
     bypass: &[String],
+    original: Option<&OriginalSystemProxy>,
+) -> Result<Option<ObservedSystemProxy>> {
+    expected_applied_observation_with_protocols(
+        address,
+        bypass,
+        SystemProxyProtocols::HttpAndHttps,
+        original,
+    )
+}
+
+fn expected_applied_observation_with_protocols(
+    address: &str,
+    bypass: &[String],
+    protocols: SystemProxyProtocols,
     original: Option<&OriginalSystemProxy>,
 ) -> Result<Option<ObservedSystemProxy>> {
     let Some(original) = original else {
@@ -603,10 +626,15 @@ fn expected_applied_observation(
         } else {
             bypass
         };
+        let (http_host, http_port) = if protocols.includes_http() {
+            (host.clone(), port)
+        } else {
+            (String::new(), 0)
+        };
         return Ok(Some(ObservedSystemProxy::Gnome(GnomeOriginalProxy {
             mode: "manual".into(),
-            http_host: host.clone(),
-            http_port: port,
+            http_host,
+            http_port,
             https_host: host,
             https_port: port,
             ignore_hosts,
@@ -623,13 +651,18 @@ fn expected_applied_observation(
             } else {
                 bypass.clone()
             };
-            services.push(MacOsServiceProxy {
-                service: service.service.clone(),
-                web: MacOsProxyEndpoint {
+            let web = if protocols.includes_http() {
+                MacOsProxyEndpoint {
                     enabled: true,
                     server: Some(host.clone()),
                     port: Some(port),
-                },
+                }
+            } else {
+                MacOsProxyEndpoint::default()
+            };
+            services.push(MacOsServiceProxy {
+                service: service.service.clone(),
+                web,
                 secure: MacOsProxyEndpoint {
                     enabled: true,
                     server: Some(host.clone()),
@@ -643,9 +676,13 @@ fn expected_applied_observation(
         return Ok(Some(ObservedSystemProxy::Macos(applied)));
     }
     let bypass = validate_bypass(bypass)?;
+    let proxy_server = match protocols {
+        SystemProxyProtocols::HttpAndHttps => address.to_string(),
+        SystemProxyProtocols::HttpsOnly => format!("https={address}"),
+    };
     Ok(Some(ObservedSystemProxy::Windows(WindowsObservedProxy {
         proxy_enable: Some(1),
-        proxy_server: Some(address.to_string()),
+        proxy_server: Some(proxy_server),
         proxy_override: (!bypass.is_empty()).then(|| bypass.join(";")),
     })))
 }
@@ -801,29 +838,64 @@ fn disable_with_backend(
             );
         }
         super::ensure_operation_not_cancelled()?;
-        if let Err(error) = restore_fn(original) {
-            // After the first restored field, an exact ownership check may no
-            // longer match. Retry through the existing per-field conflict guard
-            // rather than weakening that check or treating external edits as ours.
-            if error.is::<super::OperationCancelled>()
-                && let (Some(applied), Some(_)) = (record.applied, current.observed)
-            {
-                let pending = SystemProxyCompensation {
-                    version: COMPENSATION_VERSION,
-                    endpoint: record.endpoint,
-                    original: original.clone(),
-                    applied,
-                    restored_fields: Vec::new(),
-                    reason: "restore_cancelled".into(),
-                };
-                save_compensation(home, &pending).context(
-                    "恢复已取消，但无法保存补偿记录；归属记录已保留，请手动检查系统代理",
-                )?;
-                return Err(error).context("已保留补偿记录，重试时将逐字段核对");
+        // Persist the per-field rollback journal before touching the live
+        // settings. A crash or ordinary command error after the first restored
+        // field then still leaves enough information for startup recovery.
+        let journal = match (&record.applied, &current.observed) {
+            (Some(applied), Some(_)) => Some(SystemProxyCompensation {
+                version: COMPENSATION_VERSION,
+                endpoint: record.endpoint.clone(),
+                original: original.clone(),
+                applied: applied.clone(),
+                restored_fields: Vec::new(),
+                reason: "restore_failed".into(),
+            }),
+            _ => None,
+        };
+        let journal_save_error = match &journal {
+            Some(pending) => save_compensation(home, pending).err(),
+            None => None,
+        };
+        let journal_saved = journal.is_some() && journal_save_error.is_none();
+        match restore_fn(original) {
+            Ok(()) => {
+                if journal_saved {
+                    clear_compensation(home).context(
+                        "已恢复系统代理原配置，但清理补偿记录失败；归属记录已保留，请手动检查系统代理设置",
+                    )?;
+                }
+                clear_ownership(home).context("已恢复系统代理原配置，但清理归属记录失败")
             }
-            return Err(error).context("恢复系统代理原配置失败");
+            Err(error) => {
+                let cancelled = error.is::<super::OperationCancelled>();
+                if journal_saved {
+                    if cancelled {
+                        let Some(mut pending) = journal else {
+                            return Err(error).context(
+                                "恢复已取消，但补偿记录缺失；归属记录已保留，请手动检查系统代理设置",
+                            );
+                        };
+                        pending.reason = "restore_cancelled".into();
+                        if let Err(update_error) = save_compensation(home, &pending) {
+                            return Err(error).context(format!(
+                                "恢复已取消，且无法更新补偿记录（{update_error:#}）；归属记录已保留，请手动检查系统代理设置"
+                            ));
+                        }
+                    }
+                    return Err(error).context(if cancelled {
+                        "恢复已取消，已保留补偿记录，重试时将逐字段核对"
+                    } else {
+                        "恢复系统代理原配置失败，已保留补偿记录，重试时将逐字段核对"
+                    });
+                }
+                if let Some(save_error) = journal_save_error {
+                    return Err(error).context(format!(
+                        "恢复系统代理原配置失败，且无法保存补偿记录（{save_error:#}）；归属记录已保留，请手动检查系统代理设置"
+                    ));
+                }
+                Err(error).context("恢复系统代理原配置失败")
+            }
         }
-        clear_ownership(home).context("已恢复系统代理原配置，但清理归属记录失败")
     } else {
         disable_fn().context("关闭系统代理失败")?;
         clear_ownership(home).context("系统代理已关闭，但清理归属记录失败")
@@ -1716,6 +1788,106 @@ mod tests {
     }
 
     #[test]
+    fn https_only_prediction_matches_each_backend_and_preserves_disabled_http_state() {
+        let endpoint = "127.0.0.1:31181";
+        let windows = expected_applied_observation_with_protocols(
+            endpoint,
+            &[],
+            SystemProxyProtocols::HttpsOnly,
+            Some(&OriginalSystemProxy::default()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            windows,
+            windows_observed(Some(1), "https=127.0.0.1:31181", None)
+        );
+        let record =
+            SystemProxyOwnership::with_observation(endpoint, None, Some(windows.clone())).unwrap();
+        let status = SystemProxyStatus {
+            supported: true,
+            enabled: true,
+            server: Some(endpoint.into()),
+            observed: Some(windows),
+        };
+        assert!(
+            ownership_matches(&status, &record),
+            "normalized Windows endpoint plus exact applied fields proves ownership"
+        );
+
+        let gnome_original = OriginalSystemProxy {
+            gnome: Some(GnomeOriginalProxy {
+                mode: "auto".into(),
+                http_host: "proxy.corp".into(),
+                http_port: 8080,
+                https_host: "secure.corp".into(),
+                https_port: 8443,
+                ignore_hosts: vec!["intranet.local".into()],
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            expected_applied_observation_with_protocols(
+                endpoint,
+                &[],
+                SystemProxyProtocols::HttpsOnly,
+                Some(&gnome_original),
+            )
+            .unwrap(),
+            Some(ObservedSystemProxy::Gnome(GnomeOriginalProxy {
+                mode: "manual".into(),
+                http_host: String::new(),
+                http_port: 0,
+                https_host: "127.0.0.1".into(),
+                https_port: 31181,
+                ignore_hosts: vec!["intranet.local".into()],
+            }))
+        );
+
+        let macos_original = OriginalSystemProxy {
+            macos: Some(MacOsOriginalProxy {
+                services: vec![MacOsServiceProxy {
+                    service: "Wi-Fi".into(),
+                    web: MacOsProxyEndpoint {
+                        enabled: true,
+                        server: Some("proxy.corp".into()),
+                        port: Some(8080),
+                    },
+                    secure: MacOsProxyEndpoint {
+                        enabled: false,
+                        server: None,
+                        port: None,
+                    },
+                    bypass_domains: vec!["intranet.local".into()],
+                }],
+            }),
+            ..Default::default()
+        };
+        let applied = expected_applied_observation_with_protocols(
+            endpoint,
+            &[],
+            SystemProxyProtocols::HttpsOnly,
+            Some(&macos_original),
+        )
+        .unwrap()
+        .unwrap();
+        let ObservedSystemProxy::Macos(macos) = applied else {
+            panic!("expected macOS applied snapshot");
+        };
+        assert_eq!(macos.services[0].web, MacOsProxyEndpoint::default());
+        assert!(macos.services[0].secure.enabled);
+        assert_eq!(
+            macos.services[0].secure.server.as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(macos.services[0].secure.port, Some(31181));
+        assert_eq!(
+            macos.services[0].bypass_domains,
+            vec!["intranet.local".to_string()]
+        );
+    }
+
+    #[test]
     fn invalid_observed_snapshot_is_rejected_before_persisting() {
         let invalid = ObservedSystemProxy::Windows(WindowsObservedProxy {
             proxy_enable: Some(1),
@@ -1938,6 +2110,94 @@ mod tests {
         .unwrap();
         assert!(restored);
         assert!(!ownership_path(&home).exists() && !compensation_path(&home).exists());
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn non_cancel_partial_restore_failure_keeps_retryable_compensation() {
+        let home = temp_home();
+        let address = "127.0.0.1:31181";
+        let original = OriginalSystemProxy {
+            proxy_enable: Some(0),
+            proxy_server: Some("proxy.corp:8080".into()),
+            ..Default::default()
+        };
+        let applied = windows_observed(Some(1), address, Some("localhost"));
+        let record = SystemProxyOwnership::with_observation(
+            address,
+            Some(original.clone()),
+            Some(applied.clone()),
+        )
+        .unwrap();
+        save_record(&home, &record).unwrap();
+        let live = RefCell::new(applied.clone());
+        let error = disable_with_backend(
+            &home,
+            || unreachable!(),
+            |saved| {
+                assert_eq!(saved, &original);
+                assert!(
+                    compensation_path(&home).exists(),
+                    "the rollback journal must exist before the live restore starts"
+                );
+                // Simulate a restore that already changed ProxyServer before a
+                // non-cancel command error. The ownership check can no longer
+                // match, so only the compensation journal can make retry safe.
+                live.replace(windows_observed(
+                    Some(1),
+                    "proxy.corp:8080",
+                    Some("localhost"),
+                ));
+                bail!("模拟系统代理命令失败")
+            },
+            || Ok(enabled_status_with(live.borrow().clone())),
+        )
+        .unwrap_err();
+        assert!(!error.is::<OperationCancelled>());
+        assert!(format!("{error:#}").contains("模拟系统代理命令失败"));
+        assert_eq!(load_ownership(&home).unwrap(), Some(record));
+        let compensation = load_compensation(&home).unwrap().unwrap();
+        assert_eq!(compensation.reason, "restore_failed");
+        assert!(compensation.restored_fields.is_empty());
+
+        let restored = recover_compensation_with(
+            &home,
+            |saved| {
+                assert_eq!(saved, &original);
+                live.replace(original_observation(saved));
+                Ok(())
+            },
+            || Ok(enabled_status_with(live.borrow().clone())),
+        )
+        .unwrap();
+        assert!(restored);
+        assert!(!ownership_path(&home).exists() && !compensation_path(&home).exists());
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn successful_restore_clears_presaved_compensation() {
+        let home = temp_home();
+        let address = "127.0.0.1:31181";
+        let original = OriginalSystemProxy {
+            proxy_enable: Some(0),
+            proxy_server: Some("proxy.corp:8080".into()),
+            ..Default::default()
+        };
+        let applied = windows_observed(Some(1), address, Some("localhost"));
+        let record =
+            SystemProxyOwnership::with_observation(address, Some(original), Some(applied.clone()))
+                .unwrap();
+        save_record(&home, &record).unwrap();
+        disable_with_backend(
+            &home,
+            || unreachable!(),
+            |_| Ok(()),
+            || Ok(enabled_status_with(applied.clone())),
+        )
+        .unwrap();
+        assert!(load_ownership(&home).unwrap().is_none());
+        assert!(!compensation_path(&home).exists());
         let _ = fs::remove_dir_all(home);
     }
 

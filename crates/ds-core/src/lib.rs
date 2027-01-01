@@ -38,7 +38,7 @@ pub use certutil::{
 };
 pub use config::{
     CONFIG_VERSION, Config, ConfigStore, DnsRoutingConfig, LoggingConfig, MAX_CONFIG_FILE_BYTES,
-    MAX_CONFIG_RULES, ServerConfig, SystemProxyConfig, default_home,
+    MAX_CONFIG_RULES, MAX_DNS_ROUTING_TARGETS, ServerConfig, SystemProxyConfig, default_home,
 };
 pub use config_backup::{
     CONFIG_BACKUP_FORMAT, CONFIG_BACKUP_MAX_BYTES, CONFIG_BACKUP_VERSION, ConfigBackupPreview,
@@ -52,8 +52,8 @@ pub use diagnostics::{
 pub use dns_routing::{
     AppliedRoute, ApplyOutcome, CandidateProbe, DnsRouter, DnsRoutingSnapshot, PROBE_CACHE_TTL,
     ROUTING_PORT, ROUTING_TARGETS, RouteFallback, SkippedRoute, TargetProbeReport,
-    canonical_routing_target, is_routing_target, probe_routing_targets, probe_target,
-    run_routing_probes_blocking,
+    canonical_routing_target, is_routing_target, normalize_routing_target, probe_routing_targets,
+    probe_target, run_routing_probes_blocking,
 };
 pub use exit_guard::{
     ExitDecision, ExitGuardState, OwnedResource, RecoveryOutcome, apply_decision,

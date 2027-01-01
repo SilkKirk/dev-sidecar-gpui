@@ -3,6 +3,8 @@ name = "ds-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 description = "Proxy, rules and certificate core for the Rust + GPUI rewrite of dev-sidecar"
 
 [dependencies]
@@ -19,7 +21,6 @@ json5.workspace = true
 # parser on the last compatible 2.8.x release until json5 is updated.
 pest = "=2.8.8"
 pest_derive = "=2.8.8"
-pest_generator = "=2.8.8"
 chrono = { version = "0.4", features = ["clock"] }
 httparse = "1"
 rcgen = { version = "0.14.12", features = ["ring", "pem", "x509-parser"] }

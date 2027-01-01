@@ -16,9 +16,9 @@ pub const RULE_BUNDLE_VERSION: u32 = 1;
 /// Keep bundles aligned with the normal configuration rule limit so a full
 /// valid configuration can be exported and read back through the same format.
 pub const RULE_BUNDLE_MAX_RULES: usize = crate::config::MAX_CONFIG_RULES;
-/// v1 remains compact JSON; four MiB matches the full-config backup ceiling
-/// while leaving ample room for 1024 typical rules.
-pub const RULE_BUNDLE_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Keep rule bundles large enough for the largest configuration accepted by
+/// the store, including JSON metadata and pretty-printing overhead.
+pub const RULE_BUNDLE_MAX_BYTES: usize = crate::config::MAX_CONFIG_FILE_BYTES * 2;
 
 /// Only fixed fields are accepted. Nested unknown fields are also rejected by
 /// comparing the input value with the serialized, known-field representation.
@@ -483,7 +483,7 @@ mod tests {
     fn bundle_limits_match_config_and_full_1024_rule_config_roundtrips() {
         assert_eq!(RULE_BUNDLE_MAX_RULES, crate::config::MAX_CONFIG_RULES);
         assert_eq!(RULE_BUNDLE_MAX_RULES, 1024);
-        assert_eq!(RULE_BUNDLE_MAX_BYTES, 4 * 1024 * 1024);
+        assert_eq!(RULE_BUNDLE_MAX_BYTES, 16 * 1024 * 1024);
         let rules = (0..RULE_BUNDLE_MAX_RULES)
             .map(|index| {
                 let mut item = rule(
@@ -510,6 +510,15 @@ mod tests {
         assert!(preview.same_semantics_ids.is_empty());
         let planned = plan_rule_bundle_apply(&rules, &parsed, RuleBundleMode::Merge).unwrap();
         assert_eq!(planned, rules);
+    }
+
+    #[test]
+    fn bundle_roundtrips_rule_text_beyond_old_four_mib_limit() {
+        let mut large = rule("large", "example.com", ".*", Action::Pass);
+        large.description = "x".repeat(5 * 1024 * 1024);
+        let text = export_rule_bundle(std::slice::from_ref(&large)).unwrap();
+        assert!(text.len() > 4 * 1024 * 1024);
+        assert_eq!(parse_rule_bundle(&text).unwrap(), vec![large]);
     }
 
     #[test]

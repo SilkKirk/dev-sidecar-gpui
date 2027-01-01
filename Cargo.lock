@@ -1237,7 +1237,6 @@ dependencies = [
  "json5",
  "pest",
  "pest_derive",
- "pest_generator",
  "rcgen",
  "regex",
  "rustls",

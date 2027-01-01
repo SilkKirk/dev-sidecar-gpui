@@ -1,7 +1,7 @@
 use std::{
     env,
     ffi::OsString,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::Read,
     net::IpAddr,
     path::{Path, PathBuf},
@@ -11,11 +11,13 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::rules::{Rule, RuleSet};
+use crate::system_proxy::SystemProxyProtocols;
 
 pub const APP_DIR_NAME: &str = ".dev-sidecar-gpui";
 pub const CONFIG_VERSION: u32 = 1;
 pub const MAX_CONFIG_RULES: usize = 1024;
 pub const MAX_CONFIG_FILE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_DNS_ROUTING_TARGETS: usize = 16;
 pub const DEFAULT_CONFIG_SOURCE: &str = include_str!("../resources/default-config.json");
 
 /// Root configuration persisted as JSON5 in the DevSidecar GPUI home directory.
@@ -126,6 +128,15 @@ impl Config {
         }
         if self.server.default_timeout_ms < 100 {
             bail!("server.default_timeout_ms 不能小于 100");
+        }
+        if self.server.default_timeout_ms > 86_400_000 {
+            bail!("server.default_timeout_ms 不能大于 86400000");
+        }
+        if !(256..=1_048_576).contains(&self.server.max_header_bytes) {
+            bail!("server.max_header_bytes 必须在 256..=1048576 之间");
+        }
+        if !(1..=268_435_456).contains(&self.server.max_request_body_bytes) {
+            bail!("server.max_request_body_bytes 必须在 1..=268435456 之间");
         }
         if !(1..=4096).contains(&self.server.max_connections) {
             bail!("server.max_connections 必须在 1..=4096 之间");
@@ -279,6 +290,10 @@ impl ServerConfig {
 pub struct SystemProxyConfig {
     pub auto_enable: bool,
     pub bypass: Vec<String>,
+    /// Browser protocols routed through the local proxy. Defaults to the
+    /// historical HTTP+HTTPS mode so existing configuration files are
+    /// behavior-compatible.
+    pub protocols: SystemProxyProtocols,
 }
 
 /// Explicit toolchain preferences that are not owned by a tool snapshot.
@@ -303,6 +318,7 @@ impl Default for SystemProxyConfig {
                 "192.168.*".into(),
                 "<local>".into(),
             ],
+            protocols: SystemProxyProtocols::HttpAndHttps,
         }
     }
 }
@@ -343,6 +359,10 @@ pub struct DnsRoutingConfig {
     pub probe_timeout_ms: u64,
     /// Maximum number of whitelist targets probed at the same time.
     pub max_concurrent_targets: usize,
+    /// Public DNS names that may be probed and routed. Defaults to the
+    /// historical GitHub whitelist; user-configured entries are validated as
+    /// public hostnames and never include IP literals or local names.
+    pub targets: Vec<String>,
 }
 
 impl Default for DnsRoutingConfig {
@@ -353,6 +373,10 @@ impl Default for DnsRoutingConfig {
             refresh_interval_secs: 900,
             probe_timeout_ms: 3_000,
             max_concurrent_targets: 2,
+            targets: crate::dns_routing::ROUTING_TARGETS
+                .iter()
+                .map(|target| (*target).to_string())
+                .collect(),
         }
     }
 }
@@ -368,7 +392,31 @@ impl DnsRoutingConfig {
         if !(1..=4).contains(&self.max_concurrent_targets) {
             bail!("dns_routing.max_concurrent_targets 必须在 1..=4 之间");
         }
+        self.normalized_targets()?;
         Ok(())
+    }
+
+    /// Validate and normalize the configured probe targets. IP literals,
+    /// single-label names, local/reserved suffixes, duplicates and oversized
+    /// lists are rejected so the whitelist cannot become a LAN scanner.
+    pub fn normalized_targets(&self) -> Result<Vec<String>> {
+        if self.targets.is_empty() {
+            bail!("dns_routing.targets 不能为空");
+        }
+        if self.targets.len() > MAX_DNS_ROUTING_TARGETS {
+            bail!("dns_routing.targets 最多允许 {MAX_DNS_ROUTING_TARGETS} 个目标");
+        }
+        let mut normalized = Vec::with_capacity(self.targets.len());
+        let mut seen = std::collections::HashSet::new();
+        for target in &self.targets {
+            let target = crate::dns_routing::normalize_routing_target(target)
+                .with_context(|| format!("dns_routing.targets 中的目标无效: {target}"))?;
+            if !seen.insert(target.clone()) {
+                bail!("dns_routing.targets 不能包含重复目标: {target}");
+            }
+            normalized.push(target);
+        }
+        Ok(normalized)
     }
 }
 
@@ -477,14 +525,27 @@ impl ConfigStore {
             .with_context(|| format!("无法保存配置 {}", path.display()))
     }
 
+    /// Preserve an unparseable or invalid `config.json5` as
+    /// `config.invalid.json5` before the UI falls back to defaults.
+    ///
+    /// The source is read through the same bounded, regular-file-only path as
+    /// normal loading and the backup is written with the private atomic writer,
+    /// so an oversized/hostile file cannot exhaust memory or expose sensitive
+    /// rule content through a default-permission copy.
+    pub fn backup_invalid_config(&self) -> Result<PathBuf> {
+        let source = self.config_path();
+        let bytes = read_config_file_bounded(&source)?;
+        let backup = self.home.join("config.invalid.json5");
+        crate::state_file::write_private_atomic(&backup, &bytes)
+            .with_context(|| format!("无法备份无效配置到 {}", backup.display()))?;
+        Ok(backup)
+    }
+
     fn acquire_save_lock(&self) -> Result<File> {
         let path = self.home.join(".config.json5.lock");
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&path)
+        // The lock file is application-owned state: create it privately
+        // (Unix 0600, Windows protected DACL) before taking the OS lock.
+        let file = crate::state_file::open_private_lock(&path)
             .with_context(|| format!("无法打开配置保存锁 {}", path.display()))?;
         file.lock()
             .with_context(|| format!("无法获取配置保存锁 {}", path.display()))?;
@@ -563,6 +624,74 @@ mod tests {
             let config = Config {
                 server: ServerConfig {
                     max_connections: valid,
+                    ..ServerConfig::default()
+                },
+                ..Config::default()
+            };
+            config.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn default_timeout_is_bounded() {
+        for invalid in [0, 99, 86_400_001] {
+            let config = Config {
+                server: ServerConfig {
+                    default_timeout_ms: invalid,
+                    ..ServerConfig::default()
+                },
+                ..Config::default()
+            };
+            assert!(config.validate().is_err());
+        }
+        for valid in [100, 20_000, 86_400_000] {
+            let config = Config {
+                server: ServerConfig {
+                    default_timeout_ms: valid,
+                    ..ServerConfig::default()
+                },
+                ..Config::default()
+            };
+            config.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn header_and_body_limits_are_bounded() {
+        for invalid in [255, 1_048_577] {
+            let config = Config {
+                server: ServerConfig {
+                    max_header_bytes: invalid,
+                    ..ServerConfig::default()
+                },
+                ..Config::default()
+            };
+            assert!(config.validate().is_err());
+        }
+        for valid in [256, 64 * 1024, 1_048_576] {
+            let config = Config {
+                server: ServerConfig {
+                    max_header_bytes: valid,
+                    ..ServerConfig::default()
+                },
+                ..Config::default()
+            };
+            config.validate().unwrap();
+        }
+        for invalid in [0usize, 268_435_457] {
+            let config = Config {
+                server: ServerConfig {
+                    max_request_body_bytes: invalid,
+                    ..ServerConfig::default()
+                },
+                ..Config::default()
+            };
+            assert!(config.validate().is_err());
+        }
+        for valid in [1, 32 * 1024 * 1024, 268_435_456] {
+            let config = Config {
+                server: ServerConfig {
+                    max_request_body_bytes: valid,
                     ..ServerConfig::default()
                 },
                 ..Config::default()
@@ -875,6 +1004,67 @@ mod tests {
     }
 
     #[test]
+    fn dns_routing_targets_are_public_hostnames_with_bounded_unique_list() {
+        let defaults = DnsRoutingConfig::default();
+        assert_eq!(defaults.targets.len(), 7);
+        defaults.validate().unwrap();
+
+        let normalized = DnsRoutingConfig {
+            targets: vec![" Example.COM. ".into()],
+            ..DnsRoutingConfig::default()
+        }
+        .normalized_targets()
+        .unwrap();
+        assert_eq!(normalized, vec!["example.com".to_string()]);
+
+        for target in [
+            "127.0.0.1",
+            "::1",
+            "localhost",
+            "example",
+            "example.local",
+            "example.internal",
+            "example.lan",
+            "example.home.arpa",
+            "example.test",
+            "example.example",
+            "-bad.example.com",
+            "bad-.example.com",
+            "bad..example.com",
+            "bad_domain.example.com",
+        ] {
+            let config = DnsRoutingConfig {
+                targets: vec![target.into()],
+                ..DnsRoutingConfig::default()
+            };
+            assert!(
+                config.normalized_targets().is_err(),
+                "target should be rejected: {target}"
+            );
+        }
+
+        let duplicate = DnsRoutingConfig {
+            targets: vec!["example.com".into(), "EXAMPLE.COM.".into()],
+            ..DnsRoutingConfig::default()
+        };
+        assert!(duplicate.normalized_targets().is_err());
+
+        let empty = DnsRoutingConfig {
+            targets: Vec::new(),
+            ..DnsRoutingConfig::default()
+        };
+        assert!(empty.normalized_targets().is_err());
+
+        let too_many = DnsRoutingConfig {
+            targets: (0..=MAX_DNS_ROUTING_TARGETS)
+                .map(|index| format!("host{index}.example.com"))
+                .collect(),
+            ..DnsRoutingConfig::default()
+        };
+        assert!(too_many.normalized_targets().is_err());
+    }
+
+    #[test]
     fn logging_policy_is_bounded_and_legacy_configs_keep_defaults() {
         let defaults = Config::default();
         assert_eq!(defaults.logs.max_file_bytes, 16 * 1024 * 1024);
@@ -931,6 +1121,22 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(".config.json5.tmp-")
         }));
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn save_lock_file_is_private_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = temp_home();
+        let store = ConfigStore::new(home.clone());
+        store.save(&Config::default()).unwrap();
+        let mode = fs::metadata(home.join(".config.json5.lock"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "配置保存锁文件必须仅当前用户可读写");
         let _ = fs::remove_dir_all(home);
     }
 
@@ -1016,6 +1222,40 @@ mod tests {
     }
 
     #[test]
+    fn invalid_config_backup_is_private_and_bounded() {
+        let home = temp_home();
+        let store = ConfigStore::new(home.clone());
+        fs::create_dir_all(&home).unwrap();
+        let path = store.config_path();
+        let original = b"{ not valid json".to_vec();
+        fs::write(&path, &original).unwrap();
+
+        let backup = store.backup_invalid_config().unwrap();
+        assert_eq!(backup, home.join("config.invalid.json5"));
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&backup).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "无效配置备份必须仅当前用户可读写");
+        }
+
+        let oversized_home = temp_home();
+        let oversized_store = ConfigStore::new(oversized_home.clone());
+        fs::create_dir_all(&oversized_home).unwrap();
+        fs::write(
+            oversized_store.config_path(),
+            vec![b' '; MAX_CONFIG_FILE_BYTES + 1],
+        )
+        .unwrap();
+        assert!(oversized_store.backup_invalid_config().is_err());
+        assert!(!oversized_home.join("config.invalid.json5").exists());
+
+        let _ = fs::remove_dir_all(home);
+        let _ = fs::remove_dir_all(oversized_home);
+    }
+
+    #[test]
     fn git_no_proxy_config_defaults_validates_and_accepts_legacy_configs() {
         assert!(Config::default().toolchain.git_no_proxy.is_empty());
         let legacy =
@@ -1064,9 +1304,25 @@ mod tests {
         let default = Config::default();
         default.validate().unwrap();
         assert_eq!(default.system_proxy.bypass.len(), 6);
+        assert_eq!(
+            default.system_proxy.protocols,
+            SystemProxyProtocols::HttpAndHttps
+        );
         let legacy =
             parse_config_text(r#"{"version":1,"server":{"port":31201},"rules":[]}"#).unwrap();
         assert_eq!(legacy.system_proxy.bypass, default.system_proxy.bypass);
+        assert_eq!(
+            legacy.system_proxy.protocols,
+            SystemProxyProtocols::HttpAndHttps
+        );
+        let https_only = parse_config_text(
+            r#"{"version":1,"system_proxy":{"protocols":"https_only"},"rules":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            https_only.system_proxy.protocols,
+            SystemProxyProtocols::HttpsOnly
+        );
 
         let too_many = Config {
             system_proxy: SystemProxyConfig {
