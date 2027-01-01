@@ -299,7 +299,7 @@ cargo build --release -p ds-gpui
 
 - 定位是**手动触发的只读诊断**，不是自动 DNS 优选或路由。不得在启动、定时器或后台自动探测外部网络，不得修改 DNS、hosts、系统代理、注册表、规则或上游路由；结果只存内存，不写 `traffic.jsonl` 或配置。
 - 目标和端点必须固定为 `github.com:443` 与有序 DoH 列表 `dns.alidns.com` → `doh.pub` → `doh.360.cn` → `dns.google` → `cloudflare-dns.com`（地区优先、国际回退，首个成功即停止）；不接受 UI 传入任意主机、IP、端口或 URL，避免成为通用 SSRF/端口扫描器。新增/调整端点须说明地区可达性与隐私影响、加顺序测试并同步安全文档。
-- 诊断连接直接发包，不经过本地代理；不得携带本地规则、Cookie、认证头、请求体或流量内容。DoH 查询只含固定主机名和类型。TLS 必须使用可信根校验证书，不得新增 `insecure` 选项；DoH/GitHub HTTP 固定使用 HTTP/1.1。
+- 诊断连接直接发包，不经过本地代理；不得携带本地规则、Cookie、认证头、请求体或流量内容。DoH 查询只含固定主机名和类型（A 与 AAAA 并行；AAAA 失败不遮蔽 A 结果）。TLS 必须使用可信根校验证书，不得新增 `insecure` 选项；DoH/GitHub HTTP 固定使用 HTTP/1.1。
 - 每一步必须受 `DiagnosticsOptions.timeout` 限制；候选地址去重、IPv4 优先且最多 4 个，避免无限扫描。对全部 TCP 可达候选（最多 4 个，按建连延迟排序）分别做有界 TLS 与 HTTP 校验并保留逐候选结果；TCP 最快候选 TLS/HTTP 失败不得遮蔽较慢但可用的候选。HTTP 读取必须有字节上限，正确处理 `Content-Length`、chunked 与提前 EOF，不得把无界响应读入内存。错误必须分层显示，不能把 TLS 失败误报成 HTTP 成功。
 - 外部网络探测只能放在 `ds-core`，UI 只负责在后台线程运行、轮询并展示结果，不得在 GPUI 主线程执行阻塞 DNS/TLS/HTTP。测试只能使用内存流、本地回环监听或纯解析函数，绝不能在 CI 访问公网 DoH、GitHub 或用户网络。
 
