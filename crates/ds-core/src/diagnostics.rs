@@ -388,7 +388,11 @@ pub(crate) async fn probe_doh_provider(
             Ok((
                 DiagnosticStage::passed(
                     DiagnosticStageKind::Doh,
-                    format!("{} 解析到 {} 个 A/AAAA 地址", provider.name, addresses.len()),
+                    format!(
+                        "{} 解析到 {} 个 A/AAAA 地址",
+                        provider.name,
+                        addresses.len()
+                    ),
                     Some(detail),
                     elapsed_ms(started),
                 ),
@@ -456,11 +460,7 @@ fn merge_doh_results(a: Result<Vec<IpAddr>>, aaaa: Result<Vec<IpAddr>>) -> Resul
     }
 }
 
-async fn fetch_doh(
-    provider: &DohProvider,
-    target: &str,
-    record_type: &str,
-) -> Result<Vec<IpAddr>> {
+async fn fetch_doh(provider: &DohProvider, target: &str, record_type: &str) -> Result<Vec<IpAddr>> {
     let tcp = TcpStream::connect((provider.host, DIAGNOSTIC_PORT))
         .await
         .with_context(|| format!("无法连接 DoH 服务 {}", provider.host))?;
@@ -1365,11 +1365,7 @@ mod tests {
         let v6 = "2606:50c0:8000::153".parse::<IpAddr>().unwrap();
         let other_v6 = "2606:50c0:8001::153".parse::<IpAddr>().unwrap();
         assert_eq!(
-            merge_doh_results(
-                Ok(vec![v6, v4]),
-                Ok(vec![v6, other_v6]),
-            )
-            .unwrap(),
+            merge_doh_results(Ok(vec![v6, v4]), Ok(vec![v6, other_v6]),).unwrap(),
             vec![v4, v6, other_v6]
         );
         assert_eq!(
