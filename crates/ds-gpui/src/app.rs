@@ -6996,11 +6996,16 @@ impl DevSidecarApp {
             self.running.as_ref().map(RunningProxy::local_addr),
         );
         let behavior_body = format!(
-            "HTTPS 拦截：{}；上游 TLS 校验：{}；请求体流式转发：{}；DNS 优选路由：{}；启动后自动系统代理：{}；开机自启配置：{}。这些是当前内存配置值；服务级选项按界面提示需要重启代理，DNS 路由仅在显式开启或应用后生效。",
+            "HTTPS 拦截：{}；上游 TLS 校验：{}；请求体流式转发：{}；DNS 优选路由：{}（目标 {} 个）；系统代理协议范围：{}；启动后自动系统代理：{}；开机自启配置：{}。这些是当前内存配置值；服务级选项按界面提示需要重启代理，DNS 路由仅在显式开启或应用后生效。",
             toggle_text(self.config.server.intercept),
             toggle_text(self.config.server.verify_upstream_tls),
             toggle_text(self.config.server.stream_request_body),
             toggle_text(self.config.dns_routing.enabled),
+            self.config.dns_routing.targets.len(),
+            match self.config.system_proxy.protocols {
+                system_proxy::SystemProxyProtocols::HttpAndHttps => "HTTP + HTTPS",
+                system_proxy::SystemProxyProtocols::HttpsOnly => "仅 HTTPS",
+            },
             toggle_text(self.config.system_proxy.auto_enable),
             toggle_text(self.config.autostart),
         );
