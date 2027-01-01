@@ -386,8 +386,7 @@ pub async fn probe_target(target: &str, timeout_duration: Duration) -> Result<Ta
     let canonical = normalize_routing_target(target)
         .with_context(|| format!("目标 `{target}` 不是可探测的公开 DNS 路由目标"))?;
     let started = Instant::now();
-    let (system_dns, system_addresses) =
-        probe_system_dns_for(&canonical, timeout_duration).await;
+    let (system_dns, system_addresses) = probe_system_dns_for(&canonical, timeout_duration).await;
     let connector = tls_connector().context("无法初始化 DNS 路由探测的 TLS 客户端")?;
     let mut budget = CandidateBudget::default();
     let mut candidates = Vec::new();
@@ -590,9 +589,9 @@ impl DnsRouter {
     /// Enabling auto-refresh makes the next refresh due immediately.
     pub fn configure(&self, config: &DnsRoutingConfig) {
         let mut normalized = config.clone();
-        normalized.targets = config.normalized_targets().unwrap_or_else(|_| {
-            DnsRoutingConfig::default().targets
-        });
+        normalized.targets = config
+            .normalized_targets()
+            .unwrap_or_else(|_| DnsRoutingConfig::default().targets);
         let now = Instant::now();
         let changed = {
             let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
@@ -1205,10 +1204,7 @@ mod tests {
             Some("example.com".to_string())
         );
         assert_eq!(router.canonical_target("github.com"), None);
-        assert_eq!(
-            router.snapshot().targets,
-            vec!["example.com".to_string()]
-        );
+        assert_eq!(router.snapshot().targets, vec!["example.com".to_string()]);
 
         let report = TargetProbeReport {
             target: "example.com".into(),

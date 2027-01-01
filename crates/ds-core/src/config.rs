@@ -404,9 +404,7 @@ impl DnsRoutingConfig {
             bail!("dns_routing.targets 不能为空");
         }
         if self.targets.len() > MAX_DNS_ROUTING_TARGETS {
-            bail!(
-                "dns_routing.targets 最多允许 {MAX_DNS_ROUTING_TARGETS} 个目标"
-            );
+            bail!("dns_routing.targets 最多允许 {MAX_DNS_ROUTING_TARGETS} 个目标");
         }
         let mut normalized = Vec::with_capacity(self.targets.len());
         let mut seen = std::collections::HashSet::new();
