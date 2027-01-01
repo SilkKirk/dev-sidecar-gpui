@@ -317,10 +317,10 @@
 
 | 模板 key（默认规则 ID） | 名称 | 动作摘要 |
 |---|---|---|
-| `github-release-mirror` | GitHub Release 下载镜像 | `redirect` 到 `ghfast.top` 前缀，302 |
+| `github-release-mirror` | GitHub Release 下载镜像 | Release 附件路径（含 `releases/latest/download`）`redirect` 到 `ghfast.top` 前缀，302 |
 | `github-archive-mirror` | GitHub 源码归档镜像 | `archive/.+\.(zip 或 tar\.gz)$` 重定向到 `ghfast.top` |
 | `github-raw-mirror` | GitHub Raw 文件镜像 | `raw.githubusercontent.com` 重定向到 `ghfast.top` |
-| `xget-github-release-example` | Xget GitHub Release 加速（示例） | `github.com` Release 附件路径 302 → `https://xget.xi-xu.me/gh` |
+| `xget-github-release-example` | Xget GitHub Release 加速（示例） | `github.com` Release 附件路径（含 `releases/latest/download`）302 → `https://xget.xi-xu.me/gh` |
 | `xget-github-archive-example` | Xget GitHub 源码归档加速（示例） | `github.com` archive zip/tar.gz 路径 302 → `https://xget.xi-xu.me/gh` |
 | `google-fonts-cn` | Google Fonts 国内镜像 | `rewrite_host` → `fonts.googleapis.cn` |
 | `google-ajax-ustc` | Google AJAX 镜像（中科大） | `rewrite_host` → `ajax.proxy.ustclug.org` |
