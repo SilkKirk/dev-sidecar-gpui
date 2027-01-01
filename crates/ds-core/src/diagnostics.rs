@@ -158,10 +158,6 @@ struct DohProvider {
 }
 
 impl DohProvider {
-    fn query_path(&self, target: &str) -> String {
-        self.query_path_for_type(target, "A")
-    }
-
     fn query_path_for_type(&self, target: &str, record_type: &str) -> String {
         format!("{}?name={target}&type={record_type}", self.endpoint)
     }
@@ -1352,7 +1348,7 @@ mod tests {
         );
         for provider in &DOH_PROVIDERS {
             assert_eq!(
-                provider.query_path(DIAGNOSTIC_TARGET),
+                provider.query_path_for_type(DIAGNOSTIC_TARGET, "A"),
                 format!("{}?name=github.com&type=A", provider.endpoint)
             );
             assert_eq!(
